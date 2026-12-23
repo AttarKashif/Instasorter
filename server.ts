@@ -1,602 +1,691 @@
-import express from "express";
-import path from "path";
-import fs from "fs";
-import { execFile } from "child_process";
-import dotenv from "dotenv";
-dotenv.config();
-import { snapsave } from "snapsave-media-downloader";
-import { ultraigdl } from "ultra-igdl";
-import { GoogleGenAI } from "@google/genai";
-import { createServer as createViteServer } from "vite";
+import express from 'express';
+import cors from 'cors';
+import path from 'path';
+import fs from 'fs';
+import net from 'net';
+import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 import {
-  sessionPool,
-  getMobileApiHeaders,
-  getRandomWebHeaders,
-  updateWwwClaimFromHeaders,
-  computeDHash,
-  calculateHammingDistance,
-  shortcodeToMediaId,
-  detectInstagramCheckpoint,
-  calculateJitteredBackoff,
-  getProxyConfig
-} from "./server/scraperEngine";
-import { generateExtensionZip } from "./server/extensionBridge";
+  EMBED_UA_LABELS,
+  EMBED_USER_AGENTS,
+  FETCH_CONFIG,
+  decodeBasicHtmlEntities,
+  extractCdnExpiryMs,
+  getMediaDedupeKey,
+  inspectMediaMagicBytes,
+  isCroppedInstagramUrl,
+  isLoginOrChallengePath,
+  isPlaceholderInstagramMediaUrl,
+} from './shared/instagramConfig.ts';
 
-const app = express();
-const PORT = 3000;
+const ALLOWED_PROXY_HOST_SUFFIXES = [
+  'cdninstagram.com',
+  'fbcdn.net',
+  'instagram.com',
+  'instagr.am',
+];
 
-// Instaloader Python Bridge Execution Helper
-async function runInstaloaderExtraction(shortcodeOrUrl: string): Promise<any> {
-  return new Promise((resolve) => {
-    const pythonScript = path.join(process.cwd(), "scripts", "instaloader_bridge.py");
-    
-    // Load local scraping credentials/proxy config if exists
-    const configPath = path.join(process.cwd(), "scripts", "scraping_config.json");
-    const scrapingEnv = { ...process.env };
-    
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-        if (config.username) scrapingEnv.IG_USERNAME = config.username;
-        if (config.password) scrapingEnv.IG_PASSWORD = config.password;
-        if (config.session_cookie) scrapingEnv.IG_SESSION_COOKIE = config.session_cookie;
-        if (config.proxy) scrapingEnv.IG_PROXY = config.proxy;
-      } catch (err: any) {
-        console.warn(`[Instaloader Config Load Error]: ${err.message}`);
-      }
+const ALLOWED_OEMBED_HOSTS = new Set([
+  'instagram.com',
+  'www.instagram.com',
+  'm.instagram.com',
+  'instagr.am',
+]);
+
+const MAX_PROXY_BYTES = FETCH_CONFIG.MAX_PROXY_BYTES;
+const MAX_REDIRECTS = FETCH_CONFIG.MAX_REDIRECTS;
+const POST_CACHE_TTL_MS = FETCH_CONFIG.POST_CACHE_TTL_MS;
+const NEGATIVE_CACHE_TTL_MS = FETCH_CONFIG.NEGATIVE_CACHE_TTL_MS;
+const NOT_FOUND_CACHE_TTL_MS = FETCH_CONFIG.NOT_FOUND_CACHE_TTL_MS;
+const RATE_LIMIT_CACHE_TTL_MS = FETCH_CONFIG.RATE_LIMIT_CACHE_TTL_MS;
+const POST_FETCH_DEADLINE_MS = FETCH_CONFIG.POST_FETCH_DEADLINE_MS;
+const POST_CACHE_MAX_ENTRIES = FETCH_CONFIG.POST_CACHE_MAX_ENTRIES;
+
+export function isPlaceholderMediaUrl(rawUrl: string): boolean {
+  return isPlaceholderInstagramMediaUrl(rawUrl);
+}
+
+function isLoginRedirectUrl(url: URL): boolean {
+  return isLoginOrChallengePath(url.pathname);
+}
+
+export function isPolarisShellHtml(html: string): boolean {
+  if (!html) return false;
+  const hasEmbedData =
+    html.includes('contextJSON') ||
+    html.includes('gql_data') ||
+    html.includes('EmbeddedMedia') ||
+    html.includes('EmbedBrokenMedia') ||
+    html.includes('shortcode_media') ||
+    html.includes('og:image');
+  if (hasEmbedData) return false;
+  return (
+    html.includes('ScheduledServerJS') ||
+    html.includes('data-sjs') ||
+    html.includes('Polaris') ||
+    html.length > 250000
+  );
+}
+
+export function isEmbedBrokenHtml(html: string): boolean {
+  return html.includes('EmbedBrokenMedia') || html.includes('The link to this photo or video may be broken');
+}
+
+const CACHE_FILE_PATH = path.join(__dirname, '.cache', 'post_metadata_cache.json');
+const postMetadataCache = new Map<string, { expiresAt: number; payload: ParsedPostPayload }>();
+const inFlightPostFetches = new Map<string, Promise<ParsedPostPayload>>();
+let persistCacheTimer: ReturnType<typeof setTimeout> | null = null;
+let diskCacheLoaded = false;
+
+// Adaptive UA health tracker: promotes whichever UA is currently returning real embed payloads
+const uaHealthStats = EMBED_UA_LABELS.map(label => ({
+  label,
+  ok: 0,
+  shell: 0,
+  fail: 0,
+  lastOkAt: 0,
+  lastShellAt: 0,
+}));
+
+function recordUaOutcome(uaIdx: number, outcome: 'ok' | 'shell' | 'fail'): void {
+  const entry = uaHealthStats[uaIdx];
+  if (!entry) return;
+  const now = Date.now();
+  if (outcome === 'ok') {
+    entry.ok += 1;
+    entry.lastOkAt = now;
+  } else if (outcome === 'shell') {
+    entry.shell += 1;
+    entry.lastShellAt = now;
+  } else {
+    entry.fail += 1;
+  }
+}
+
+export function getPreferredUaOrder(): number[] {
+  const now = Date.now();
+  const indices = [0, 1, 2];
+  indices.sort((a, b) => {
+    const sa = uaHealthStats[a];
+    const sb = uaHealthStats[b];
+    // Temporarily penalize any UA that recently hit Polaris shells without subsequent success
+    const aShellPenalty = sa.lastShellAt > sa.lastOkAt && now - sa.lastShellAt < 5 * 60 * 1000 ? 1 : 0;
+    const bShellPenalty = sb.lastShellAt > sb.lastOkAt && now - sb.lastShellAt < 5 * 60 * 1000 ? 1 : 0;
+    if (aShellPenalty !== bShellPenalty) return aShellPenalty - bShellPenalty;
+    const scoreA = sa.ok - sa.shell * 2;
+    const scoreB = sb.ok - sb.shell * 2;
+    if (scoreA !== scoreB && (sa.ok + sa.shell >= 2 || sb.ok + sb.shell >= 2)) {
+      return scoreB - scoreA;
     }
-
-    execFile("python3", [pythonScript, shortcodeOrUrl], { timeout: 12000, env: scrapingEnv }, (error, stdout, stderr) => {
-      if (error) {
-        console.log(`[Instaloader Bridge] Execution note: ${error.message}`);
-        resolve({ success: false, error: error.message });
-        return;
-      }
-      try {
-        const jsonLine = stdout.trim().split("\n").filter(l => l.trim().startsWith("{")).pop();
-        if (jsonLine) {
-          const parsed = JSON.parse(jsonLine);
-          resolve(parsed);
-        } else {
-          resolve({ success: false, error: "Invalid stdout output from Instaloader bridge" });
-        }
-      } catch (err: any) {
-        resolve({ success: false, error: err.message });
-      }
-    });
+    return a - b;
   });
+  return indices;
 }
 
-// Convert Instagram shortcode to numerical Media ID
-// (shortcodeToMediaId is provided by ./server/scraperEngine)
+// Server-side per-origin pacing semaphore + circuit breaker
+let upstreamActiveCount = 0;
+let lastUpstreamRequestAt = 0;
+const upstreamWaiters: (() => void)[] = [];
+let consecutiveFailureSignals = 0;
+let serverCircuitOpenUntil = 0;
 
-// Enhanced Instagram Media Scraper Direct Mobile API & GraphQL Engine
-async function runAhmedRangelScraper(shortcode: string): Promise<any> {
-  const activeSession = sessionPool.getActiveCookie();
-  const sessionCookie = activeSession?.cookie || "";
-  const username = activeSession?.username || "";
-  const cookieHeader = sessionCookie ? `sessionid=${sessionCookie}; csrftoken=missing${username ? `; ds_user_id=${username}` : ''}` : undefined;
-
-  const mobileHeaders = getMobileApiHeaders(cookieHeader);
-  const webHeaders = getRandomWebHeaders(`https://www.instagram.com/p/${shortcode}/`, cookieHeader);
-
-  // Strategy 1: Direct Mobile API Info Query using translated Media ID
-  try {
-    const mediaId = shortcodeToMediaId(shortcode);
-    const urlInfo = `https://i.instagram.com/api/v1/media/${mediaId}/info/`;
-    console.log(`[Media Scraper Engine] Trying api/v1/media/info/ for ID: ${mediaId}`);
-    const resInfo = await fetchWithTimeout(urlInfo, { headers: mobileHeaders }, 3000);
-    
-    updateWwwClaimFromHeaders(resInfo.headers);
-
-    if (resInfo.ok) {
-      const json = await resInfo.json();
-      const cpCheck = detectInstagramCheckpoint(json, resInfo.status);
-      if (cpCheck.isCheckpoint) {
-        sessionPool.recordResult(sessionCookie, false, cpCheck.reason);
-      } else {
-        sessionPool.recordResult(sessionCookie, true);
-        const items = json?.items;
-        if (items && items.length > 0) {
-          const item = items[0];
-          const displayUrl = item.image_versions2?.candidates?.[0]?.url || item.display_url;
-          const caption = item.caption?.text || "";
-          const ownerUsername = item.user?.username;
-          
-          // Extract all carousel slides if present
-          const slides: string[] = [];
-          if (Array.isArray(item.carousel_media)) {
-            for (const slide of item.carousel_media) {
-              const sUrl = slide.image_versions2?.candidates?.[0]?.url;
-              if (sUrl && !slides.includes(sUrl)) slides.push(cleanImageUrl(sUrl));
-            }
-          }
-
-          if (displayUrl) {
-            return {
-              success: true,
-              displayUrl: cleanImageUrl(displayUrl),
-              caption,
-              ownerUsername,
-              slides: slides.length > 0 ? slides : undefined,
-              mediaType: item.carousel_media ? 'carousel' : (item.media_type === 2 || item.is_video ? 'video' : 'image'),
-              strategy: "Instagram Mobile api/v1/media/info"
-            };
-          }
-        }
-      }
-    } else {
-      if (resInfo.status === 401 || resInfo.status === 403) {
-        sessionPool.recordResult(sessionCookie, false, `HTTP ${resInfo.status}`);
-      }
-    }
-  } catch (_err) {
-    // Strategy 1 bypassed
-  }
-
-  // Strategy 2: Polaris doc_id GraphQL Query (Modern Web query used by Instagram 2024-2025)
-  try {
-    const docIdUrl = `https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=${encodeURIComponent(JSON.stringify({ shortcode }))}`;
-    const resDoc = await fetchWithTimeout(docIdUrl, { headers: webHeaders }, 3000);
-    updateWwwClaimFromHeaders(resDoc.headers);
-
-    if (resDoc.ok) {
-      const json = await resDoc.json();
-      const media = json?.data?.xdt_shortcode_media || json?.data?.shortcode_media;
-      if (media) {
-        const displayUrl = media.display_url;
-        const caption = media.edge_media_to_caption?.edges?.[0]?.node?.text || "";
-        const username = media.owner?.username;
-
-        const slides: string[] = [];
-        if (Array.isArray(media.edge_sidecar_to_children?.edges)) {
-          for (const edge of media.edge_sidecar_to_children.edges) {
-            const sUrl = edge?.node?.display_url;
-            if (sUrl && !slides.includes(sUrl)) slides.push(cleanImageUrl(sUrl));
-          }
-        }
-
-        if (displayUrl) {
-          sessionPool.recordResult(sessionCookie, true);
-          return {
-            success: true,
-            displayUrl: cleanImageUrl(displayUrl),
-            caption,
-            ownerUsername: username,
-            slides: slides.length > 0 ? slides : undefined,
-            mediaType: slides.length > 0 ? 'carousel' : (media.is_video ? 'video' : 'image'),
-            strategy: "Instagram Polaris GraphQL doc_id:8845758582119845"
-          };
-        }
-      }
-    }
-  } catch (_err) {
-    // Strategy 2 bypassed
-  }
-
-  // Strategy 3: GraphQL Query with rotating query hashes
-  const queryHashes = [
-    "b301662c8009741142a760f6222b406e", // Standard shortcode media
-    "9f88d4d7a74160a390fb2403614095ae", // Alternative media hash
-    "003056d32c2554def87228bc3d96687a"  // Sidecar hash
-  ];
-
-  for (const qHash of queryHashes) {
-    try {
-      const variables = JSON.stringify({ shortcode, child_comment_count: 3, fetch_comment_count: 4, parent_comment_count: 2, has_threaded_comments: true });
-      const gqlUrl = `https://www.instagram.com/graphql/query/?query_hash=${qHash}&variables=${encodeURIComponent(variables)}`;
-      const resGql = await fetchWithTimeout(gqlUrl, { headers: webHeaders }, 2500);
-      updateWwwClaimFromHeaders(resGql.headers);
-
-      if (resGql.ok) {
-        const json = await resGql.json();
-        const media = json?.data?.shortcode_media;
-        if (media) {
-          const displayUrl = media.display_url;
-          const caption = media.edge_media_to_caption?.edges?.[0]?.node?.text || "";
-          const username = media.owner?.username;
-
-          const slides: string[] = [];
-          if (Array.isArray(media.edge_sidecar_to_children?.edges)) {
-            for (const edge of media.edge_sidecar_to_children.edges) {
-              const sUrl = edge?.node?.display_url;
-              if (sUrl && !slides.includes(sUrl)) slides.push(cleanImageUrl(sUrl));
-            }
-          }
-
-          if (displayUrl) {
-            sessionPool.recordResult(sessionCookie, true);
-            return {
-              success: true,
-              displayUrl: cleanImageUrl(displayUrl),
-              caption,
-              ownerUsername: username,
-              slides: slides.length > 0 ? slides : undefined,
-              mediaType: slides.length > 0 ? 'carousel' : (media.is_video ? 'video' : 'image'),
-              strategy: `Instagram GraphQL query_hash=${qHash}`
-            };
-          }
-        }
-      }
-    } catch (_err) {
-      // Strategy 3 bypassed
-    }
-  }
-
-  // Strategy 4: Standard ?__a=1&__d=dis query
-  try {
-    const urlDis = `https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`;
-    const resDis = await fetchWithTimeout(urlDis, { headers: webHeaders }, 2500);
-    updateWwwClaimFromHeaders(resDis.headers);
-
-    if (resDis.ok) {
-      const json = await resDis.json();
-      const items = json?.items || json?.graphql?.shortcode_media;
-      if (items) {
-        const item = Array.isArray(items) ? items[0] : items;
-        const displayUrl = item.display_url || item.image_versions2?.candidates?.[0]?.url;
-        const caption = item.caption?.text || item.edge_media_to_caption?.edges?.[0]?.node?.text || "";
-        const username = item.user?.username || item.owner?.username;
-        if (displayUrl) {
-          sessionPool.recordResult(sessionCookie, true);
-          return {
-            success: true,
-            displayUrl: cleanImageUrl(displayUrl),
-            caption,
-            ownerUsername: username,
-            mediaType: item.media_type === 2 || item.is_video ? 'video' : 'image',
-            strategy: "Instagram __d=dis metadata extraction"
-          };
-        }
-      }
-    }
-  } catch (_err) {
-    // Strategy 4 bypassed
-  }
-
-  // Strategy 5: Public captioned embed extraction
-  try {
-    const embedUrl = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
-    const resEmbed = await fetchWithTimeout(embedUrl, { headers: webHeaders }, 2500);
-    if (resEmbed.ok) {
-      const html = await resEmbed.text();
-      const ogMatch = html.match(/class=["']EmbeddedMediaImage["'][^>]*src=["']([^"']+)["']/i) ||
-                      html.match(/<img[^>]*class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]*src=["']([^"']+)["']/i);
-      const capMatch = html.match(/class=["']CaptionComments["'][^>]*>([^<]+)</i) ||
-                       html.match(/class=["']Caption["'][^>]*>([^<]+)</i);
-      const authMatch = html.match(/class=["']Username["'][^>]*>([^<]+)</i);
-
-      if (ogMatch && ogMatch[1]) {
-        return {
-          success: true,
-          displayUrl: cleanImageUrl(ogMatch[1].replace(/&amp;/g, '&')),
-          caption: capMatch ? capMatch[1].trim() : "",
-          ownerUsername: authMatch ? authMatch[1].trim() : undefined,
-          mediaType: "image",
-          strategy: "Instagram Captioned Embed Page"
-        };
-      }
-    }
-  } catch (_err) {
-    // Strategy 5 bypassed
-  }
-
-  return { success: false, error: "Direct scraper pipeline found no accessible media." };
+function isServerCircuitOpen(): boolean {
+  return Date.now() < serverCircuitOpenUntil;
 }
 
-// Lazy-loaded Gemini client with validity tracking
-let aiClient: GoogleGenAI | null = null;
-let isGeminiKeyValid: boolean | null = null;
-
-function getAiClient(): GoogleGenAI | null {
-  if (isGeminiKeyValid === false) return null;
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || key.trim() === "" || key.includes("placeholder") || !key.startsWith("AIza") || key.length < 30) {
-    isGeminiKeyValid = false;
-    return null;
+function recordServerSignal(kind: 'ok' | 'rate_limit' | 'shell', retryAfterMs?: number): void {
+  if (kind === 'ok') {
+    consecutiveFailureSignals = 0;
+    return;
   }
-  if (!aiClient) {
-    try {
-      aiClient = new GoogleGenAI({
-        apiKey: key,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
+  consecutiveFailureSignals += kind === 'rate_limit' ? 2 : 1;
+  if (kind === 'rate_limit' && retryAfterMs && retryAfterMs > 0) {
+    serverCircuitOpenUntil = Math.max(serverCircuitOpenUntil, Date.now() + Math.min(retryAfterMs, 120_000));
+    return;
+  }
+  if (consecutiveFailureSignals >= FETCH_CONFIG.CIRCUIT_BREAKER_THRESHOLD) {
+    serverCircuitOpenUntil = Date.now() + FETCH_CONFIG.CIRCUIT_BREAKER_COOLDOWN_MS;
+    consecutiveFailureSignals = 0;
+  }
+}
+
+async function acquireUpstreamSlot(): Promise<void> {
+  while (upstreamActiveCount >= FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY) {
+    await new Promise<void>(resolve => upstreamWaiters.push(resolve));
+  }
+  upstreamActiveCount += 1;
+  const elapsed = Date.now() - lastUpstreamRequestAt;
+  const jitter = Math.floor(Math.random() * 60);
+  const wait = Math.max(0, FETCH_CONFIG.UPSTREAM_MIN_SPACING_MS + jitter - elapsed);
+  if (wait > 0) {
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
+  lastUpstreamRequestAt = Date.now();
+}
+
+function releaseUpstreamSlot(): void {
+  upstreamActiveCount = Math.max(0, upstreamActiveCount - 1);
+  const next = upstreamWaiters.shift();
+  if (next) next();
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const num = Number(headerVal.trim());
+  if (Number.isFinite(num) && num > 0) return Math.round(num * 1000);
+  const dateMs = Date.parse(headerVal.trim());
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) return dateMs - Date.now();
+  return undefined;
+}
+
+function loadDiskCacheOnce(): void {
+  if (diskCacheLoaded) return;
+  diskCacheLoaded = true;
+  try {
+    if (!fs.existsSync(CACHE_FILE_PATH)) return;
+    const raw = fs.readFileSync(CACHE_FILE_PATH, 'utf8');
+    const entries = JSON.parse(raw) as [string, { expiresAt: number; payload: ParsedPostPayload }][];
+    if (!Array.isArray(entries)) return;
+    const now = Date.now();
+    for (const [k, v] of entries) {
+      if (v && v.expiresAt > now && v.payload) {
+        postMetadataCache.set(k, v);
+      }
+    }
+  } catch {
+    // Ignore missing/unreadable cache file
+  }
+}
+
+let persistInFlight = false;
+let persistDirty = false;
+
+function scheduleDiskCachePersist(): void {
+  if (persistCacheTimer) return;
+  persistCacheTimer = setTimeout(() => {
+    persistCacheTimer = null;
+    if (persistInFlight) {
+      persistDirty = true;
+      return;
+    }
+    persistInFlight = true;
+    void (async () => {
+      try {
+        const dir = path.dirname(CACHE_FILE_PATH);
+        await fs.promises.mkdir(dir, { recursive: true });
+        const now = Date.now();
+        const serializable = Array.from(postMetadataCache.entries())
+          .filter(([, v]) => v.expiresAt > now)
+          .slice(-POST_CACHE_MAX_ENTRIES);
+        await fs.promises.writeFile(CACHE_FILE_PATH, JSON.stringify(serializable));
+      } catch {
+        // Non-fatal in read-only environments
+      } finally {
+        persistInFlight = false;
+        if (persistDirty) {
+          persistDirty = false;
+          scheduleDiskCachePersist();
         }
-      });
+      }
+    })();
+  }, 2000);
+  if (typeof (persistCacheTimer as any)?.unref === 'function') {
+    (persistCacheTimer as any).unref();
+  }
+}
+
+// In-flight coalescing + short-TTL tiny LRU for non-Range image proxy requests
+const inFlightProxyBuffers = new Map<string, Promise<{ status: number; contentType: string; body: Buffer; etag?: string; lastModified?: string } | null>>();
+const recentProxyImages = new Map<string, { expiresAt: number; contentType: string; body: Buffer; etag?: string; lastModified?: string }>();
+
+export function clearPostMetadataCache(): void {
+  postMetadataCache.clear();
+  inFlightPostFetches.clear();
+  recentProxyImages.clear();
+  consecutiveFailureSignals = 0;
+  serverCircuitOpenUntil = 0;
+}
+
+export function decodeHtmlEntities(input: string): string {
+  return decodeBasicHtmlEntities(input);
+}
+
+function stripTags(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n\s+/g, '\n')
+      .trim()
+  );
+}
+
+export function isShareInstagramUrl(rawUrl: string): boolean {
+  return /\/share\/(?:p\/|reel\/)?[A-Za-z0-9_-]+/i.test(rawUrl);
+}
+
+export function extractShortcodeFromUrl(rawUrl: string): {
+  shortcode: string;
+  isReel: boolean;
+  canonicalUrl: string;
+} {
+  const match = rawUrl.match(/(?:^|\/)(?:share\/)?(p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+  const kind =
+    match && (match[1].toLowerCase() === 'reel' || match[1].toLowerCase() === 'reels')
+      ? 'reel'
+      : 'p';
+  const shortcode = match?.[2] || rawUrl.match(/(?:^|\/)share\/([A-Za-z0-9_-]+)/i)?.[1] || '';
+  if (isShareInstagramUrl(rawUrl)) {
+    try {
+      const parsed = new URL(rawUrl);
+      const cleanPath = parsed.pathname.replace(/\/+$/, '') + '/';
+      return {
+        shortcode,
+        isReel: kind === 'reel',
+        canonicalUrl: `https://www.instagram.com${cleanPath}`,
+      };
     } catch {
-      isGeminiKeyValid = false;
-      return null;
+      // fall through
     }
   }
-  return aiClient;
+  return {
+    shortcode,
+    isReel: kind === 'reel',
+    canonicalUrl: shortcode ? `https://www.instagram.com/${kind}/${shortcode}/` : rawUrl,
+  };
 }
 
-// Auto-create local thumbnails cache directory
-const THUMBNAILS_DIR = path.join(process.cwd(), 'thumbnails');
-if (!fs.existsSync(THUMBNAILS_DIR)) {
-  fs.mkdirSync(THUMBNAILS_DIR, { recursive: true });
-} else {
-  // Remove any previously prepared placeholder SVG previews to force loading original previews!
-  try {
-    const files = fs.readdirSync(THUMBNAILS_DIR);
-    for (const file of files) {
-      if (file.endsWith('.svg')) {
-        fs.unlinkSync(path.join(THUMBNAILS_DIR, file));
+/**
+ * Resolves Instagram mobile /share/p/... and /share/reel/... redirect links to their real /p/CODE/ URL.
+ */
+async function resolveShareRedirectIfNeeded(
+  url: URL,
+  timeoutMs: number
+): Promise<{ shortcode: string; isReel: boolean; canonicalUrl: string; blocked?: boolean }> {
+  const initial = extractShortcodeFromUrl(url.toString());
+  if (!isShareInstagramUrl(url.toString())) return initial;
+
+  let current = url;
+  for (let hop = 0; hop < 3; hop++) {
+    try {
+      const res = await fetch(current.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': EMBED_USER_AGENTS[0],
+          Accept: 'text/html,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(Math.max(800, timeoutMs)),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        const resolved = new URL(loc, current);
+        if (isLoginRedirectUrl(resolved)) {
+          return { ...initial, blocked: true };
+        }
+        const safeNext = validateAllowedUrl(resolved.toString(), 'instagram');
+        if (!safeNext) break;
+        if (!isShareInstagramUrl(safeNext.toString())) {
+          return extractShortcodeFromUrl(safeNext.toString());
+        }
+        current = safeNext;
+        continue;
       }
-    }
-    console.log("[Server Startup] Cleared prepared placeholder SVG previews from disk.");
-  } catch (err) {
-    console.warn("[Server Startup] Failed to clear SVG previews:", err);
-  }
-}
-
-// Auto-create local oembed cache directory
-const OEMBED_CACHE_DIR = path.join(process.cwd(), 'oembed_cache');
-if (!fs.existsSync(OEMBED_CACHE_DIR)) {
-  fs.mkdirSync(OEMBED_CACHE_DIR, { recursive: true });
-}
-
-app.use(express.json({ limit: '10mb' }));
-
-// Serve thumbnails locally cached
-app.use('/thumbnails', express.static(THUMBNAILS_DIR));
-
-// API: Health Check
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok" });
-});
-
-
-// Helper: Extract username from Instagram URL if explicitly present in the path
-function extractUsernameFromUrl(url: string): string | null {
-  const match = url.match(/(?:instagram\.com|instagr\.am)\/([a-zA-Z0-9_\.]+)\/(?:p|reel|reels|tv)\//i);
-  if (match && match[1]) {
-    const parsed = match[1].trim();
-    // Ignore common non-username path segments
-    if (!['p', 'reel', 'reels', 'tv', 'stories', 'explore'].includes(parsed.toLowerCase())) {
-      return parsed;
+      if (res.ok) {
+        const html = await res.text();
+        const ogUrl = extractMetaTag(html, ['og:url', 'al:ios:url']);
+        if (ogUrl && !isShareInstagramUrl(ogUrl)) {
+          return extractShortcodeFromUrl(ogUrl);
+        }
+      }
+      break;
+    } catch {
+      break;
     }
   }
-  return null;
+  return initial;
 }
 
-// Helper: Generate a beautiful custom high-contrast SVG thumbnail fallback when scraping fails
-function generateSvgFallback(postId: string, postUrl: string, username: string | null): string {
-  const shortcode = getShortcode(postUrl) || postId;
-  const displayUsername = username ? `@${username}` : 'Instagram Post';
-  
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="100%" height="100%">
-  <defs>
-    <linearGradient id="ig-grad-${postId}" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#f09433" />
-      <stop offset="25%" stop-color="#e6683c" />
-      <stop offset="50%" stop-color="#dc2743" />
-      <stop offset="75%" stop-color="#cc2366" />
-      <stop offset="100%" stop-color="#bc1888" />
-    </linearGradient>
-  </defs>
-  <rect width="400" height="400" fill="url(#ig-grad-${postId})" />
-  
-  <!-- Subtle dark overlay for premium high contrast readability -->
-  <rect width="400" height="400" fill="black" opacity="0.12" />
-  
-  <!-- Outer nested border -->
-  <rect x="15" y="15" width="370" height="370" rx="20" fill="none" stroke="white" stroke-width="4" opacity="0.35" />
-  
-  <!-- Stylized Vector Camera/Post Icon -->
-  <g transform="translate(140, 110)" stroke="white" fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="0" y="0" width="120" height="120" rx="30" stroke-width="10" />
-    <circle cx="60" cy="60" r="30" stroke-width="10" />
-    <circle cx="92" cy="28" r="4" fill="white" stroke="none" />
-  </g>
-  
-  <!-- Text layout with elegant typography pairings -->
-  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" text-anchor="middle" fill="white">
-    <!-- User/Creator Tag -->
-    <text x="200" y="295" font-size="22" font-weight="800" letter-spacing="-0.5px">${displayUsername}</text>
-    
-    <!-- Shortcode Indicator Box -->
-    <rect x="110" y="318" width="180" height="24" rx="12" fill="white" opacity="0.22" />
-    <text x="200" y="334" font-size="11" font-weight="700" opacity="0.9" letter-spacing="0.5px">${shortcode}</text>
-  </g>
-</svg>`;
-}
-
-// Helper: Parse shortcode from Instagram URL with support for reels, posts, stories, shares
-function getShortcode(url: string): string | null {
-  if (!url) return null;
-  const cleanUrl = url.split('?')[0];
-  const match = cleanUrl.match(/(?:instagram\.com|instagr\.am)\/(?:p|reel|reels|tv|stories|share\/p)\/([a-zA-Z0-9_-]+)/i);
-  if (match && match[1]) return match[1];
-  // Direct shortcode passed in
-  if (/^[a-zA-Z0-9_-]{8,15}$/.test(url.trim())) return url.trim();
-  return null;
-}
-
-// Helper: Fetch with Timeout & Retry
-async function fetchWithTimeout(url: string, options: any = {}, timeoutMs = 2500): Promise<Response> {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
-    clearTimeout(id);
-    return response;
-  } catch (err) {
-    clearTimeout(id);
-    throw err;
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === '0.0.0.0' ||
+    lower === '::1'
+  ) {
+    return true;
   }
-}
 
-// Helper: Image Magic Bytes Buffer Integrity Validator
-function isValidImageBuffer(buffer: Buffer): boolean {
-  if (!buffer || buffer.length < 800) return false;
-  // JPEG: FF D8 FF
-  if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return true;
-  // PNG: 89 50 4E 47
-  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return true;
-  // WebP: 52 49 46 46 (RIFF)
-  if (buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) return true;
-  // GIF: 47 49 46 38
-  if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) return true;
+  if (net.isIPv4(lower)) {
+    const parts = lower.split('.').map(Number);
+    if (
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      parts[0] === 0 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168)
+    ) {
+      return true;
+    }
+  }
+
+  if (net.isIPv6(lower)) {
+    const normalized = lower.replace(/^\[|\]$/g, '');
+    if (
+      normalized === '::1' ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd') ||
+      normalized.startsWith('fe80')
+    ) {
+      return true;
+    }
+  }
+
   return false;
 }
 
-// Helper: Clean and decode escaped image URLs
-function cleanImageUrl(rawUrl: string): string {
-  if (!rawUrl) return '';
-  return rawUrl
-    .replace(/\\u0026/g, '&')
-    .replace(/\\u002F/g, '/')
-    .replace(/&amp;/g, '&')
-    .replace(/\\"/g, '"')
-    .replace(/\\\//g, '/');
+export function validateAllowedUrl(rawUrl: string, mode: 'proxy' | 'instagram'): URL | null {
+  try {
+    const parsed = new URL(decodeHtmlEntities(rawUrl).trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return null;
+
+    const host = parsed.hostname.toLowerCase();
+    if (mode === 'instagram') {
+      return ALLOWED_OEMBED_HOSTS.has(host) ? parsed : null;
+    }
+
+    if (mode === 'proxy' && isPlaceholderMediaUrl(parsed.toString())) {
+      return null;
+    }
+
+    const allowed = ALLOWED_PROXY_HOST_SUFFIXES.some(
+      suffix => host === suffix || host.endsWith(`.${suffix}`)
+    );
+    return allowed ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
-// Helper: Extract username from Instagram embed page HTML
-function extractUsernameFromHtml(html: string): string | null {
-  if (!html) return null;
+async function fetchWithSafeRedirects(
+  initialUrl: URL,
+  headers: Record<string, string>,
+  mode: 'proxy' | 'instagram',
+  timeoutMs = 8000,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  let current = initialUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const timeoutSignal = AbortSignal.timeout(Math.max(400, timeoutMs));
+    const signal =
+      externalSignal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([externalSignal, timeoutSignal])
+        : externalSignal || timeoutSignal;
 
-  // Strategy 1: Link with utm_source=ig_embed
-  const utmMatch = html.match(/instagram\.com\/([a-zA-Z0-9_\.]+)\/\?utm_source=ig_embed/i);
-  if (utmMatch && utmMatch[1]) {
-    const username = utmMatch[1].trim();
-    if (username && username !== 'explore' && username !== 'p' && username !== 'reel') {
-      return username;
+    const res = await fetch(current.toString(), {
+      headers,
+      redirect: 'manual',
+      signal,
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) return res;
+      const resolved = new URL(location, current);
+      if (mode === 'instagram' && isLoginRedirectUrl(resolved)) {
+        // Stop immediately on login/challenge redirects instead of downloading login HTML
+        return res;
+      }
+      const nextUrl = validateAllowedUrl(resolved.toString(), mode);
+      if (!nextUrl) {
+        throw new Error('Blocked unsafe redirect target');
+      }
+      current = nextUrl;
+      continue;
     }
+    return res;
   }
-
-  // Strategy 2: Owner username in JSON script block
-  const ownerJsonMatch = html.match(/"owner"\s*:\s*\{\s*"username"\s*:\s*"([a-zA-Z0-9_\.-]+)"/i);
-  if (ownerJsonMatch && ownerJsonMatch[1]) {
-    return ownerJsonMatch[1].trim();
-  }
-
-  // Strategy 3: Standard username field in JSON block
-  const usernameJsonMatch = html.match(/"username"\s*:\s*"([a-zA-Z0-9_\.-]+)"/i);
-  if (usernameJsonMatch && usernameJsonMatch[1]) {
-    const username = usernameJsonMatch[1].trim();
-    if (username && username !== 'explore' && username !== 'p' && username !== 'reel') {
-      return username;
-    }
-  }
-
-  // Strategy 4: Meta title containing (@username)
-  const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i) ||
-                       html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:title["']/i) ||
-                       html.match(/<title>([^<]+)<\/title>/i);
-  if (ogTitleMatch && ogTitleMatch[1]) {
-    const titleText = ogTitleMatch[1];
-    const atMatch = titleText.match(/@([a-zA-Z0-9_\.]+)/);
-    if (atMatch && atMatch[1]) {
-      return atMatch[1].trim();
-    }
-    const cleanTitleMatch = titleText.match(/^([a-zA-Z0-9_\.]+)\s+on\s+Instagram/i);
-    if (cleanTitleMatch && cleanTitleMatch[1]) {
-      return cleanTitleMatch[1].trim();
-    }
-  }
-
-  return null;
+  throw new Error('Too many upstream redirects');
 }
 
-const USER_AGENTS = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/605.1.15',
-  'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
-];
+function extractMetaTag(html: string, names: string[]): string | undefined {
+  for (const name of names) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const p1 = new RegExp(`<meta[^>]+(?:property|name)=["']${esc}["'][^>]+content=["']([^"']+)["']`, 'i');
+    const p2 = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${esc}["']`, 'i');
+    const m = html.match(p1) || html.match(p2);
+    if (m?.[1]) {
+      return decodeHtmlEntities(m[1]).trim();
+    }
+  }
+  return undefined;
+}
 
-function getRandomHeaders(referer?: string) {
-  const ua = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
-  const isMobile = ua.includes('Mobile') || ua.includes('iPhone') || ua.includes('Android');
-  const platform = ua.includes('Windows') ? '"Windows"' : ua.includes('Macintosh') || ua.includes('iPhone') ? '"macOS"' : '"Linux"';
+export interface ParsedSlide {
+  url: string;
+  type: 'image' | 'video';
+  width?: number;
+  height?: number;
+}
 
+export interface ServerFetchDiagnostic {
+  strategy?: string;
+  uaLabel?: string;
+  httpStatus?: number;
+  statusType?: string;
+  reasonCode?: string;
+  elapsedMs?: number;
+  resolvedUrl?: string;
+  slidesFound?: number;
+  oeExpiryMs?: number | null;
+  errorReason?: string;
+  fetchedAt: number;
+}
+
+export interface ParsedPostPayload {
+  success: boolean;
+  statusType: 'ok' | 'private_or_login' | 'not_found' | 'rate_limited';
+  shortcode: string;
+  canonicalUrl: string;
+  thumbnailUrl?: string;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video' | 'carousel';
+  width?: number;
+  height?: number;
+  videoDurationSec?: number;
+  slides?: ParsedSlide[];
+  hasCarouselHint?: boolean;
+  caption?: string;
+  title?: string;
+  description?: string;
+  authorName?: string;
+  authorFullName?: string;
+  authorUrl?: string;
+  takenAt?: number;
+  sourceStrategy?: 'embed' | 'jsonld' | 'opengraph' | 'oembed';
+  retryAfterMs?: number;
+  diagnostic?: ServerFetchDiagnostic;
+  message?: string;
+}
+
+function normalizePositiveDim(value: unknown): number | undefined {
+  const num = typeof value === 'string' ? Number(value) : typeof value === 'number' ? value : NaN;
+  if (!Number.isFinite(num) || num <= 0 || num > 20000) return undefined;
+  return Math.round(num);
+}
+
+function normalizeMediaKey(rawUrl: string): string {
+  return getMediaDedupeKey(rawUrl);
+}
+
+function parseUrlDimensionTuple(
+  rawUrl: unknown,
+  rawWidth?: unknown,
+  rawHeight?: unknown
+): { url: string; width?: number; height?: number } | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  const decoded = decodeHtmlEntities(rawUrl.trim());
+  if (!validateAllowedUrl(decoded, 'proxy')) return null;
   return {
-    'User-Agent': ua,
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'Sec-CH-UA': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-    'Sec-CH-UA-Mobile': isMobile ? '?1' : '?0',
-    'Sec-CH-UA-Platform': platform,
-    'Sec-Fetch-Dest': 'document',
-    'Sec-Fetch-Mode': 'navigate',
-    'Sec-Fetch-Site': 'cross-site',
-    'Sec-Fetch-User': '?1',
-    'Upgrade-Insecure-Requests': '1',
-    'Referer': referer || 'https://www.instagram.com/',
-    'Cache-Control': 'no-cache',
+    url: decoded,
+    width: normalizePositiveDim(rawWidth),
+    height: normalizePositiveDim(rawHeight),
   };
 }
 
-// In-Memory Request Coalescing Map (Deduplication)
-const inFlightScrapes = new Map<string, Promise<any>>();
+function pickBestCandidate(
+  candidates: { url: string; width?: number; height?: number }[]
+): { url: string; width?: number; height?: number } | undefined {
+  if (candidates.length === 0) return undefined;
+  const sorted = [...candidates].sort((a, b) => {
+    const cropA = isCroppedInstagramUrl(a.url) ? 1 : 0;
+    const cropB = isCroppedInstagramUrl(b.url) ? 1 : 0;
+    const areaA = (a.width || 0) * (a.height || 0);
+    const areaB = (b.width || 0) * (b.height || 0);
+    // Prefer uncropped URLs when both have comparable area or unknown dimensions
+    if (cropA !== cropB && Math.abs(areaA - areaB) <= Math.max(areaA, areaB) * 0.15) {
+      return cropA - cropB;
+    }
+    if (areaB !== areaA) return areaB - areaA;
+    if ((b.width || 0) !== (a.width || 0)) return (b.width || 0) - (a.width || 0);
+    return cropA - cropB;
+  });
+  return sorted[0];
+}
 
-// In-Memory RAM Cache for Fast Scrape Results
-const memoryCache = new Map<string, { data: any, timestamp: number }>();
-const RAM_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+function pickBestDisplayResource(node: any): { url: string; width?: number; height?: number } | undefined {
+  if (!node || typeof node !== 'object') return undefined;
+  const pool: { url: string; width?: number; height?: number }[] = [];
 
-// Circuit Breaker for Mirror Host Cooldowns
-const hostFailures = new Map<string, { count: number, cooldownUntil: number }>();
-
-function isHostInCooldown(host: string): boolean {
-  const status = hostFailures.get(host);
-  if (!status) return false;
-  if (Date.now() > status.cooldownUntil) {
-    hostFailures.delete(host);
-    return false;
+  if (Array.isArray(node.display_resources)) {
+    for (const res of node.display_resources) {
+      const parsed = parseUrlDimensionTuple(
+        res?.src || res?.url,
+        res?.config_width ?? res?.width,
+        res?.config_height ?? res?.height
+      );
+      if (parsed) pool.push(parsed);
+    }
   }
-  return status.count >= 3;
-}
 
-function recordHostFailure(host: string) {
-  const status = hostFailures.get(host) || { count: 0, cooldownUntil: 0 };
-  status.count += 1;
-  if (status.count >= 3) {
-    status.cooldownUntil = Date.now() + 30000; // 30s cooldown
-    console.warn(`[Thumbnail Scraper] Circuit Breaker: Host ${host} temporarily paused for 30s after repeated failures.`);
+  if (Array.isArray(node.image_versions2?.candidates)) {
+    for (const cand of node.image_versions2.candidates) {
+      const parsed = parseUrlDimensionTuple(cand?.url, cand?.width, cand?.height);
+      if (parsed) pool.push(parsed);
+    }
   }
-  hostFailures.set(host, status);
+
+  const directImg = parseUrlDimensionTuple(
+    node.display_url || node.thumbnail_src || node.thumbnail_url,
+    node.dimensions?.width ?? node.original_width ?? node.width,
+    node.dimensions?.height ?? node.original_height ?? node.height
+  );
+  if (directImg) pool.push(directImg);
+
+  return pickBestCandidate(pool);
 }
 
-function recordHostSuccess(host: string) {
-  hostFailures.delete(host);
+function pickBestVideoCandidate(node: any): { url: string; width?: number; height?: number } | undefined {
+  if (!node || typeof node !== 'object') return undefined;
+  const pool: { url: string; width?: number; height?: number }[] = [];
+
+  if (Array.isArray(node.video_versions)) {
+    for (const v of node.video_versions) {
+      const parsed = parseUrlDimensionTuple(v?.url, v?.width, v?.height);
+      if (parsed) pool.push(parsed);
+    }
+  }
+
+  const directVid = parseUrlDimensionTuple(
+    node.video_url,
+    node.dimensions?.width ?? node.original_width ?? node.width,
+    node.dimensions?.height ?? node.original_height ?? node.height
+  );
+  if (directVid) pool.push(directVid);
+
+  return pickBestCandidate(pool);
 }
 
-// Balance brace-counting JSON string extractor to extract complex, nested JSON payloads safely
-function findBalancedJsonObject(text: string, startIndex: number): string | null {
-  let braceCount = 0;
-  let inString = false;
-  let escape = false;
-  
-  for (let i = startIndex; i < text.length; i++) {
-    const char = text[i];
-    if (escape) {
-      escape = false;
+export function dedupeSlides(slides: ParsedSlide[]): ParsedSlide[] {
+  const orderedKeys: string[] = [];
+  const byKey = new Map<string, ParsedSlide>();
+  for (const slide of slides) {
+    if (!slide?.url || !validateAllowedUrl(slide.url, 'proxy')) continue;
+    const key = normalizeMediaKey(slide.url);
+    const prev = byKey.get(key);
+    if (!prev) {
+      orderedKeys.push(key);
+      byKey.set(key, {
+        url: slide.url,
+        type: slide.type,
+        width: normalizePositiveDim(slide.width),
+        height: normalizePositiveDim(slide.height),
+      });
       continue;
     }
-    if (char === '\\') {
-      escape = true;
+    const prevArea = (prev.width || 0) * (prev.height || 0);
+    const nextArea = (slide.width || 0) * (slide.height || 0);
+    const preferNext =
+      (slide.type === 'video' && prev.type !== 'video') ||
+      nextArea > prevArea ||
+      (!prev.width && Boolean(slide.width));
+    if (preferNext) {
+      byKey.set(key, {
+        url: slide.url,
+        type: slide.type === 'video' || prev.type === 'video' ? 'video' : 'image',
+        width: normalizePositiveDim(slide.width) ?? prev.width,
+        height: normalizePositiveDim(slide.height) ?? prev.height,
+      });
+    } else if (!prev.width && slide.width && slide.height) {
+      prev.width = normalizePositiveDim(slide.width);
+      prev.height = normalizePositiveDim(slide.height);
+    }
+  }
+  return orderedKeys.map(k => byKey.get(k)!);
+}
+
+function extractBalancedSlice(
+  input: string,
+  startIdx: number,
+  openChar: '{' | '[',
+  closeChar: '}' | ']',
+  maxLen: number = FETCH_CONFIG.MAX_BALANCED_SLICE_LEN
+): string | null {
+  if (startIdx < 0 || startIdx >= input.length || input[startIdx] !== openChar) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  const endLimit = Math.min(input.length, startIdx + maxLen);
+  for (let i = startIdx; i < endLimit; i++) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
       continue;
     }
-    if (char === '"') {
-      inString = !inString;
+    if (ch === '\\' && inStr) {
+      escaped = true;
       continue;
     }
-    if (!inString) {
-      if (char === '{') {
-        braceCount++;
-      } else if (char === '}') {
-        braceCount--;
-        if (braceCount === 0) {
-          return text.substring(startIndex, i + 1);
+    if (ch === '"') {
+      inStr = !inStr;
+      continue;
+    }
+    if (!inStr) {
+      if (ch === openChar) depth += 1;
+      else if (ch === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          return input.slice(startIdx, i + 1);
         }
       }
     }
@@ -604,1599 +693,1676 @@ function findBalancedJsonObject(text: string, startIndex: number): string | null
   return null;
 }
 
-// Deep search object structure to find any nested shortcode_media block
-function findShortcodeMediaDeep(obj: any): any {
-  if (!obj || typeof obj !== 'object') return null;
-  if (obj.shortcode_media) return obj.shortcode_media;
-  if (obj.graphql?.shortcode_media) return obj.graphql.shortcode_media;
-  
-  for (const key of Object.keys(obj)) {
-    try {
-      const found = findShortcodeMediaDeep(obj[key]);
-      if (found) return found;
-    } catch (_) {}
+function extractJsonStringLiteral(input: string, quoteStartIdx: number, maxLen = 400000): string | null {
+  if (quoteStartIdx < 0 || input[quoteStartIdx] !== '"') return null;
+  let escaped = false;
+  const endLimit = Math.min(input.length, quoteStartIdx + maxLen);
+  for (let i = quoteStartIdx + 1; i < endLimit; i++) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      return input.slice(quoteStartIdx, i + 1);
+    }
   }
   return null;
 }
 
-// Primary scraper function to extract fully structured post representations from HTML
-function extractStructuredPostData(htmlContent: string) {
-  const markers = [
-    'window.__additionalDataLoaded(\'extra\',',
-    'window.__additionalDataLoaded(\'feed\',',
-    'window._sharedData =',
-    '{"graphql"',
-    '{"shortcode_media"'
+interface ExtractedStructuredData {
+  slides: ParsedSlide[];
+  width?: number;
+  height?: number;
+  videoDurationSec?: number;
+  thumbnailUrl?: string;
+  mediaUrl?: string;
+  caption?: string;
+  authorName?: string;
+  authorFullName?: string;
+  takenAt?: number;
+  isVideo?: boolean;
+  hasCarouselHint?: boolean;
+}
+
+function extractMediaFromObject(root: any): ExtractedStructuredData {
+  const result: ExtractedStructuredData = { slides: [] };
+  if (!root || typeof root !== 'object') return result;
+
+  const candidateNodes: any[] = [];
+  const queue: { obj: any; depth: number }[] = [{ obj: root, depth: 0 }];
+  const visited = new Set<any>();
+
+  while (queue.length > 0 && candidateNodes.length < 40) {
+    const { obj, depth } = queue.shift()!;
+    if (!obj || typeof obj !== 'object' || visited.has(obj) || depth > 7) continue;
+    visited.add(obj);
+
+    if (
+      obj.edge_sidecar_to_children ||
+      Array.isArray(obj.carousel_media) ||
+      obj.display_url ||
+      obj.display_resources ||
+      obj.image_versions2 ||
+      obj.video_versions ||
+      obj.video_url
+    ) {
+      candidateNodes.push(obj);
+    }
+
+    const priorityKeys = [
+      'gql_data',
+      'shortcode_media',
+      'xdt_shortcode_media',
+      'data',
+      'graphql',
+      'media',
+      'item',
+      'context',
+      'items',
+    ];
+    for (const key of priorityKeys) {
+      const val = (obj as any)[key];
+      if (!val || typeof val !== 'object') continue;
+      if (Array.isArray(val)) {
+        for (const el of val.slice(0, 5)) {
+          if (el && typeof el === 'object') queue.push({ obj: el, depth: depth + 1 });
+        }
+      } else {
+        queue.push({ obj: val, depth: depth + 1 });
+      }
+    }
+  }
+
+  // Pick richest top-level media node (prefers sidecar / carousel_media)
+  const mainNode =
+    candidateNodes.find(
+      n =>
+        Array.isArray(n.edge_sidecar_to_children?.edges) &&
+        n.edge_sidecar_to_children.edges.length > 0
+    ) ||
+    candidateNodes.find(n => Array.isArray(n.carousel_media) && n.carousel_media.length > 0) ||
+    candidateNodes[0];
+
+  if (!mainNode) return result;
+
+  if (
+    mainNode.__typename === 'GraphSidecar' ||
+    mainNode.media_type === 8 ||
+    mainNode.is_sidecar === true
+  ) {
+    result.hasCarouselHint = true;
+  }
+
+  const parsedSlides: ParsedSlide[] = [];
+
+  // Format A: GraphQL edge_sidecar_to_children.edges[].node
+  if (Array.isArray(mainNode.edge_sidecar_to_children?.edges)) {
+    for (const edge of mainNode.edge_sidecar_to_children.edges) {
+      const node = edge?.node || edge;
+      if (!node || typeof node !== 'object') continue;
+      const bestVid = pickBestVideoCandidate(node);
+      const bestImg = pickBestDisplayResource(node);
+      if (bestVid) {
+        parsedSlides.push({
+          url: bestVid.url,
+          type: 'video',
+          width: bestVid.width ?? bestImg?.width,
+          height: bestVid.height ?? bestImg?.height,
+        });
+      } else if (bestImg) {
+        parsedSlides.push({
+          url: bestImg.url,
+          type: 'image',
+          width: bestImg.width,
+          height: bestImg.height,
+        });
+      }
+    }
+  }
+
+  // Format B: Mobile/Web API carousel_media[]
+  if (parsedSlides.length === 0 && Array.isArray(mainNode.carousel_media)) {
+    for (const item of mainNode.carousel_media) {
+      if (!item || typeof item !== 'object') continue;
+      const bestVid = pickBestVideoCandidate(item);
+      const bestImg = pickBestDisplayResource(item);
+      if (bestVid) {
+        parsedSlides.push({
+          url: bestVid.url,
+          type: 'video',
+          width: bestVid.width ?? bestImg?.width,
+          height: bestVid.height ?? bestImg?.height,
+        });
+      } else if (bestImg) {
+        parsedSlides.push({
+          url: bestImg.url,
+          type: 'image',
+          width: bestImg.width,
+          height: bestImg.height,
+        });
+      }
+    }
+  }
+
+  result.slides = dedupeSlides(parsedSlides);
+
+  const primaryBestImg = pickBestDisplayResource(mainNode);
+  const primaryBestVid = pickBestVideoCandidate(mainNode);
+
+  result.isVideo = Boolean(mainNode.is_video || primaryBestVid || mainNode.media_type === 2);
+  result.thumbnailUrl =
+    primaryBestImg?.url || result.slides.find(s => s.type === 'image')?.url || result.slides[0]?.url;
+  result.mediaUrl =
+    result.slides.length > 1
+      ? result.thumbnailUrl || result.slides[0]?.url
+      : primaryBestVid?.url || primaryBestImg?.url;
+
+  const firstSlide = result.slides[0];
+  result.width =
+    normalizePositiveDim(mainNode.dimensions?.width ?? mainNode.original_width) ??
+    primaryBestImg?.width ??
+    primaryBestVid?.width ??
+    firstSlide?.width;
+  result.height =
+    normalizePositiveDim(mainNode.dimensions?.height ?? mainNode.original_height) ??
+    primaryBestImg?.height ??
+    primaryBestVid?.height ??
+    firstSlide?.height;
+
+  const rawCaption =
+    mainNode.edge_media_to_caption?.edges?.[0]?.node?.text ||
+    (typeof mainNode.caption?.text === 'string' && mainNode.caption.text) ||
+    (typeof mainNode.caption === 'string' && mainNode.caption) ||
+    undefined;
+  if (typeof rawCaption === 'string' && rawCaption.trim()) {
+    result.caption = decodeHtmlEntities(rawCaption).trim();
+  }
+
+  const owner = mainNode.owner || mainNode.user || {};
+  if (typeof owner.username === 'string' && owner.username.trim()) {
+    result.authorName = decodeHtmlEntities(owner.username).replace(/^@/, '').trim();
+  }
+  if (typeof owner.full_name === 'string' && owner.full_name.trim()) {
+    result.authorFullName = decodeHtmlEntities(owner.full_name).trim();
+  }
+
+  const ts = mainNode.taken_at_timestamp ?? mainNode.taken_at;
+  if (typeof ts === 'number' && ts > 100000000) {
+    result.takenAt = ts < 1e12 ? ts * 1000 : ts;
+  }
+
+  const dur = mainNode.video_duration;
+  if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0 && dur < 36000) {
+    result.videoDurationSec = Math.round(dur * 10) / 10;
+  }
+
+  return result;
+}
+
+function findStructuredDataInHtml(html: string): ExtractedStructuredData {
+  const candidates: ExtractedStructuredData[] = [];
+
+  // 1. Check JS-escaped "contextJSON":"{...}" strings used by /embed/captioned/
+  const contextMatches = Array.from(html.matchAll(/"contextJSON"\s*:\s*/gi));
+  for (const m of contextMatches) {
+    if (m.index === undefined) continue;
+    let pos = m.index + m[0].length;
+    while (pos < html.length && /\s/.test(html[pos])) pos += 1;
+    if (html[pos] === '"') {
+      const jsonLiteral = extractJsonStringLiteral(html, pos);
+      if (jsonLiteral) {
+        try {
+          const innerStr = JSON.parse(jsonLiteral);
+          if (typeof innerStr === 'string' && innerStr.trim().startsWith('{')) {
+            const parsedObj = JSON.parse(innerStr);
+            candidates.push(extractMediaFromObject(parsedObj));
+          }
+        } catch {
+          // Continue scanning other script blocks
+        }
+      }
+    } else if (html[pos] === '{') {
+      const objSlice = extractBalancedSlice(html, pos, '{', '}');
+      if (objSlice) {
+        try {
+          candidates.push(extractMediaFromObject(JSON.parse(objSlice)));
+        } catch {
+          // Ignore malformed slice
+        }
+      }
+    }
+  }
+
+  // 2. Check inline script blocks for gql_data / xdt_shortcode_media / shortcode_media / carousel_media
+  const keyPatterns = [
+    /"xdt_shortcode_media"\s*:\s*/gi,
+    /"shortcode_media"\s*:\s*/gi,
+    /"gql_data"\s*:\s*/gi,
   ];
-
-  for (const marker of markers) {
-    const index = htmlContent.indexOf(marker);
-    if (index !== -1) {
-      // Find starting brace of JSON structure
-      const startBraceIndex = htmlContent.indexOf('{', index);
-      if (startBraceIndex !== -1) {
-        const jsonString = findBalancedJsonObject(htmlContent, startBraceIndex);
-        if (jsonString) {
+  for (const pat of keyPatterns) {
+    const matches = Array.from(html.matchAll(pat));
+    for (const m of matches.slice(0, 4)) {
+      if (m.index === undefined) continue;
+      let pos = m.index + m[0].length;
+      while (pos < html.length && /\s/.test(html[pos])) pos += 1;
+      if (html[pos] === '{') {
+        const objSlice = extractBalancedSlice(html, pos, '{', '}');
+        if (objSlice) {
           try {
-            const parsed = JSON.parse(jsonString);
-            const shortcodeMedia = findShortcodeMediaDeep(parsed);
-            if (shortcodeMedia) {
-              // Extract slide details cleanly
-              const ownerUsername = shortcodeMedia.owner?.username || null;
-              const caption = shortcodeMedia.edge_media_to_caption?.edges?.[0]?.node?.text || null;
-              
-              if (shortcodeMedia.edge_sidecar_to_children?.edges) {
-                const slides = shortcodeMedia.edge_sidecar_to_children.edges.map((edge: any) => {
-                  const node = edge.node;
-                  const display_url = node.display_url ? node.display_url.replace(/\\u0026/g, '&').replace(/&amp;/g, '&') : null;
-                  const video_url = node.video_url ? node.video_url.replace(/\\u0026/g, '&').replace(/&amp;/g, '&') : null;
-                  return {
-                    display_url,
-                    is_video: !!node.is_video,
-                    video_url
-                  };
-                }).filter((s: any) => !!s.display_url);
-
-                return {
-                  type: 'carousel',
-                  slides,
-                  username: ownerUsername,
-                  caption
-                };
-              }
-
-              const mainDisplayUrl = shortcodeMedia.display_url ? shortcodeMedia.display_url.replace(/\\u0026/g, '&').replace(/&amp;/g, '&') : null;
-              const mainVideoUrl = shortcodeMedia.video_url ? shortcodeMedia.video_url.replace(/\\u0026/g, '&').replace(/&amp;/g, '&') : null;
-              return {
-                type: shortcodeMedia.is_video ? 'video' : 'image',
-                slides: mainDisplayUrl ? [{
-                  display_url: mainDisplayUrl,
-                  is_video: !!shortcodeMedia.is_video,
-                  video_url: mainVideoUrl
-                }] : [],
-                username: ownerUsername,
-                caption
-              };
-            }
-          } catch (e) {
-            // parsing failed, continue
+            candidates.push(extractMediaFromObject(JSON.parse(objSlice)));
+          } catch {
+            // Ignore malformed JSON
           }
         }
       }
     }
   }
-  return null;
+
+  // 3. Direct balanced scan of edge_sidecar_to_children.edges[]
+  const sidecarMatches = Array.from(
+    html.matchAll(/"edge_sidecar_to_children"\s*:\s*\{\s*"edges"\s*:\s*/gi)
+  );
+  for (const m of sidecarMatches.slice(0, 3)) {
+    if (m.index === undefined) continue;
+    let pos = m.index + m[0].length;
+    while (pos < html.length && /\s/.test(html[pos])) pos += 1;
+    const arrSlice = extractBalancedSlice(html, pos, '[', ']');
+    if (arrSlice) {
+      try {
+        const edges = JSON.parse(arrSlice);
+        if (Array.isArray(edges)) {
+          candidates.push(extractMediaFromObject({ edge_sidecar_to_children: { edges } }));
+        }
+      } catch {
+        // Regex node fallback
+        const nodeBlocks = arrSlice.match(/\{[^{}]*"display_url"[^{}]*\}/gi) || [];
+        const fallbackSlides: ParsedSlide[] = [];
+        for (const block of nodeBlocks) {
+          const vidM = block.match(/"video_url"\s*:\s*"([^"]+)"/i);
+          const imgM = block.match(/"display_url"\s*:\s*"([^"]+)"/i);
+          const vid = vidM?.[1] ? decodeHtmlEntities(vidM[1]) : undefined;
+          const img = imgM?.[1] ? decodeHtmlEntities(imgM[1]) : undefined;
+          if (vid && validateAllowedUrl(vid, 'proxy')) {
+            fallbackSlides.push({ url: vid, type: 'video' });
+          } else if (img && validateAllowedUrl(img, 'proxy')) {
+            fallbackSlides.push({ url: img, type: 'image' });
+          }
+        }
+        if (fallbackSlides.length > 0) {
+          candidates.push({ slides: dedupeSlides(fallbackSlides) });
+        }
+      }
+    }
+  }
+
+  // 4. Direct balanced scan of carousel_media[]
+  const carouselMediaMatches = Array.from(html.matchAll(/"carousel_media"\s*:\s*/gi));
+  for (const m of carouselMediaMatches.slice(0, 3)) {
+    if (m.index === undefined) continue;
+    let pos = m.index + m[0].length;
+    while (pos < html.length && /\s/.test(html[pos])) pos += 1;
+    const arrSlice = extractBalancedSlice(html, pos, '[', ']');
+    if (arrSlice) {
+      try {
+        const items = JSON.parse(arrSlice);
+        if (Array.isArray(items)) {
+          candidates.push(extractMediaFromObject({ carousel_media: items }));
+        }
+      } catch {
+        // Ignore malformed array
+      }
+    }
+  }
+
+  // Merge all structured discoveries, favoring the one with most slides and dimensions
+  const merged: ExtractedStructuredData = { slides: [] };
+  const allSlides: ParsedSlide[] = [];
+  for (const c of candidates) {
+    if (c.slides.length > 0) {
+      allSlides.push(...c.slides);
+    }
+    if (c.hasCarouselHint) merged.hasCarouselHint = true;
+    if (c.isVideo) merged.isVideo = true;
+    if (!merged.thumbnailUrl && c.thumbnailUrl) merged.thumbnailUrl = c.thumbnailUrl;
+    if (!merged.mediaUrl && c.mediaUrl) merged.mediaUrl = c.mediaUrl;
+    if (c.width && c.height) {
+      const curArea = (merged.width || 0) * (merged.height || 0);
+      if (c.width * c.height > curArea) {
+        merged.width = c.width;
+        merged.height = c.height;
+      }
+    }
+    if (c.caption && (!merged.caption || c.caption.length > merged.caption.length)) {
+      merged.caption = c.caption;
+    }
+    if (!merged.authorName && c.authorName) merged.authorName = c.authorName;
+    if (!merged.authorFullName && c.authorFullName) merged.authorFullName = c.authorFullName;
+    if (!merged.takenAt && c.takenAt) merged.takenAt = c.takenAt;
+    if (!merged.videoDurationSec && c.videoDurationSec) merged.videoDurationSec = c.videoDurationSec;
+  }
+  merged.slides = dedupeSlides(allSlides);
+  return merged;
 }
 
-// Scrape logic with Request Coalescing (Deduplication) and RAM Caching
-async function scrapeInstagramImage(postUrl: string, postId: string, force: boolean, mediaType?: string): Promise<any> {
-  const cacheKey = `${postId}_${force ? 'force' : 'std'}`;
-  
-  // 1. Check RAM Cache if not forced
-  if (!force) {
-    const cached = memoryCache.get(postId);
-    if (cached && Date.now() - cached.timestamp < RAM_CACHE_TTL_MS) {
-      console.log(`[Thumbnail Scraper] [RAM Cache Hit] Returning 0ms cached result for post ${postId}`);
-      return cached.data;
-    }
-  }
+export function mergePostPayloads(
+  base: ParsedPostPayload | null,
+  incoming: ParsedPostPayload
+): ParsedPostPayload {
+  if (!base || !base.success) return incoming;
+  if (!incoming.success) return base;
 
-  // 2. Coalesce duplicate inflight requests for the same postId
-  if (inFlightScrapes.has(cacheKey)) {
-    console.log(`[Thumbnail Scraper] [Inflight Coalesce] Request already running for post ${postId}, reusing promise.`);
-    return inFlightScrapes.get(cacheKey)!;
-  }
+  const combinedSlides = dedupeSlides([...(base.slides || []), ...(incoming.slides || [])]);
+  const primaryArea = (base.width || 0) * (base.height || 0);
+  const incomingArea = (incoming.width || 0) * (incoming.height || 0);
+  const useIncomingDims = incomingArea > primaryArea;
+  const bestWidth = useIncomingDims ? incoming.width : base.width ?? incoming.width;
+  const bestHeight = useIncomingDims ? incoming.height : base.height ?? incoming.height;
 
-  const scrapePromise = scrapeInstagramImageInternal(postUrl, postId, force, mediaType)
-    .then(async (result) => {
-      if (result.success) {
-        // Intercept and auto-generate caption via Gemini if missing and API key is valid
-        if (result.path && (!result.caption || result.caption.trim() === "") && isGeminiKeyValid !== false) {
-          const ai = getAiClient();
-          if (ai) {
-            try {
-              const absoluteFilePath = path.join(process.cwd(), result.path.replace(/^\//, ''));
-              if (fs.existsSync(absoluteFilePath) && !absoluteFilePath.endsWith('.svg')) {
-                const fileBuffer = await fs.promises.readFile(absoluteFilePath);
-                if (fileBuffer && fileBuffer.length > 0) {
-                  const base64Data = fileBuffer.toString('base64');
-                  const genRes = await ai.models.generateContent({
-                    model: "gemini-2.5-flash",
-                    contents: {
-                      parts: [
-                        { inlineData: { mimeType: "image/jpeg", data: base64Data } },
-                        { text: "This is an Instagram post. Analyze this image and generate a realistic, high-fidelity descriptive caption (written in the natural voice of an Instagram creator) along with 5-10 relevant hashtags. Do not include any conversational fluff or meta-text." }
-                      ]
-                    }
-                  });
-                  if (genRes && genRes.text) {
-                    result.caption = genRes.text.trim();
-                    console.log(`[Thumbnail Scraper] [Gemini Vision Success] Generated caption for post ${postId}`);
-                  }
-                }
-              }
-            } catch (aiErr: any) {
-              const errMsg = aiErr?.message || "";
-              if (errMsg.includes("API_KEY_INVALID") || errMsg.includes("API key not valid") || errMsg.includes("400")) {
-                isGeminiKeyValid = false;
-                console.log(`[Thumbnail Scraper] Gemini API key not valid; auto-captioning disabled.`);
-              }
-            }
-          }
-        }
-        memoryCache.set(postId, { data: result, timestamp: Date.now() });
-      }
-      return result;
+  const bestCaption =
+    incoming.caption && (!base.caption || incoming.caption.length > base.caption.length)
+      ? incoming.caption
+      : base.caption;
+
+  const mediaType: ParsedPostPayload['mediaType'] =
+    combinedSlides.length > 1
+      ? 'carousel'
+      : base.mediaType === 'video' || incoming.mediaType === 'video'
+      ? 'video'
+      : base.mediaType || incoming.mediaType || 'image';
+
+  return {
+    ...base,
+    thumbnailUrl: useIncomingDims && incoming.thumbnailUrl ? incoming.thumbnailUrl : base.thumbnailUrl || incoming.thumbnailUrl,
+    mediaUrl:
+      combinedSlides.length > 1
+        ? base.thumbnailUrl || incoming.thumbnailUrl || combinedSlides[0]?.url
+        : base.mediaType === 'video'
+        ? base.mediaUrl
+        : incoming.mediaType === 'video'
+        ? incoming.mediaUrl
+        : useIncomingDims && incoming.mediaUrl
+        ? incoming.mediaUrl
+        : base.mediaUrl || incoming.mediaUrl,
+    mediaType,
+    width: bestWidth,
+    height: bestHeight,
+    videoDurationSec: base.videoDurationSec ?? incoming.videoDurationSec,
+    slides: combinedSlides.length > 1 ? combinedSlides : undefined,
+    hasCarouselHint: base.hasCarouselHint || incoming.hasCarouselHint,
+    caption: bestCaption,
+    title: bestCaption || base.title || incoming.title,
+    description: base.description || incoming.description,
+    authorName: base.authorName || incoming.authorName,
+    authorFullName: base.authorFullName || incoming.authorFullName,
+    authorUrl: base.authorUrl || incoming.authorUrl,
+    takenAt: base.takenAt ?? incoming.takenAt,
+    sourceStrategy:
+      combinedSlides.length > 1 && (incoming.slides?.length || 0) > (base.slides?.length || 0)
+        ? incoming.sourceStrategy
+        : base.sourceStrategy,
+    diagnostic: incoming.diagnostic || base.diagnostic,
+  };
+}
+
+function pickBestSrcsetUrl(srcset?: string): { url: string; width?: number } | undefined {
+  if (!srcset) return undefined;
+  const parts = srcset
+    .split(',')
+    .map(p => p.trim())
+    .map(entry => {
+      const [u, size] = entry.split(/\s+/);
+      const width = size ? parseInt(size.replace(/[^0-9]/g, ''), 10) || 0 : 0;
+      return { url: decodeHtmlEntities(u || ''), width: width > 0 ? width : undefined };
     })
-    .finally(() => {
-      inFlightScrapes.delete(cacheKey);
-    });
+    .filter(item => item.url && validateAllowedUrl(item.url, 'proxy') !== null);
 
-  inFlightScrapes.set(cacheKey, scrapePromise);
-  return scrapePromise;
+  if (parts.length === 0) return undefined;
+  parts.sort((a, b) => (b.width || 0) - (a.width || 0));
+  return parts[0];
 }
 
-// Helper to generate branded SVG card fallback so no post ever stays broken
-function generateFallbackSvgCard(postId: string, shortcode: string, username?: string): Buffer {
-  const displayUser = username ? `@${username.replace(/[^a-zA-Z0-9_\.]/g, '')}` : `Post ${shortcode}`;
-  const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" width="100%" height="100%">
-  <defs>
-    <linearGradient id="igGrad_${postId}" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#fdf497" />
-      <stop offset="15%" stop-color="#fdf497" />
-      <stop offset="50%" stop-color="#fd5949" />
-      <stop offset="75%" stop-color="#d6249f" />
-      <stop offset="100%" stop-color="#285AEB" />
-    </linearGradient>
-    <linearGradient id="bgGrad_${postId}" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#18181b" />
-      <stop offset="100%" stop-color="#09090b" />
-    </linearGradient>
-  </defs>
-  <rect width="600" height="600" fill="url(#bgGrad_${postId})" />
-  <circle cx="300" cy="240" r="140" fill="none" stroke="url(#igGrad_${postId})" stroke-width="8" opacity="0.25" />
-  <rect x="230" y="170" width="140" height="140" rx="36" fill="none" stroke="url(#igGrad_${postId})" stroke-width="10" />
-  <circle cx="300" cy="240" r="42" fill="none" stroke="url(#igGrad_${postId})" stroke-width="10" />
-  <circle cx="342" cy="198" r="9" fill="url(#igGrad_${postId})" />
-  <text x="300" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#f4f4f5" text-anchor="middle">${displayUser}</text>
-  <text x="300" y="448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="500" fill="#a1a1aa" text-anchor="middle">Instagram Media (${shortcode})</text>
-  <rect x="210" y="480" width="180" height="34" rx="17" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
-  <text x="300" y="502" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e4e4e7" text-anchor="middle">INSTASORTER PREVIEW</text>
-</svg>`;
-  return Buffer.from(svgContent, 'utf-8');
-}
+export function extractJsonLdPost(
+  html: string,
+  shortcode: string,
+  canonicalUrl: string,
+  isReel: boolean
+): ParsedPostPayload | null {
+  const scriptMatches = Array.from(
+    html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)
+  );
+  for (const m of scriptMatches) {
+    try {
+      const parsedRaw = JSON.parse(m[1].trim());
+      const items = Array.isArray(parsedRaw) ? parsedRaw : [parsedRaw];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const rawImage =
+          (typeof item.thumbnailUrl === 'string' && item.thumbnailUrl) ||
+          (typeof item.image === 'string' && item.image) ||
+          (Array.isArray(item.image) && typeof item.image[0] === 'string' && item.image[0]) ||
+          (item.image && typeof item.image.url === 'string' && item.image.url) ||
+          undefined;
+        const rawVideo =
+          (typeof item.contentUrl === 'string' && item.contentUrl) ||
+          (item.video && typeof item.video.contentUrl === 'string' && item.video.contentUrl) ||
+          undefined;
 
-// Internal multi-strategy Instagram Scraper
-async function scrapeInstagramImageInternal(postUrl: string, postId: string, force: boolean, mediaType?: string) {
-  const startTime = Date.now();
-  const shortcode = getShortcode(postUrl) || postId;
-  const usernameFromUrl = extractUsernameFromUrl(postUrl);
-  const headers = getRandomHeaders();
-  const additionalSlides: string[] = [];
+        const safeThumb = rawImage ? decodeHtmlEntities(rawImage) : undefined;
+        const safeVideo = rawVideo ? decodeHtmlEntities(rawVideo) : undefined;
+        const validThumb = safeThumb && validateAllowedUrl(safeThumb, 'proxy') ? safeThumb : undefined;
+        const validVideo = safeVideo && validateAllowedUrl(safeVideo, 'proxy') ? safeVideo : undefined;
 
-  console.log(`\n========================================`);
-  console.log(`[Thumbnail Scraper] START processing Post ID: ${postId} (Shortcode: ${shortcode})`);
-  console.log(`[Thumbnail Scraper] Post URL: ${postUrl}`);
+        if (!validThumb && !validVideo) continue;
 
-  // Clean base URL
-  let baseUrl = postUrl.split('?')[0];
-  if (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
+        const authorObj = item.author || {};
+        const rawHandle =
+          (typeof authorObj.alternateName === 'string' && authorObj.alternateName) ||
+          (typeof authorObj.identifier?.value === 'string' && authorObj.identifier.value) ||
+          undefined;
+        const authorName = rawHandle ? decodeHtmlEntities(rawHandle).replace(/^@/, '').trim() : undefined;
+        const authorFullName =
+          typeof authorObj.name === 'string' ? decodeHtmlEntities(authorObj.name).trim() : undefined;
 
-  // -----------------------------------------------------------------
-  // STRATEGY 1: Direct Media CDN Endpoint (/media/?size=l or size=m) - FASTEST (~200ms)
-  // -----------------------------------------------------------------
-  try {
-    const mediaRedirectUrl = `${baseUrl}/media/?size=l`;
-    console.log(`[Thumbnail Scraper] [Strategy 1] Trying direct media redirect: ${mediaRedirectUrl}`);
-    const mediaRes = await fetchWithTimeout(mediaRedirectUrl, { headers, redirect: 'follow' }, 2000);
-    
-    if (mediaRes.ok && mediaRes.headers.get('content-type')?.includes('image')) {
-      const bufferArray = await mediaRes.arrayBuffer();
-      const safeBuffer = Buffer.from(bufferArray);
-      
-      if (isValidImageBuffer(safeBuffer)) {
-        const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-        const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-        
-        if (fs.existsSync(absolutePathSvg)) {
-          try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-        }
-        
-        await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-        const duration = Date.now() - startTime;
-        const phash = computeDHash(safeBuffer);
-        console.log(`[Thumbnail Scraper] [Strategy 1 SUCCESS] High-res JPG saved in ${duration}ms! (pHash: ${phash})`);
-        
+        const captionRaw =
+          (typeof item.caption === 'string' && item.caption) ||
+          (typeof item.articleBody === 'string' && item.articleBody) ||
+          (typeof item.description === 'string' && item.description) ||
+          (typeof item.headline === 'string' && item.headline) ||
+          undefined;
+        const caption = captionRaw ? decodeHtmlEntities(captionRaw).trim() : undefined;
+
+        const dateStr = item.uploadDate || item.dateCreated || item.datePublished;
+        const parsedDate = typeof dateStr === 'string' ? Date.parse(dateStr) : NaN;
+
+        const width = normalizePositiveDim(
+          (typeof item.width === 'number' || typeof item.width === 'string' ? item.width : undefined) ??
+            (item.image && typeof item.image === 'object' ? item.image.width : undefined)
+        );
+        const height = normalizePositiveDim(
+          (typeof item.height === 'number' || typeof item.height === 'string' ? item.height : undefined) ??
+            (item.image && typeof item.image === 'object' ? item.image.height : undefined)
+        );
+
         return {
           success: true,
-          path: `/thumbnails/${postId}.jpg`,
-          dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-          strategyUsed: "Instagram Direct Media CDN Endpoint (/media/?size=l)",
-          duration,
-          httpStatus: 200,
-          phash,
-          creatorUsername: usernameFromUrl || undefined
+          statusType: 'ok',
+          shortcode,
+          canonicalUrl,
+          thumbnailUrl: validThumb || validVideo,
+          mediaUrl: validVideo || validThumb,
+          mediaType: isReel || validVideo ? 'video' : 'image',
+          width,
+          height,
+          caption,
+          title: caption,
+          authorName,
+          authorFullName,
+          authorUrl: authorName ? `https://www.instagram.com/${authorName}/` : undefined,
+          takenAt: Number.isFinite(parsedDate) ? parsedDate : undefined,
+          sourceStrategy: 'jsonld',
         };
       }
+    } catch {
+      // Ignore malformed ld+json block
     }
-  } catch (_err) {
-    // Continue to next strategy
+  }
+  return null;
+}
+
+export function parseEmbedHtml(
+  html: string,
+  shortcode: string,
+  canonicalUrl: string,
+  isReel: boolean
+): ParsedPostPayload | null {
+  if (
+    html.includes('Page Not Found') ||
+    html.includes('Sorry, this page isn&#39;t available') ||
+    html.includes("Sorry, this page isn't available")
+  ) {
+    return {
+      success: false,
+      statusType: 'not_found',
+      shortcode,
+      canonicalUrl,
+      message: 'Post is deleted or unavailable on Instagram.',
+    };
   }
 
-  // -----------------------------------------------------------------
-  // STRATEGY 1.5: Snapsave Media Downloader Node Engine (High Success, Zero-Session)
-  // -----------------------------------------------------------------
-  try {
-    const snapRes = await Promise.race([
-      snapsave(postUrl),
-      new Promise<null>((_, reject) => setTimeout(() => reject(new Error("Timeout")), 2500))
-    ]) as any;
-    if (snapRes && snapRes.success && Array.isArray(snapRes.data?.media) && snapRes.data.media.length > 0) {
-      const firstMedia = snapRes.data.media[0];
-      const displayUrl = firstMedia.url;
-      if (displayUrl) {
-        const imgRes = await fetchWithTimeout(displayUrl, { headers: getRandomHeaders(displayUrl) }, 5000);
-        if (imgRes.ok) {
-          const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-          if (isValidImageBuffer(safeBuffer)) {
-            const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-            const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-            if (fs.existsSync(absolutePathSvg)) {
-              try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-            }
-            await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-            const duration = Date.now() - startTime;
-            const phash = computeDHash(safeBuffer);
+  // Structured extraction: handles contextJSON (escaped), gql_data, xdt_shortcode_media,
+  // edge_sidecar_to_children, carousel_media, display_resources, image_versions2, and video_versions
+  const structured = findStructuredDataInHtml(html);
 
-            // Extract additional slides for carousel if present
-            const slides = snapRes.data.media;
-            if (slides.length > 1) {
-              for (let i = 1; i < Math.min(slides.length, 10); i++) {
-                const slideUrl = slides[i].url;
-                if (!slideUrl) continue;
-                const slidePath = path.join(THUMBNAILS_DIR, `${postId}_${i}.jpg`);
-                const slideRelativePath = `/thumbnails/${postId}_${i}.jpg`;
-                try {
-                  const sRes = await fetchWithTimeout(slideUrl, { headers: getRandomHeaders(slideUrl) }, 3000);
-                  if (sRes.ok) {
-                    const sBuf = Buffer.from(await sRes.arrayBuffer());
-                    if (isValidImageBuffer(sBuf)) {
-                      await fs.promises.writeFile(slidePath, sBuf);
-                      additionalSlides.push(slideRelativePath);
-                    }
-                  }
-                } catch (e) {}
-              }
-            }
+  // Extract EmbeddedMediaImage / Content img + srcset + video tags
+  const embedImgTagMatch =
+    html.match(/<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]*>/i) ||
+    html.match(/<img[^>]+class=["'][^"']*Content[^"']*["'][^>]*>/i);
+  const embedImgSrc = embedImgTagMatch?.[0]?.match(/\bsrc=["']([^"']+)["']/i)?.[1];
+  const embedImgSrcset = embedImgTagMatch?.[0]?.match(/\bsrcset=["']([^"']+)["']/i)?.[1];
+  const embedImgWidth = normalizePositiveDim(embedImgTagMatch?.[0]?.match(/\bwidth=["'](\d+)["']/i)?.[1]);
+  const embedImgHeight = normalizePositiveDim(embedImgTagMatch?.[0]?.match(/\bheight=["'](\d+)["']/i)?.[1]);
+  const bestSrcset = pickBestSrcsetUrl(embedImgSrcset);
 
-            return {
-              success: true,
-              path: `/thumbnails/${postId}.jpg`,
-              dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-              strategyUsed: "Snapsave Media Downloader Node Engine",
-              duration,
-              httpStatus: 200,
-              phash,
-              creatorUsername: usernameFromUrl || undefined,
-              additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-            };
-          }
-        }
-      }
-    }
-  } catch (_err) {
-    // Continue to next strategy
+  const videoTagMatch = html.match(/<video[^>]*>/i);
+  const videoTagSrc = videoTagMatch?.[0]?.match(/\bsrc=["']([^"']+)["']/i)?.[1];
+  const videoPoster = videoTagMatch?.[0]?.match(/\bposter=["']([^"']+)["']/i)?.[1];
+  const jsonVideoMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/i);
+
+  const displayUrlMatches = Array.from(
+    html.matchAll(/"display_url"\s*:\s*"([^"]+)"/gi)
+  ).map(m => decodeHtmlEntities(m[1]));
+
+  const rawImage =
+    structured.thumbnailUrl ||
+    bestSrcset?.url ||
+    (embedImgSrc ? decodeHtmlEntities(embedImgSrc) : undefined) ||
+    (videoPoster ? decodeHtmlEntities(videoPoster) : undefined) ||
+    displayUrlMatches[0];
+  const rawVideo =
+    (structured.isVideo && structured.mediaUrl && structured.slides.length <= 1
+      ? structured.mediaUrl
+      : undefined) ||
+    (videoTagSrc ? decodeHtmlEntities(videoTagSrc) : undefined) ||
+    (jsonVideoMatch?.[1] ? decodeHtmlEntities(jsonVideoMatch[1]) : undefined);
+
+  if (!rawImage && !rawVideo && structured.slides.length === 0) {
+    return extractJsonLdPost(html, shortcode, canonicalUrl, isReel);
   }
 
-  // -----------------------------------------------------------------
-  // STRATEGY 1.6: Ultra-igdl Media Extractor (High Success, Zero-Session)
-  // -----------------------------------------------------------------
-  try {
-    const ig = new ultraigdl();
-    const ultraRes = await Promise.race([
-      ig.download(postUrl),
-      new Promise<null>((_, reject) => setTimeout(() => reject(new Error("Timeout")), 2500))
-    ]) as any;
-    if (ultraRes) {
-      let mediaUrl = "";
-      if (Array.isArray(ultraRes.results) && ultraRes.results.length > 0) {
-        mediaUrl = ultraRes.results[0].url;
-      } else if (Array.isArray(ultraRes) && ultraRes.length > 0) {
-        mediaUrl = ultraRes[0].url || ultraRes[0];
-      } else if (ultraRes.url) {
-        mediaUrl = ultraRes.url;
-      }
+  // Author username & full name
+  const usernameMatch =
+    html.match(/class=["'][^"']*UsernameText[^"']*["'][^>]*>([^<]+)</i) ||
+    html.match(/"username"\s*:\s*"([A-Za-z0-9_.]+)"/i);
+  const authorName =
+    structured.authorName ||
+    (usernameMatch?.[1] ? decodeHtmlEntities(usernameMatch[1]).replace(/^@/, '').trim() : undefined);
+  const fullNameMatch = html.match(/"full_name"\s*:\s*"([^"]+)"/i);
+  const authorFullName =
+    structured.authorFullName ||
+    (fullNameMatch?.[1] ? decodeHtmlEntities(fullNameMatch[1]).trim() : undefined);
 
-      if (mediaUrl) {
-        console.log(`[Thumbnail Scraper] [Strategy 1.6 SUCCESS] ultra-igdl extracted media URL: ${mediaUrl}`);
-        const imgRes = await fetchWithTimeout(mediaUrl, { headers: getRandomHeaders(mediaUrl) }, 5000);
-        if (imgRes.ok) {
-          const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-          if (isValidImageBuffer(safeBuffer)) {
-            const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-            const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-            if (fs.existsSync(absolutePathSvg)) {
-              try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-            }
-            await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-            const duration = Date.now() - startTime;
-            const phash = computeDHash(safeBuffer);
+  // Timestamp
+  const tsMatch = html.match(/"taken_at_timestamp"\s*:\s*(\d{9,12})/i);
+  const takenAt = structured.takenAt ?? (tsMatch?.[1] ? Number(tsMatch[1]) * 1000 : undefined);
 
-            // Extract additional slides if present
-            const slides = ultraRes.results || ultraRes;
-            if (Array.isArray(slides) && slides.length > 1) {
-              for (let i = 1; i < Math.min(slides.length, 10); i++) {
-                const slideUrl = slides[i].url || slides[i];
-                if (typeof slideUrl !== "string") continue;
-                const slidePath = path.join(THUMBNAILS_DIR, `${postId}_${i}.jpg`);
-                const slideRelativePath = `/thumbnails/${postId}_${i}.jpg`;
-                try {
-                  const sRes = await fetchWithTimeout(slideUrl, { headers: getRandomHeaders(slideUrl) }, 3000);
-                  if (sRes.ok) {
-                    const sBuf = Buffer.from(await sRes.arrayBuffer());
-                    if (isValidImageBuffer(sBuf)) {
-                      await fs.promises.writeFile(slidePath, sBuf);
-                      additionalSlides.push(slideRelativePath);
-                    }
-                  }
-                } catch (e) {}
-              }
-            }
+  // Caption block or edge_media_to_caption JSON, with img alt / og:image:alt fallback
+  const captionBlockMatch = html.match(/<div[^>]+class=["'][^"']*Caption[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+  const jsonCaptionMatch = html.match(
+    /"edge_media_to_caption"\s*:\s*\{"edges"\s*:\s*\[\s*\{"node"\s*:\s*\{"text"\s*:\s*"([^"]*)"/i
+  );
+  const embedImgAlt = embedImgTagMatch?.[0]?.match(/\balt=["']([^"']+)["']/i)?.[1];
+  const ogImgAlt = extractMetaTag(html, ['og:image:alt', 'twitter:image:alt']);
+  let caption =
+    structured.caption ||
+    (captionBlockMatch?.[1]
+      ? stripTags(captionBlockMatch[1])
+      : jsonCaptionMatch?.[1]
+      ? decodeHtmlEntities(jsonCaptionMatch[1].replace(/\\n/g, '\n')).trim()
+      : embedImgAlt
+      ? decodeHtmlEntities(embedImgAlt).trim()
+      : ogImgAlt
+      ? decodeHtmlEntities(ogImgAlt).trim()
+      : undefined);
 
-            console.log(`[Thumbnail Scraper] [Strategy 1.6 SUCCESS] ultra-igdl thumbnail saved in ${duration}ms! (pHash: ${phash})`);
-            return {
-              success: true,
-              path: `/thumbnails/${postId}.jpg`,
-              dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-              strategyUsed: "ultra-igdl Media Extractor",
-              duration,
-              httpStatus: 200,
-              phash,
-              creatorUsername: ultraRes.username || usernameFromUrl || undefined,
-              caption: ultraRes.caption || undefined,
-              additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-            };
-          }
-        }
-      }
-    }
-  } catch (_err) {
-    // Continue to next strategy quietly
+  if (caption && authorName) {
+    caption = caption
+      .replace(new RegExp(`^@?${authorName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*`, 'i'), '')
+      .trim();
+  }
+  if (caption) {
+    caption = caption.replace(/View all \d+ comments?[\s\S]*$/i, '').trim();
   }
 
-  // -----------------------------------------------------------------
-  // STRATEGY 1.7: Cakkatrok SnapVideo Media Extractor (Zero-Session Node Engine)
-  // -----------------------------------------------------------------
-  try {
-    const cakkatrokMod = await import("cakkatrok-instagram-downloader");
-    const SnapVideo = cakkatrokMod.default;
-    if (SnapVideo && typeof SnapVideo.media === "function") {
-      const snapData = await Promise.race([
-        SnapVideo.media(postUrl),
-        new Promise<null>((_, reject) => setTimeout(() => reject(new Error("Timeout")), 3500))
-      ]) as any;
+  const uniqueDisplayUrls = dedupeSlides(
+    displayUrlMatches
+      .filter(u => validateAllowedUrl(u, 'proxy') !== null)
+      .map(u => ({ url: u, type: 'image' as const }))
+  );
 
-      if (snapData && snapData.status === "ok" && Array.isArray(snapData.media) && snapData.media.length > 0) {
-        const firstMedia = snapData.media[0];
-        const displayUrl = firstMedia.url || firstMedia.thumbnail;
-        if (displayUrl) {
-          const imgRes = await fetchWithTimeout(displayUrl, { headers: getRandomHeaders(displayUrl) }, 5000);
-          if (imgRes.ok) {
-            const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-            if (isValidImageBuffer(safeBuffer)) {
-              const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-              const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-              if (fs.existsSync(absolutePathSvg)) {
-                try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-              }
-              await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-              const duration = Date.now() - startTime;
-              const phash = computeDHash(safeBuffer);
+  const resolvedSlides: ParsedSlide[] =
+    structured.slides.length > 1
+      ? structured.slides
+      : uniqueDisplayUrls.length > 1
+      ? uniqueDisplayUrls
+      : [];
 
-              if (snapData.media.length > 1) {
-                for (let i = 1; i < Math.min(snapData.media.length, 10); i++) {
-                  const sUrl = snapData.media[i].url || snapData.media[i].thumbnail;
-                  if (!sUrl) continue;
-                  const slidePath = path.join(THUMBNAILS_DIR, `${postId}_${i}.jpg`);
-                  const slideRelativePath = `/thumbnails/${postId}_${i}.jpg`;
-                  try {
-                    const sRes = await fetchWithTimeout(sUrl, { headers: getRandomHeaders(sUrl) }, 3000);
-                    if (sRes.ok) {
-                      const sBuf = Buffer.from(await sRes.arrayBuffer());
-                      if (isValidImageBuffer(sBuf)) {
-                        await fs.promises.writeFile(slidePath, sBuf);
-                        additionalSlides.push(slideRelativePath);
-                      }
-                    }
-                  } catch (e) {}
-                }
-              }
+  const mediaType: 'image' | 'video' | 'carousel' =
+    resolvedSlides.length > 1 || structured.hasCarouselHint
+      ? 'carousel'
+      : isReel || structured.isVideo || rawVideo
+      ? 'video'
+      : 'image';
 
-              console.log(`[Thumbnail Scraper] [Strategy 1.7 SUCCESS] SnapVideo thumbnail saved in ${duration}ms! (pHash: ${phash})`);
-              return {
-                success: true,
-                path: `/thumbnails/${postId}.jpg`,
-                dataUrl: `data:image/jpeg;base64,${safeBuffer.toString("base64")}`,
-                strategyUsed: "Cakkatrok SnapVideo Media Extractor",
-                duration,
-                httpStatus: 200,
-                phash,
-                creatorUsername: usernameFromUrl || undefined,
-                additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-              };
-            }
-          }
-        }
-      }
-    }
-  } catch (_err) {
-    // Continue to next strategy
-  }
+  const safeThumb =
+    rawImage && validateAllowedUrl(rawImage, 'proxy')
+      ? rawImage
+      : uniqueDisplayUrls[0]?.url || resolvedSlides[0]?.url;
+  const safeMedia =
+    resolvedSlides.length > 1
+      ? safeThumb || resolvedSlides[0]?.url
+      : rawVideo && validateAllowedUrl(rawVideo, 'proxy')
+      ? rawVideo
+      : safeThumb;
 
-  // -----------------------------------------------------------------
-  // STRATEGY 2: Instaloader Python Subprocess Engine
-  // -----------------------------------------------------------------
-  try {
-    console.log(`[Thumbnail Scraper] [Strategy 2] Trying Instaloader Python Engine for shortcode: ${shortcode}`);
-    const ilRes = await runInstaloaderExtraction(shortcode);
-    if (ilRes && ilRes.success && ilRes.displayUrl) {
-      console.log(`[Thumbnail Scraper] [Strategy 2 - Instaloader] Extracted media display URL: ${ilRes.displayUrl}`);
-      const imgRes = await fetchWithTimeout(ilRes.displayUrl, { headers: getRandomHeaders(ilRes.displayUrl) }, 3000);
-      if (imgRes.ok) {
-        const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-        if (isValidImageBuffer(safeBuffer)) {
-          const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-          const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-          if (fs.existsSync(absolutePathSvg)) {
-            try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-          }
-          await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-          const duration = Date.now() - startTime;
-          const phash = computeDHash(safeBuffer);
-          console.log(`[Thumbnail Scraper] [Strategy 2 SUCCESS] Instaloader media thumbnail saved in ${duration}ms! (pHash: ${phash})`);
-          return {
-            success: true,
-            path: `/thumbnails/${postId}.jpg`,
-            dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-            strategyUsed: "Instaloader Python Extraction Engine",
-            duration,
-            httpStatus: 200,
-            phash,
-            creatorUsername: ilRes.ownerUsername || usernameFromUrl || undefined,
-            caption: ilRes.caption || undefined,
-            hashtags: ilRes.hashtags || undefined
-          };
-        }
-      }
-    }
-  } catch (_err) {
-    // Continue to next strategy
-  }
+  if (!safeThumb && !safeMedia) return null;
 
-  // -----------------------------------------------------------------
-  // STRATEGY 3: Enhanced Media Scraper Direct GraphQL & Mobile API Engine
-  // -----------------------------------------------------------------
-  try {
-    console.log(`[Thumbnail Scraper] [Strategy 3] Trying Enhanced Media Scraper engine for shortcode: ${shortcode}`);
-    const arRes = await runAhmedRangelScraper(shortcode);
-    if (arRes && arRes.success && arRes.displayUrl) {
-      console.log(`[Thumbnail Scraper] [Strategy 3 - Media Scraper] Media URL: ${arRes.displayUrl}`);
-      const imgRes = await fetchWithTimeout(arRes.displayUrl, { headers: getRandomHeaders(arRes.displayUrl) }, 3000);
-      if (imgRes.ok) {
-        const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-        if (isValidImageBuffer(safeBuffer)) {
-          const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-          const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-          if (fs.existsSync(absolutePathSvg)) {
-            try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-          }
-          await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-          const duration = Date.now() - startTime;
-          const phash = computeDHash(safeBuffer);
+  const width =
+    structured.width ??
+    resolvedSlides[0]?.width ??
+    (embedImgWidth && embedImgHeight ? embedImgWidth : undefined);
+  const height =
+    structured.height ??
+    resolvedSlides[0]?.height ??
+    (embedImgWidth && embedImgHeight ? embedImgHeight : undefined);
 
-          // Download additional carousel slides if present
-          if (Array.isArray(arRes.slides) && arRes.slides.length > 1) {
-            for (let i = 1; i < Math.min(arRes.slides.length, 10); i++) {
-              const slideUrl = arRes.slides[i];
-              if (!slideUrl) continue;
-              const slidePath = path.join(THUMBNAILS_DIR, `${postId}_${i}.jpg`);
-              const slideRelativePath = `/thumbnails/${postId}_${i}.jpg`;
-              try {
-                const sRes = await fetchWithTimeout(slideUrl, { headers: getRandomHeaders(slideUrl) }, 2500);
-                if (sRes.ok) {
-                  const sBuf = Buffer.from(await sRes.arrayBuffer());
-                  if (isValidImageBuffer(sBuf)) {
-                    await fs.promises.writeFile(slidePath, sBuf);
-                    additionalSlides.push(slideRelativePath);
-                  }
-                }
-              } catch (e) {}
-            }
-          }
-
-          console.log(`[Thumbnail Scraper] [Strategy 3 SUCCESS] Media Scraper thumbnail saved in ${duration}ms! (pHash: ${phash})`);
-          return {
-            success: true,
-            path: `/thumbnails/${postId}.jpg`,
-            dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-            strategyUsed: arRes.strategy || "Enhanced Instagram Media Scraper Engine",
-            duration,
-            httpStatus: 200,
-            phash,
-            creatorUsername: arRes.ownerUsername || usernameFromUrl || undefined,
-            caption: arRes.caption || undefined,
-            additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-          };
-        }
-      }
-    }
-  } catch (_err) {
-    // Proceed to embed fallback
-  }
-
-  // -----------------------------------------------------------------
-  // STRATEGY 4: Public Instagram Embed HTML Page Extraction (/embed/captioned/)
-  // -----------------------------------------------------------------
-  try {
-    const embedUrl = `${baseUrl}/embed/captioned/`;
-    const embedRes = await fetchWithTimeout(embedUrl, { headers, redirect: 'follow' }, 3000);
-    if (embedRes.ok) {
-      const html = await embedRes.text();
-      let creatorUsername = extractUsernameFromHtml(html) || usernameFromUrl;
-      let imageUrl: string | null = null;
-
-      // Extract via structured JSON or regex fallback
-      const structuredData = extractStructuredPostData(html);
-      if (structuredData && structuredData.slides && structuredData.slides.length > 0) {
-        imageUrl = structuredData.slides[0].display_url;
-        if (structuredData.username) creatorUsername = structuredData.username;
-
-        // Save carousel additional slides if present
-        if (structuredData.slides.length > 1) {
-          for (let i = 1; i < Math.min(structuredData.slides.length, 10); i++) {
-            const slideUrl = structuredData.slides[i].display_url;
-            if (!slideUrl) continue;
-            const slidePath = path.join(THUMBNAILS_DIR, `${postId}_${i}.jpg`);
-            const slideRelativePath = `/thumbnails/${postId}_${i}.jpg`;
-            try {
-              const slideRes = await fetchWithTimeout(slideUrl, { headers: getRandomHeaders(embedUrl) }, 2500);
-              if (slideRes.ok) {
-                const slideBuf = Buffer.from(await slideRes.arrayBuffer());
-                if (isValidImageBuffer(slideBuf)) {
-                  await fs.promises.writeFile(slidePath, slideBuf);
-                  additionalSlides.push(slideRelativePath);
-                }
-              }
-            } catch (e) {}
-          }
-        }
-      }
-
-      if (!imageUrl) {
-        const ogMatch = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) || 
-                        html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
-        if (ogMatch && ogMatch[1]) imageUrl = cleanImageUrl(ogMatch[1]);
-      }
-
-      if (!imageUrl) {
-        const imgTagMatch = html.match(/<img[^>]*class=["'][^"']*MediaImage[^"']*["'][^>]*src=["']([^"']+)["']/i) ||
-                            html.match(/<img[^>]*src=["']([^"']+)["'][^>]*class=["'][^"']*MediaImage[^"']*["']/i);
-        if (imgTagMatch && imgTagMatch[1]) imageUrl = cleanImageUrl(imgTagMatch[1]);
-      }
-
-      if (imageUrl) {
-        console.log(`[Thumbnail Scraper] [Strategy 3] Image URL extracted: ${imageUrl}`);
-        const imgRes = await fetchWithTimeout(imageUrl, { headers: getRandomHeaders(embedUrl) }, 3000);
-        if (imgRes.ok) {
-          const bufferArray = await imgRes.arrayBuffer();
-          const safeBuffer = Buffer.from(bufferArray);
-          if (isValidImageBuffer(safeBuffer)) {
-            const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-            const absolutePathSvg = path.join(THUMBNAILS_DIR, `${postId}.svg`);
-            if (fs.existsSync(absolutePathSvg)) {
-              try { await fs.promises.unlink(absolutePathSvg); } catch (e) {}
-            }
-            await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-            const duration = Date.now() - startTime;
-            const phash = computeDHash(safeBuffer);
-            console.log(`[Thumbnail Scraper] [Strategy 3 SUCCESS] Saved JPG in ${duration}ms! (pHash: ${phash})`);
-
-            return {
-              success: true,
-              path: `/thumbnails/${postId}.jpg`,
-              dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-              strategyUsed: "Public Instagram Embed Extraction",
-              duration,
-              httpStatus: 200,
-              phash,
-              creatorUsername: creatorUsername || undefined,
-              additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-            };
-          }
-        }
-      }
-    }
-  } catch (_err) {
-    // Proceed to oEmbed
-  }
-
-  // -----------------------------------------------------------------
-  // STRATEGY 5: Instagram oEmbed API Endpoint
-  // -----------------------------------------------------------------
-  try {
-    const oembedUrl = `https://api.instagram.com/oembed/?url=${encodeURIComponent(baseUrl)}`;
-    const oembedRes = await fetchWithTimeout(oembedUrl, { headers }, 2500);
-    if (oembedRes.ok) {
-      const oembedData = await oembedRes.json();
-      if (oembedData) {
-        let imgUrl = oembedData.thumbnail_url ? cleanImageUrl(oembedData.thumbnail_url) : null;
-
-        if (!imgUrl && oembedData.html) {
-          const ogMatch = oembedData.html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) || 
-                          oembedData.html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i) ||
-                          oembedData.html.match(/<img[^>]*src=["']([^"']+)["']/i);
-          if (ogMatch && ogMatch[1]) {
-            imgUrl = cleanImageUrl(ogMatch[1]);
-          }
-        }
-
-        if (imgUrl) {
-          const imgRes = await fetchWithTimeout(imgUrl, { headers: getRandomHeaders(oembedUrl) }, 3000);
-          if (imgRes.ok) {
-            const safeBuffer = Buffer.from(await imgRes.arrayBuffer());
-            if (isValidImageBuffer(safeBuffer)) {
-              const absolutePathJpg = path.join(THUMBNAILS_DIR, `${postId}.jpg`);
-              await fs.promises.writeFile(absolutePathJpg, safeBuffer);
-              const duration = Date.now() - startTime;
-              const phash = computeDHash(safeBuffer);
-              return {
-                success: true,
-                path: `/thumbnails/${postId}.jpg`,
-                dataUrl: `data:image/jpeg;base64,${safeBuffer.toString('base64')}`,
-                strategyUsed: "Instagram oEmbed API Endpoint",
-                duration,
-                httpStatus: 200,
-                phash,
-                creatorUsername: oembedData.author_name || usernameFromUrl || undefined
-              };
-            }
-          }
-        }
-      }
-    }
-  } catch (_err) {
-    // Proceed to guaranteed fallback
-  }
-
-  // -----------------------------------------------------------------
-  // Final Scraper Fallback: Return Clean Failure Result
-  // When all direct CDN, downloader, and API engines are exhausted,
-  // report failure cleanly so client renders minimalist blank canvas or user retry
-  // -----------------------------------------------------------------
-  const duration = Date.now() - startTime;
   return {
-    success: false,
-    reason: "Failed to scrape preview image from Instagram.",
-    strategyUsed: "Multi-Strategy Scraper Engine",
-    duration,
-    httpStatus: 404
+    success: true,
+    statusType: 'ok',
+    shortcode,
+    canonicalUrl,
+    thumbnailUrl: safeThumb || safeMedia,
+    mediaUrl: safeMedia || safeThumb,
+    mediaType,
+    width,
+    height,
+    videoDurationSec: structured.videoDurationSec,
+    slides: resolvedSlides.length > 1 ? resolvedSlides : undefined,
+    hasCarouselHint: structured.hasCarouselHint,
+    caption: caption || undefined,
+    title: caption || undefined,
+    authorName,
+    authorFullName,
+    authorUrl: authorName ? `https://www.instagram.com/${authorName}/` : undefined,
+    takenAt,
+    sourceStrategy: 'embed',
   };
 }
 
-// API: Fetch and Download Thumbnail
-app.post("/api/fetch-thumbnail", async (req, res) => {
-  const { url, id, force, mediaType } = req.body;
-  const cleanUrl = typeof url === 'string' ? url.trim() : '';
-
-  if (!cleanUrl || !id || (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://'))) {
-    res.json({
-      success: false,
-      error: "Invalid or missing url or id. URL must start with http:// or https://",
-      strategyUsed: "Server-side Validation"
-    });
-    return;
+export function getCachedPost(canonicalUrl: string): ParsedPostPayload | null {
+  loadDiskCacheOnce();
+  const entry = postMetadataCache.get(canonicalUrl);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    postMetadataCache.delete(canonicalUrl);
+    return null;
   }
+  return entry.payload;
+}
 
-  // Sanitise file ID to prevent path traversal
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const cachePathJpg = path.join(THUMBNAILS_DIR, `${safeId}.jpg`);
+export function setCachedPost(canonicalUrl: string, payload: ParsedPostPayload): void {
+  loadDiskCacheOnce();
+  const ttlMs = payload.success
+    ? POST_CACHE_TTL_MS
+    : payload.statusType === 'rate_limited'
+    ? RATE_LIMIT_CACHE_TTL_MS
+    : payload.statusType === 'not_found'
+    ? NOT_FOUND_CACHE_TTL_MS
+    : NEGATIVE_CACHE_TTL_MS;
 
-  // Check if we already have it downloaded (unless force is requested)
-  if (!force) {
-    if (fs.existsSync(cachePathJpg)) {
-      // Find all additional slides saved on disk
-      const additionalSlides: string[] = [];
-      let idx = 1;
-      while (fs.existsSync(path.join(THUMBNAILS_DIR, `${safeId}_${idx}.jpg`))) {
-        additionalSlides.push(`/thumbnails/${safeId}_${idx}.jpg`);
-        idx++;
-      }
+  if (postMetadataCache.has(canonicalUrl)) {
+    postMetadataCache.delete(canonicalUrl);
+  }
+  if (postMetadataCache.size >= POST_CACHE_MAX_ENTRIES) {
+    const oldestKey = postMetadataCache.keys().next().value;
+    if (oldestKey) postMetadataCache.delete(oldestKey);
+  }
+  postMetadataCache.set(canonicalUrl, {
+    expiresAt: Date.now() + ttlMs,
+    payload,
+  });
+  scheduleDiskCachePersist();
+}
 
-      // If it's a carousel but we don't have any additional slides found, let it proceed to scrape so we can populate them!
-      if (mediaType !== 'carousel' || additionalSlides.length > 0) {
-        let dataUrl: string | undefined;
+/**
+ * Streams HTML response and aborts early if a giant Polaris shell or EmbedBrokenMedia page is detected.
+ */
+async function readHtmlWithEarlyExit(res: Response, maxBytes = 1_800_000): Promise<string> {
+  if (!res.body || typeof (res.body as any).getReader !== 'function') {
+    return res.text();
+  }
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder('utf-8');
+  let html = '';
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      html += decoder.decode(value, { stream: true });
+      // Stop reading bloated JS shells once we already exceed 320 KB with zero embed markers
+      if (
+        totalBytes > 320_000 &&
+        !html.includes('contextJSON') &&
+        !html.includes('gql_data') &&
+        !html.includes('EmbeddedMedia') &&
+        !html.includes('EmbedBrokenMedia') &&
+        !html.includes('og:image') &&
+        !html.includes('shortcode_media') &&
+        (html.includes('ScheduledServerJS') || html.includes('data-sjs') || html.includes('Polaris'))
+      ) {
         try {
-          const fileBuf = await fs.promises.readFile(cachePathJpg);
-          dataUrl = `data:image/jpeg;base64,${fileBuf.toString('base64')}`;
-        } catch (err) {}
-
-        res.json({
-          success: true,
-          path: `/thumbnails/${safeId}.jpg`,
-          dataUrl,
-          cached: true,
-          strategyUsed: "Local Cache Disk Lookup",
-          additionalSlides: additionalSlides.length > 0 ? additionalSlides : undefined
-        });
-        return;
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        break;
+      }
+      if (totalBytes >= maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        break;
       }
     }
-  }
-
-  const result = await scrapeInstagramImage(url, safeId, force, mediaType);
-  if (result.success) {
-    res.json({
-      success: true,
-      path: result.path,
-      strategyUsed: result.strategyUsed,
-      duration: result.duration,
-      creatorUsername: result.creatorUsername || undefined,
-      caption: result.caption || undefined,
-      hashtags: result.hashtags || undefined,
-      additionalSlides: result.additionalSlides
-    });
-  } else {
-    res.status(result.httpStatus || 500).json({
-      success: false,
-      error: result.reason,
-      strategyUsed: result.strategyUsed,
-      duration: result.duration
-    });
-  }
-});
-
-// API: Download HD Media / Reel / Video attachment directly
-app.all("/api/download-media", async (req, res) => {
-  try {
-    const id = req.query.id || req.body?.id;
-    const mediaUrl = req.query.mediaUrl || req.body?.mediaUrl;
-    const filename = req.query.filename || req.body?.filename || `instasorter-media-${id || Date.now()}`;
-
-    const safeId = id ? String(id).replace(/[^a-zA-Z0-9_-]/g, '_') : 'media';
-
-    // 1. Check local thumbnail/video disk files
-    const jpgPath = path.join(THUMBNAILS_DIR, `${safeId}.jpg`);
-    const mp4Path = path.join(THUMBNAILS_DIR, `${safeId}.mp4`);
-
-    if (fs.existsSync(mp4Path)) {
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}.mp4"`);
-      fs.createReadStream(mp4Path).pipe(res);
-      return;
+    html += decoder.decode();
+    return html;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
-
-    if (fs.existsSync(jpgPath)) {
-      res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}.jpg"`);
-      fs.createReadStream(jpgPath).pipe(res);
-      return;
-    }
-
-    // 2. If a remote media URL is provided, fetch and stream it directly
-    if (mediaUrl && typeof mediaUrl === 'string' && (mediaUrl.startsWith('http://') || mediaUrl.startsWith('https://'))) {
-      const response = await fetchWithTimeout(mediaUrl, { headers: getRandomHeaders() }, 8000);
-      if (response.ok) {
-        const contentType = response.headers.get('content-type') || 'application/octet-stream';
-        const isVideo = contentType.includes('video') || mediaUrl.includes('.mp4');
-        const ext = isVideo ? 'mp4' : 'jpg';
-
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Content-Disposition', `attachment; filename="${filename}.${ext}"`);
-        const buffer = await response.arrayBuffer();
-        res.send(Buffer.from(buffer));
-        return;
-      }
-    }
-
-    res.status(404).json({ success: false, error: "Media file or video not available for offline download" });
-  } catch (err: any) {
-    console.error("[Download Media Error]:", err);
-    res.status(500).json({ success: false, error: err.message || "Failed to download media" });
   }
-});
-
-// Background Scraping Queue
-const backgroundQueue: { url: string, id: string, mediaType?: string }[] = [];
-let isBackgroundQueueRunning = false;
-
-async function processBackgroundQueue() {
-  if (isBackgroundQueueRunning) return;
-  isBackgroundQueueRunning = true;
-
-  while (backgroundQueue.length > 0) {
-    const item = backgroundQueue.shift();
-    if (!item) continue;
-
-    const { url, id, mediaType } = item;
-    const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const cachePathJpg = path.join(THUMBNAILS_DIR, `${safeId}.jpg`);
-    const cachePathSvg = path.join(THUMBNAILS_DIR, `${safeId}.svg`);
-
-    // Check if it already exists, to avoid unnecessary work
-    if (!fs.existsSync(cachePathJpg) && !fs.existsSync(cachePathSvg)) {
-      try {
-        console.log(`[Background Scraper] Processing post ${safeId}`);
-        await scrapeInstagramImage(url, safeId, false, mediaType);
-      } catch (err) {
-        console.error(`[Background Scraper] Error scraping ${safeId}:`, err);
-      }
-    }
-
-    // Add a delay between requests to avoid rate limits
-    await new Promise(resolve => setTimeout(resolve, 3000));
-  }
-
-  isBackgroundQueueRunning = false;
 }
 
-// API: Queue posts for background scraping
-app.post("/api/queue-background-scrape", (req, res) => {
-  const { posts } = req.body;
-  if (!Array.isArray(posts)) {
-    res.status(400).json({ success: false, error: "Posts must be an array" });
-    return;
+async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promise<ParsedPostPayload> {
+  const startedAt = Date.now();
+  const initialInfo = extractShortcodeFromUrl(safeUrl.toString());
+
+  if (!skipCache) {
+    const cached = getCachedPost(initialInfo.canonicalUrl);
+    if (cached) return cached;
+
+    const existingFlight = inFlightPostFetches.get(initialInfo.canonicalUrl);
+    if (existingFlight) return existingFlight;
   }
 
-  let queuedCount = 0;
-  for (const post of posts) {
-    if (post.url && post.id) {
-      backgroundQueue.push({
-        url: post.url,
-        id: post.id,
-        mediaType: post.mediaType
-      });
-      queuedCount++;
-    }
-  }
-
-  console.log(`[Background Scraper] Added ${queuedCount} posts to background queue. Total in queue: ${backgroundQueue.length}`);
-  
-  // Start the background process without awaiting
-  processBackgroundQueue().catch(err => console.error("[Background Scraper] Queue error:", err));
-
-  res.json({ success: true, queuedCount });
-});
-
-// API: OEmbed Fetch and Cache metadata & embed codes
-app.post("/api/oembed", async (req, res) => {
-  const { url, id } = req.body;
-  const cleanUrl = typeof url === 'string' ? url.trim() : '';
-
-  if (!cleanUrl || !id) {
-    res.json({
-      success: false,
-      error: "Invalid or missing URL or ID."
-    });
-    return;
-  }
-
-  // Sanitise file ID to prevent path traversal
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const cachePath = path.join(OEMBED_CACHE_DIR, `${safeId}.json`);
-
-  // Check cache first
-  if (fs.existsSync(cachePath)) {
-    try {
-      console.log(`[OEmbed Endpoint] Cache Hit for ID: ${safeId}`);
-      const cachedContent = await fs.promises.readFile(cachePath, 'utf-8');
-      const cachedData = JSON.parse(cachedContent);
-      res.json({
-        success: true,
-        cached: true,
-        data: cachedData
-      });
-      return;
-    } catch (err: any) {
-      console.error(`[OEmbed Endpoint] Error reading cache file for ${safeId}:`, err.message);
-    }
-  }
-
-  // Fetch from official Instagram OEmbed API
-  try {
-    console.log(`[OEmbed Endpoint] Cache Miss. Querying Instagram OEmbed API for URL: ${cleanUrl}`);
-    const oembedUrl = `https://api.instagram.com/oembed/?url=${encodeURIComponent(cleanUrl)}`;
-    const response = await fetchWithTimeout(oembedUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
-    }, 2500);
-
-    console.log(`[OEmbed Endpoint] Instagram OEmbed API HTTP Status: ${response.status}`);
-    if (response.ok) {
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('application/json') || contentType.includes('text/javascript')) {
-        const data = await response.json();
-        // Cache it
-        await fs.promises.writeFile(cachePath, JSON.stringify(data, null, 2));
-        console.log(`[OEmbed Endpoint] Saved OEmbed metadata and embed html code to disk cache at: ${cachePath}`);
-        res.json({
-          success: true,
-          cached: false,
-          data
-        });
-      } else {
-        const textBody = await response.text();
-        console.warn(`[OEmbed Endpoint] Instagram OEmbed API returned non-JSON response (${contentType}):`, textBody.substring(0, 200));
-        res.json({
-          success: false,
-          error: `Instagram OEmbed returned status 200 but Content-Type was non-JSON (${contentType})`,
-          details: textBody.substring(0, 200)
-        });
-      }
-    } else {
-      const errorText = await response.text();
-      console.warn(`[OEmbed Endpoint] Failed to fetch OEmbed. Status: ${response.status}. Body: ${errorText.substring(0, 200)}`);
-      res.json({
+  const runFetch = async (): Promise<ParsedPostPayload> => {
+    // Check server circuit breaker to protect IP reputation during Instagram blocks
+    if (isServerCircuitOpen()) {
+      const waitMs = Math.max(2000, serverCircuitOpenUntil - Date.now());
+      return {
         success: false,
-        error: `Instagram OEmbed returned status ${response.status}`,
-        details: errorText.substring(0, 200)
-      });
+        statusType: 'rate_limited',
+        shortcode: initialInfo.shortcode,
+        canonicalUrl: initialInfo.canonicalUrl,
+        retryAfterMs: waitMs,
+        message: 'Instagram temporarily paused requests. Cooling down automatically.',
+        diagnostic: {
+          strategy: 'circuit-breaker',
+          statusType: 'rate_limited',
+          reasonCode: 'rate_limited',
+          elapsedMs: Date.now() - startedAt,
+          errorReason: 'circuit_breaker_open',
+          fetchedAt: Date.now(),
+        },
+      };
     }
-  } catch (err: any) {
-    console.error(`[OEmbed Endpoint] Network/Connection error during OEmbed request:`, err.message);
-    res.json({
-      success: false,
-      error: err.message || "Failed to fetch OEmbed metadata"
+
+    const deadline = Date.now() + POST_FETCH_DEADLINE_MS;
+    const timeLeft = () => deadline - Date.now();
+
+    // Resolve /share/p/... and /share/reel/... mobile share links first
+    let { shortcode, isReel, canonicalUrl } = initialInfo;
+    if (isShareInstagramUrl(safeUrl.toString()) && timeLeft() > 1500) {
+      await acquireUpstreamSlot();
+      try {
+        const resolved = await resolveShareRedirectIfNeeded(safeUrl, Math.min(2500, timeLeft() - 1000));
+        if (resolved.blocked) {
+          const blockedPayload: ParsedPostPayload = {
+            success: false,
+            statusType: 'private_or_login',
+            shortcode,
+            canonicalUrl,
+            message: 'Private or login-only on Instagram. Your bookmark is still saved.',
+            diagnostic: {
+              strategy: 'share-redirect',
+              statusType: 'private_or_login',
+              reasonCode: 'private_or_login',
+              elapsedMs: Date.now() - startedAt,
+              fetchedAt: Date.now(),
+            },
+          };
+          setCachedPost(initialInfo.canonicalUrl, blockedPayload);
+          return blockedPayload;
+        }
+        shortcode = resolved.shortcode;
+        isReel = resolved.isReel;
+        canonicalUrl = resolved.canonicalUrl;
+      } finally {
+        releaseUpstreamSlot();
+      }
+      if (!skipCache) {
+        const cachedResolved = getCachedPost(canonicalUrl);
+        if (cachedResolved) return cachedResolved;
+      }
+    }
+
+    const makeHeaders = (userAgent: string) => ({
+      'User-Agent': userAgent,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Cache-Control': 'no-cache',
     });
-  }
-});
 
-// API: Server-side Proxy Route to bypass Instagram CORS & anti-scraping for OpenGraph metadata
-app.post("/api/proxy-opengraph", async (req, res) => {
-  const { url } = req.body;
-  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    let bestPayload: ParsedPostPayload | null = null;
+    let sawRateLimit = false;
+    let sawPolarisShell = false;
+    let sawBrokenEmbed = false;
+    let lastHttpStatus: number | undefined;
+    let winningUaLabel = EMBED_UA_LABELS[0];
+    let winningStrategy = 'embed';
+    let winningResolvedUrl = canonicalUrl;
+    let fallbackNegative: ParsedPostPayload | null = null;
 
-  if (!cleanUrl) {
-    res.json({ success: false, error: "Missing url parameter" });
-    return;
-  }
-
-  try {
-    console.log(`[OpenGraph Proxy] Fetching URL: ${cleanUrl}`);
-    const headers = getRandomHeaders(cleanUrl);
-    const response = await fetchWithTimeout(cleanUrl, { headers }, 5000);
-    
-    if (!response.ok) {
-      throw new Error(`Failed to fetch URL. HTTP status: ${response.status}`);
-    }
-
-    const html = await response.text();
-    
-    // Extract OpenGraph tags
-    const ogImageMatch = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) || 
-                         html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
-    const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i) || 
-                         html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:title["']/i);
-    const ogDescMatch = html.match(/<meta[^>]*property=["']og:description["'][^>]*content=["']([^"']+)["']/i) || 
-                        html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:description["']/i);
-    const ogVideoMatch = html.match(/<meta[^>]*property=["']og:video["'][^>]*content=["']([^"']+)["']/i) || 
-                         html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:video["']/i);
-    const ogTypeMatch = html.match(/<meta[^>]*property=["']og:type["'][^>]*content=["']([^"']+)["']/i) || 
-                        html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:type["']/i);
-
-    const metadata = {
-      image: ogImageMatch ? cleanImageUrl(ogImageMatch[1]) : null,
-      title: ogTitleMatch ? ogTitleMatch[1] : null,
-      description: ogDescMatch ? ogDescMatch[1] : null,
-      video: ogVideoMatch ? ogVideoMatch[1] : null,
-      type: ogTypeMatch ? ogTypeMatch[1] : null,
-      url: cleanUrl
+    const attachDiagnostic = (p: ParsedPostPayload, overrideReason?: string): ParsedPostPayload => {
+      const targetUrl = p.mediaUrl || p.thumbnailUrl || p.slides?.[0]?.url;
+      return {
+        ...p,
+        diagnostic: {
+          strategy: p.sourceStrategy || winningStrategy,
+          uaLabel: winningUaLabel,
+          httpStatus: lastHttpStatus,
+          statusType: p.statusType,
+          reasonCode: overrideReason || (p.success ? 'ok' : p.statusType),
+          elapsedMs: Date.now() - startedAt,
+          resolvedUrl: winningResolvedUrl,
+          slidesFound: p.slides?.length || (p.success ? 1 : 0),
+          oeExpiryMs: extractCdnExpiryMs(targetUrl),
+          errorReason: p.success ? undefined : p.message,
+          fetchedAt: Date.now(),
+        },
+      };
     };
 
-    console.log(`[OpenGraph Proxy SUCCESS] Metadata extracted:`, metadata);
-    res.json({ success: true, metadata });
-  } catch (err: any) {
-    console.warn(`[OpenGraph Proxy] Direct scraping failed: ${err.message || err}. Attempting oEmbed fallback...`);
-    
-    // Fallback to Instagram oEmbed endpoint
-    try {
-      const oembedUrl = `https://api.instagram.com/oembed/?url=${encodeURIComponent(cleanUrl)}`;
-      const oembedRes = await fetchWithTimeout(oembedUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-      }, 3000);
-
-      if (oembedRes.ok) {
-        const oembedData = await oembedRes.json();
-        let fallbackImage = oembedData.thumbnail_url ? cleanImageUrl(oembedData.thumbnail_url) : null;
-        
-        if (!fallbackImage && oembedData.html) {
-          const ogMatch = oembedData.html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) || 
-                          oembedData.html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i) ||
-                          oembedData.html.match(/<img[^>]*src=["']([^"']+)["']/i);
-          if (ogMatch && ogMatch[1]) {
-            fallbackImage = cleanImageUrl(ogMatch[1]);
-          }
-        }
-
-        res.json({
-          success: true,
-          metadata: {
-            image: fallbackImage,
-            title: oembedData.title || null,
-            description: null,
-            video: null,
-            type: "instapp:photo",
-            url: cleanUrl,
-            author_name: oembedData.author_name || null
-          }
-        });
-      } else {
-        res.json({ success: false, error: `Direct scraping failed: ${err.message}. oEmbed returned HTTP ${oembedRes.status}` });
+    const recordResult = (res: ParsedPostPayload | null, uaLabel: string, resolvedUrl: string) => {
+      if (!res) return;
+      if (res.success) {
+        winningUaLabel = uaLabel;
+        winningStrategy = res.sourceStrategy || 'embed';
+        winningResolvedUrl = resolvedUrl;
+        bestPayload = mergePostPayloads(bestPayload, res);
+      } else if (res.statusType === 'rate_limited') {
+        sawRateLimit = true;
+        if (!fallbackNegative) fallbackNegative = res;
+      } else if (!fallbackNegative) {
+        fallbackNegative = res;
       }
-    } catch (fallbackErr: any) {
-      res.json({ success: false, error: `Direct scraping failed: ${err.message}. oEmbed fallback failed: ${fallbackErr.message}` });
-    }
-  }
-});
+    };
 
-// API: Dedicated Instaloader Extract Endpoint (Un-nested)
-app.post("/api/instaloader-extract", async (req, res) => {
-  const { url, shortcode } = req.body;
-  const target = shortcode || url;
-  if (!target) {
-    res.json({ success: false, error: "Missing shortcode or url parameter." });
-    return;
-  }
-  console.log(`[Instaloader Endpoint] Extracting post info for: ${target}`);
-  const result = await runInstaloaderExtraction(target);
-  res.json(result);
-});
+    const isPayloadComplete = (payload: ParsedPostPayload | null): boolean => {
+      if (!payload?.success) return false;
+      const needsCarouselFallback =
+        payload.mediaType === 'carousel' && (!payload.slides || payload.slides.length <= 1);
+      return Boolean(payload.caption) && Boolean(payload.thumbnailUrl) && !needsCarouselFallback;
+    };
 
-// API: Dedicated ahmedrangel/instagram-media-scraper Extract Endpoint (Un-nested)
-app.post("/api/media-scraper-extract", async (req, res) => {
-  const { url, shortcode } = req.body;
-  const code = getShortcode(url || shortcode || "") || shortcode;
-  if (!code) {
-    res.json({ success: false, error: "Missing shortcode or url parameter." });
-    return;
-  }
-  console.log(`[Media Scraper Endpoint] Extracting post info for: ${code}`);
-  const result = await runAhmedRangelScraper(code);
-  res.json(result);
-});
+    // Strategy 1: Adaptive single-request fast path on /embed/captioned/
+    if (shortcode && timeLeft() > 700) {
+      const primaryCandidate = isReel
+        ? `https://www.instagram.com/reel/${shortcode}/embed/captioned/`
+        : `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
+      const secondaryCandidate = isReel
+        ? `https://www.instagram.com/p/${shortcode}/embed/captioned/`
+        : `https://www.instagram.com/p/${shortcode}/embed/`;
 
-// API: Get scraping configuration
-app.get("/api/scraping-config", (req, res) => {
-  const configPath = path.join(process.cwd(), "scripts", "scraping_config.json");
-  let config: any = { username: "", password: "", session_cookie: "", session_cookies: [], proxy: "", proxy_pool: [] };
-  if (fs.existsSync(configPath)) {
-    try {
-      config = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    } catch (e) {}
-  }
-  res.json({
-    username: config.username || "",
-    hasPassword: !!config.password,
-    hasSessionCookie: !!(config.session_cookie || (config.session_cookies && config.session_cookies.length > 0)),
-    sessionCookieMasked: config.session_cookie ? `${config.session_cookie.substring(0, 4)}...${config.session_cookie.substring(config.session_cookie.length - 4)}` : "",
-    sessionCookiesCount: (config.session_cookies || []).length,
-    proxy: config.proxy || "",
-    proxyPoolCount: (config.proxy_pool || []).length,
-    sessionPoolStats: sessionPool.getPoolStats()
-  });
-});
-
-// API: Save scraping configuration
-app.post("/api/save-scraping-config", (req, res) => {
-  const { username, password, session_cookie, session_cookies, proxy, proxy_pool } = req.body;
-  const configPath = path.join(process.cwd(), "scripts", "scraping_config.json");
-  let currentConfig: any = {};
-  if (fs.existsSync(configPath)) {
-    try {
-      currentConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    } catch (e) {}
-  }
-
-  if (username !== undefined) currentConfig.username = username;
-  if (password !== undefined && password !== "") currentConfig.password = password;
-  if (session_cookie !== undefined) currentConfig.session_cookie = session_cookie;
-  if (session_cookies !== undefined && Array.isArray(session_cookies)) currentConfig.session_cookies = session_cookies;
-  if (proxy !== undefined) currentConfig.proxy = proxy;
-  if (proxy_pool !== undefined && Array.isArray(proxy_pool)) currentConfig.proxy_pool = proxy_pool;
-
-  try {
-    fs.writeFileSync(configPath, JSON.stringify(currentConfig, null, 2), "utf-8");
-    sessionPool.reloadConfig();
-    console.log("[Scraper Config] Saved updated config parameters and reloaded session pool.");
-    res.json({ success: true, message: "Scraper configuration updated successfully.", poolStats: sessionPool.getPoolStats() });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// API: Chrome Extension ZIP Ingestion Tool Download
-app.get("/api/download-extension", async (req, res) => {
-  try {
-    const zipBuffer = await generateExtensionZip();
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader("Content-Disposition", 'attachment; filename="instasorter-capture-extension.zip"');
-    res.send(zipBuffer);
-  } catch (err: any) {
-    console.error("[Download Extension Error]:", err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// API: Ingest post directly from Browser Extension / HAR Import
-app.post("/api/ingest-post", async (req, res) => {
-  try {
-    const post = req.body;
-    if (!post || !post.id) {
-      res.status(400).json({ success: false, error: "Missing required post payload." });
-      return;
-    }
-    const cleanId = post.id.replace(/^ig_/, '');
-    if (!fs.existsSync(THUMBNAILS_DIR)) {
-      fs.mkdirSync(THUMBNAILS_DIR, { recursive: true });
-    }
-
-    let localThumbnailUrl = post.thumbnailUrl;
-    let phash = post.phash || "";
-
-    // If thumbnail is a remote HTTP URL, persist locally to prevent hotlinking expiration
-    if (post.thumbnailUrl && post.thumbnailUrl.startsWith("http")) {
-      try {
-        const imgRes = await fetchWithTimeout(post.thumbnailUrl, { headers: getRandomWebHeaders(post.postUrl) }, 3500);
-        if (imgRes.ok) {
-          const safeBuf = Buffer.from(await imgRes.arrayBuffer());
-          if (isValidImageBuffer(safeBuf)) {
-            const filePath = path.join(THUMBNAILS_DIR, `${cleanId}.jpg`);
-            await fs.promises.writeFile(filePath, safeBuf);
-            localThumbnailUrl = `/thumbnails/${cleanId}.jpg`;
-            phash = computeDHash(safeBuf);
+      const fetchEmbedCandidate = async (
+        urlStr: string,
+        uaIdx: number,
+        timeoutMs: number
+      ): Promise<{
+        payload: ParsedPostPayload | null;
+        shell: boolean;
+        broken: boolean;
+        rateLimited: boolean;
+        httpStatus?: number;
+        retryAfterMs?: number;
+      }> => {
+        const ua = EMBED_USER_AGENTS[uaIdx] || EMBED_USER_AGENTS[0];
+        await acquireUpstreamSlot();
+        try {
+          const res = await fetchWithSafeRedirects(
+            new URL(urlStr),
+            makeHeaders(ua),
+            'instagram',
+            timeoutMs
+          );
+          lastHttpStatus = res.status;
+          if (res.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+            recordServerSignal('rate_limit', retryAfterMs);
+            return {
+              payload: {
+                success: false,
+                statusType: 'rate_limited',
+                shortcode,
+                canonicalUrl,
+                retryAfterMs,
+                message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+              },
+              shell: false,
+              broken: false,
+              rateLimited: true,
+              httpStatus: res.status,
+              retryAfterMs,
+            };
           }
-        }
-      } catch (err: any) {
-        console.warn(`[Ingest Post] Remote thumbnail cache failed: ${err.message}`);
-      }
-    }
-
-    // Process carousel slides if present
-    const additionalSlides: string[] = [];
-    if (Array.isArray(post.additionalSlides)) {
-      for (let i = 0; i < Math.min(post.additionalSlides.length, 10); i++) {
-        const sUrl = post.additionalSlides[i];
-        if (sUrl && sUrl.startsWith("http")) {
-          try {
-            const sRes = await fetchWithTimeout(sUrl, { headers: getRandomWebHeaders(post.postUrl) }, 2500);
-            if (sRes.ok) {
-              const sBuf = Buffer.from(await sRes.arrayBuffer());
-              if (isValidImageBuffer(sBuf)) {
-                const sPath = path.join(THUMBNAILS_DIR, `${cleanId}_${i + 1}.jpg`);
-                await fs.promises.writeFile(sPath, sBuf);
-                additionalSlides.push(`/thumbnails/${cleanId}_${i + 1}.jpg`);
-              }
+          if (res.status >= 300 && res.status < 400) {
+            return {
+              payload: {
+                success: false,
+                statusType: 'private_or_login',
+                shortcode,
+                canonicalUrl,
+                message: 'Private or login-only on Instagram. Your bookmark is still saved.',
+              },
+              shell: false,
+              broken: true,
+              rateLimited: false,
+              httpStatus: res.status,
+            };
+          }
+          if (res.ok) {
+            const html = await readHtmlWithEarlyExit(res);
+            if (isPolarisShellHtml(html)) {
+              recordUaOutcome(uaIdx, 'shell');
+              recordServerSignal('shell');
+              return { payload: null, shell: true, broken: false, rateLimited: false, httpStatus: res.status };
             }
-          } catch {}
-        } else if (sUrl) {
-          additionalSlides.push(sUrl);
+            const broken = isEmbedBrokenHtml(html);
+            const payload = parseEmbedHtml(html, shortcode, canonicalUrl, isReel);
+            if (payload?.success) {
+              recordUaOutcome(uaIdx, 'ok');
+              recordServerSignal('ok');
+            } else {
+              recordUaOutcome(uaIdx, 'fail');
+            }
+            return { payload, shell: false, broken, rateLimited: false, httpStatus: res.status };
+          }
+          recordUaOutcome(uaIdx, 'fail');
+          return { payload: null, shell: false, broken: false, rateLimited: false, httpStatus: res.status };
+        } finally {
+          releaseUpstreamSlot();
+        }
+      };
+
+      const uaOrder = getPreferredUaOrder();
+      const firstUaIdx = uaOrder[0];
+
+      try {
+        const firstTimeout = Math.min(4200, Math.max(900, timeLeft() - 600));
+        const first = await fetchEmbedCandidate(primaryCandidate, firstUaIdx, firstTimeout);
+        if (first.rateLimited) sawRateLimit = true;
+        if (first.shell) sawPolarisShell = true;
+        if (first.broken) sawBrokenEmbed = true;
+        recordResult(first.payload, EMBED_UA_LABELS[firstUaIdx], primaryCandidate);
+      } catch {
+        // Proceed to targeted fallback
+      }
+
+      if (isPayloadComplete(bestPayload)) {
+        const finalPayload = attachDiagnostic(bestPayload!);
+        setCachedPost(canonicalUrl, finalPayload);
+        if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
+        return finalPayload;
+      }
+
+      // Targeted fallback cascade using adaptive UA order
+      if (!sawRateLimit && (!bestPayload?.success || sawPolarisShell || !isPayloadComplete(bestPayload))) {
+        const fallbacks: { url: string; uaIdx: number }[] = sawBrokenEmbed
+          ? [{ url: secondaryCandidate, uaIdx: uaOrder[1] ?? 1 }]
+          : [
+              { url: secondaryCandidate, uaIdx: firstUaIdx },
+              { url: primaryCandidate, uaIdx: uaOrder[1] ?? 1 },
+              { url: secondaryCandidate, uaIdx: uaOrder[2] ?? 2 },
+            ];
+
+        for (const step of fallbacks) {
+          if (timeLeft() < 900) break;
+          try {
+            const retryTimeout = Math.min(2800, Math.max(700, timeLeft() - 350));
+            const res = await fetchEmbedCandidate(step.url, step.uaIdx, retryTimeout);
+            if (res.rateLimited) {
+              sawRateLimit = true;
+              recordResult(res.payload, EMBED_UA_LABELS[step.uaIdx], step.url);
+              break;
+            }
+            if (res.shell) continue;
+            if (res.broken && !res.payload?.success) sawBrokenEmbed = true;
+            recordResult(res.payload, EMBED_UA_LABELS[step.uaIdx], step.url);
+            if (isPayloadComplete(bestPayload)) {
+              const finalPayload = attachDiagnostic(bestPayload!);
+              setCachedPost(canonicalUrl, finalPayload);
+              if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
+              return finalPayload;
+            }
+            if (sawBrokenEmbed && res.broken && !bestPayload?.success) {
+              break;
+            }
+          } catch {
+            // Continue to next fallback
+          }
         }
       }
-    }
 
-    res.json({
-      success: true,
-      post: {
-        ...post,
-        id: `ig_${cleanId}`,
-        thumbnailUrl: localThumbnailUrl,
-        additionalSlides: additionalSlides.length > 0 ? additionalSlides : post.additionalSlides,
-        phash: phash || undefined,
-        thumbnailStatus: "success"
-      }
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// API: Batch Find Visual Duplicates using Hamming Distance of pHash
-app.post("/api/find-duplicates", (req, res) => {
-  const posts = req.body?.posts;
-  const threshold = typeof req.body?.threshold === "number" ? req.body.threshold : 10;
-  if (!Array.isArray(posts) || posts.length === 0) {
-    res.json({ success: true, duplicateGroups: [] });
-    return;
-  }
-
-  const validPosts = posts.filter(p => p && p.id && p.phash);
-  const visited = new Set<string>();
-  const duplicateGroups: Array<{ primaryId: string; duplicates: Array<{ id: string; distance: number }> }> = [];
-
-  for (let i = 0; i < validPosts.length; i++) {
-    const p1 = validPosts[i];
-    if (visited.has(p1.id)) continue;
-
-    const group: Array<{ id: string; distance: number }> = [];
-    for (let j = i + 1; j < validPosts.length; j++) {
-      const p2 = validPosts[j];
-      if (visited.has(p2.id)) continue;
-      const dist = calculateHammingDistance(p1.phash, p2.phash);
-      if (dist <= threshold) {
-        visited.add(p2.id);
-        group.push({ id: p2.id, distance: dist });
+      if (bestPayload?.success && isPayloadComplete(bestPayload)) {
+        const finalPayload = attachDiagnostic(bestPayload);
+        setCachedPost(canonicalUrl, finalPayload);
+        if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
+        return finalPayload;
+      } else if (!bestPayload?.success && sawRateLimit && fallbackNegative) {
+        const finalNeg = attachDiagnostic(fallbackNegative);
+        setCachedPost(canonicalUrl, finalNeg);
+        return finalNeg;
+      } else if (!bestPayload?.success && fallbackNegative?.statusType === 'not_found') {
+        const finalNeg = attachDiagnostic(fallbackNegative);
+        setCachedPost(canonicalUrl, finalNeg);
+        return finalNeg;
       }
     }
 
-    if (group.length > 0) {
-      visited.add(p1.id);
-      duplicateGroups.push({
-        primaryId: p1.id,
-        duplicates: group
-      });
-    }
-  }
+    // Strategy 2: Public Post HTML (stops immediately on login/challenge redirect)
+    if (timeLeft() > 900 && !sawBrokenEmbed && !sawRateLimit) {
+      await acquireUpstreamSlot();
+      try {
+        const cleanTarget = new URL(canonicalUrl);
+        const htmlTimeout = Math.min(2800, Math.max(700, timeLeft() - 250));
+        const htmlRes = await fetchWithSafeRedirects(
+          cleanTarget,
+          {
+            'User-Agent': EMBED_USER_AGENTS[2],
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          'instagram',
+          htmlTimeout
+        );
+        lastHttpStatus = htmlRes.status;
 
-  res.json({ success: true, duplicateGroups, totalGroups: duplicateGroups.length });
-});
-
-// API: Test/Check Instagram Session Cookie Health
-app.post("/api/check-session", async (req, res) => {
-  const configPath = path.join(process.cwd(), "scripts", "scraping_config.json");
-  let sessionCookie = req.body?.session_cookie;
-  let username = req.body?.username;
-
-  if (!sessionCookie && fs.existsSync(configPath)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-      sessionCookie = cfg.session_cookie || "";
-      if (!username) username = cfg.username || "";
-    } catch (e) {}
-  }
-
-  if (!sessionCookie || sessionCookie.trim() === "" || sessionCookie === "●●●●●●●●●●●●") {
-    res.json({
-      success: false,
-      authenticated: false,
-      message: "No active session cookie configured. Instagram requests will run anonymously with standard rate limits."
-    });
-    return;
-  }
-
-  try {
-    const testUrl = "https://i.instagram.com/api/v1/accounts/current_user/?edit=true";
-    const customHeaders: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-      'X-IG-App-ID': '936619743392459',
-      'X-ASBD-ID': '198387',
-      'Cookie': `sessionid=${sessionCookie}; csrftoken=missing${username ? `; ds_user_id=${username}` : ''}`,
-      'Accept': '*/*'
-    };
-
-    const response = await fetchWithTimeout(testUrl, { headers: customHeaders }, 4000);
-    if (response.ok) {
-      const data = await response.json();
-      const user = data?.user;
-      res.json({
-        success: true,
-        authenticated: true,
-        username: user?.username || username || "Active User",
-        fullName: user?.full_name || "",
-        message: `Session verified active! Authenticated as @${user?.username || username || 'user'}.`
-      });
-      return;
-    } else {
-      res.json({
-        success: false,
-        authenticated: false,
-        httpStatus: response.status,
-        message: `Session cookie returned HTTP ${response.status}. It may have expired or Instagram requires re-verification.`
-      });
-      return;
-    }
-  } catch (err: any) {
-    res.json({
-      success: false,
-      authenticated: false,
-      error: err.message,
-      message: "Could not reach Instagram verification servers. Check your proxy or network connection."
-    });
-  }
-});
-
-// API: Scrape Diagnostics Testing Endpoint
-app.post("/api/scrape-diagnostics", async (req, res) => {
-  const { url, shortcode, engine } = req.body;
-  const target = shortcode || getShortcode(url || "") || "C_pZ86hMaVd";
-  console.log(`[Scrape Diagnostics] Testing engine: ${engine} with target: ${target}`);
-  try {
-    let result: any = null;
-    if (engine === "instaloader") {
-      result = await runInstaloaderExtraction(target);
-    } else {
-      result = await runAhmedRangelScraper(target);
-    }
-    res.json({ success: true, engine, target, result });
-  } catch (err: any) {
-    res.json({ success: false, engine, target, error: err.message });
-  }
-});
-
-// Server-Side Background Scrape Worker Engine
-interface ServerQueueItem {
-  id: string;
-  url: string;
-  mediaType?: string;
-  attempts: number;
-  priority?: "high" | "normal";
-}
-const serverScrapeQueue: ServerQueueItem[] = [];
-const serverQueueStatusMap = new Map<string, { status: "pending" | "processing" | "success" | "failed"; path?: string; phash?: string; additionalSlides?: string[]; error?: string }>();
-let isServerQueueProcessing = false;
-
-async function processServerScrapeQueue() {
-  if (isServerQueueProcessing) return;
-  isServerQueueProcessing = true;
-
-  console.log(`[Server Background Queue Worker] Starting execution of ${serverScrapeQueue.length} queued background scrape tasks...`);
-
-  while (serverScrapeQueue.length > 0) {
-    const item = serverScrapeQueue.shift();
-    if (!item) break;
-
-    serverQueueStatusMap.set(item.id, { status: "processing" });
-
-    try {
-      console.log(`[Server Background Queue Worker] Processing item ${item.id} (${item.url})`);
-      const result = await scrapeInstagramImage(item.url, item.id, false, item.mediaType);
-      
-      if (result.success && result.path) {
-        serverQueueStatusMap.set(item.id, {
-          status: "success",
-          path: result.path,
-          phash: (result as any).phash,
-          additionalSlides: (result as any).additionalSlides
-        });
-      } else {
-        serverQueueStatusMap.set(item.id, { status: "failed", error: result.reason || "Extraction failed" });
-      }
-    } catch (err: any) {
-      serverQueueStatusMap.set(item.id, { status: "failed", error: err.message });
-    }
-
-    // Polite jittered stagger delay between server background scrapes (200-400ms)
-    await new Promise((r) => setTimeout(r, Math.floor(Math.random() * 200) + 200));
-  }
-
-  isServerQueueProcessing = false;
-  console.log(`[Server Background Queue Worker] Finished all background queue items.`);
-}
-
-// API: Queue Background Scrape Tasks (Offloaded from Client/Service Worker)
-app.post("/api/queue-background-scrape", (req, res) => {
-  const { posts } = req.body;
-  if (!Array.isArray(posts)) {
-    res.status(400).json({ success: false, error: "posts must be an array of { id, url, mediaType, priority } objects." });
-    return;
-  }
-
-  let queuedCount = 0;
-  for (const p of posts) {
-    if (!p.id || !p.url) continue;
-    
-    // Skip if already completed or in queue
-    const current = serverQueueStatusMap.get(p.id);
-    if (current && (current.status === "success" || current.status === "processing")) continue;
-
-    serverQueueStatusMap.set(p.id, { status: "pending" });
-    const queueItem: ServerQueueItem = {
-      id: p.id,
-      url: p.url,
-      mediaType: p.mediaType,
-      attempts: 0,
-      priority: p.priority || "normal"
-    };
-
-    if (p.priority === "high") {
-      serverScrapeQueue.unshift(queueItem); // High-priority viewport items jump to front
-    } else {
-      serverScrapeQueue.push(queueItem);
-    }
-    queuedCount++;
-  }
-
-  // Trigger non-blocking async queue worker
-  processServerScrapeQueue().catch((err) => console.error("[Server Queue Worker Error]:", err));
-
-  res.json({
-    success: true,
-    queuedCount,
-    totalInQueue: serverScrapeQueue.length
-  });
-});
-
-// API: Pool Statistics
-app.get("/api/scraper-pool-stats", (req, res) => {
-  res.json({
-    success: true,
-    pool: sessionPool.getPoolStats(),
-    queue: {
-      totalInQueue: serverScrapeQueue.length,
-      isProcessing: isServerQueueProcessing,
-      trackedCount: serverQueueStatusMap.size
-    }
-  });
-});
-
-// API: Check status of background queued items
-app.get("/api/background-queue-status", (req, res) => {
-  const ids = typeof req.query.ids === "string" ? req.query.ids.split(",") : [];
-  const results: Record<string, any> = {};
-
-  if (ids.length > 0) {
-    for (const id of ids) {
-      results[id] = serverQueueStatusMap.get(id) || { status: "unknown" };
-    }
-  } else {
-    // Return summary statistics
-    let pending = 0, processing = 0, success = 0, failed = 0;
-    serverQueueStatusMap.forEach((val) => {
-      if (val.status === "pending") pending++;
-      else if (val.status === "processing") processing++;
-      else if (val.status === "success") success++;
-      else if (val.status === "failed") failed++;
-    });
-    results["_summary"] = { pending, processing, success, failed, totalTracked: serverQueueStatusMap.size };
-  }
-
-  res.json({ success: true, queue: results });
-});
-
-// API: Vacuum orphan/deleted thumbnails
-app.post("/api/vacuum-thumbnails", async (req, res) => {
-  const { activeIds } = req.body;
-  if (!Array.isArray(activeIds)) {
-    res.status(400).json({ success: false, error: "activeIds must be an array of string keys." });
-    return;
-  }
-
-  try {
-    if (!fs.existsSync(THUMBNAILS_DIR)) {
-      res.json({ success: true, deletedCount: 0 });
-      return;
-    }
-
-    const files = await fs.promises.readdir(THUMBNAILS_DIR);
-    let deletedCount = 0;
-    const activeIdSet = new Set(activeIds.map((id: string) => id.replace(/[^a-zA-Z0-9_-]/g, '_')));
-
-    for (const file of files) {
-      const ext = path.extname(file);
-      if (ext === '.jpg' || ext === '.svg') {
-        const nameWithoutExt = path.basename(file, ext);
-        if (!activeIdSet.has(nameWithoutExt)) {
-          const filePath = path.join(THUMBNAILS_DIR, file);
-          await fs.promises.unlink(filePath);
-          deletedCount++;
-        }
-      }
-    }
-
-    console.log(`[Vacuum Cleaner] Removed ${deletedCount} orphan thumbnail images.`);
-    res.json({ success: true, deletedCount });
-  } catch (err: any) {
-    console.error(`[Vacuum Cleaner] Error cleaning orphan thumbnails:`, err.message);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// API: Research creators, hashtags, or trends using Google Search Grounding
-app.post("/api/research", async (req, res) => {
-  const { query, creatorUsername, hashtags } = req.body;
-  
-  if (!query && !creatorUsername && (!hashtags || hashtags.length === 0)) {
-    res.status(400).json({ success: false, error: "Missing required parameters: query, creatorUsername, or hashtags." });
-    return;
-  }
-
-  try {
-    const ai = getAiClient();
-    
-    let prompt = "";
-    if (query) {
-      prompt = query;
-    } else if (creatorUsername) {
-      prompt = `Tell me more about the Instagram creator @${creatorUsername}. Please do a Google Search to find:
-1. What niche or topics do they typically focus on?
-2. What are some of their most popular types of content or trends they participate in?
-3. Are they active on other major platforms (e.g., YouTube, TikTok, Twitter, personal website)?
-Provide a concise, engaging summary and format it cleanly with markdown. Highlight key terms or links if available.`;
-    } else if (hashtags && hashtags.length > 0) {
-      const hashtagsStr = hashtags.map((h: string) => `#${h}`).join(", ");
-      prompt = `Analyze and research the following Instagram hashtags/trends: ${hashtagsStr}. Please do a Google Search to determine:
-1. What general context, community, or niche are these hashtags most commonly used in?
-2. Are there any current trends, recent events, or popular topics associated with these hashtags?
-3. What are some tips for using these hashtags effectively for discovery or community building?
-Provide a concise, informative summary in clean markdown format.`;
-    }
-
-    // Call Gemini with Google Search grounding
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-
-    const text = response.text;
-    
-    // Extract grounding URLs and metadata
-    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-    const sources: Array<{ title: string; url: string }> = [];
-    if (chunks) {
-      for (const chunk of chunks) {
-        if (chunk.web?.uri) {
-          sources.push({
-            title: chunk.web.title || "Web Source",
-            url: chunk.web.uri,
+        if (htmlRes.status >= 300 && htmlRes.status < 400) {
+          if (bestPayload?.success) {
+            const finalOk = attachDiagnostic(bestPayload);
+            setCachedPost(canonicalUrl, finalOk);
+            return finalOk;
+          }
+          const privatePayload = attachDiagnostic({
+            success: false,
+            statusType: 'private_or_login',
+            shortcode,
+            canonicalUrl,
+            message: 'Private or login-only on Instagram. Your bookmark is still saved.',
           });
+          setCachedPost(canonicalUrl, privatePayload);
+          return privatePayload;
         }
+
+        if (htmlRes.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(htmlRes.headers.get('retry-after'));
+          recordServerSignal('rate_limit', retryAfterMs);
+          if (bestPayload?.success) {
+            const finalOk = attachDiagnostic(bestPayload);
+            setCachedPost(canonicalUrl, finalOk);
+            return finalOk;
+          }
+          const rateLimited = attachDiagnostic({
+            success: false,
+            statusType: 'rate_limited',
+            shortcode,
+            canonicalUrl,
+            retryAfterMs,
+            message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+          });
+          setCachedPost(canonicalUrl, rateLimited);
+          return rateLimited;
+        }
+
+        if (htmlRes.status === 404 && !bestPayload?.success) {
+          const notFound = attachDiagnostic({
+            success: false,
+            statusType: 'not_found',
+            shortcode,
+            canonicalUrl,
+            message: 'This post looks deleted or unavailable on Instagram.',
+          });
+          setCachedPost(canonicalUrl, notFound);
+          return notFound;
+        }
+
+        if (htmlRes.ok) {
+          const html = await readHtmlWithEarlyExit(htmlRes);
+
+          if (html.includes('/accounts/login') || html.includes('Login • Instagram')) {
+            const privatePayload = attachDiagnostic({
+              success: false,
+              statusType: 'private_or_login',
+              shortcode,
+              canonicalUrl,
+              message: 'Private or login-only on Instagram. Your bookmark is still saved.',
+            });
+            setCachedPost(canonicalUrl, privatePayload);
+            return privatePayload;
+          }
+
+          const embedded = parseEmbedHtml(html, shortcode, canonicalUrl, isReel);
+          if (embedded?.success) {
+            recordResult(embedded, 'googlebot', canonicalUrl);
+          }
+
+          const jsonLd = extractJsonLdPost(html, shortcode, canonicalUrl, isReel);
+          if (jsonLd?.success) {
+            recordResult(jsonLd, 'googlebot', canonicalUrl);
+          }
+
+          const ogImage = extractMetaTag(html, ['og:image', 'twitter:image']);
+          const ogVideo = extractMetaTag(html, ['og:video', 'og:video:secure_url']);
+          const ogTitle = extractMetaTag(html, ['og:title', 'twitter:title']);
+          const ogDesc = extractMetaTag(html, ['og:description', 'description', 'og:image:alt']);
+          const ogWidth = normalizePositiveDim(extractMetaTag(html, ['og:image:width']));
+          const ogHeight = normalizePositiveDim(extractMetaTag(html, ['og:image:height']));
+
+          const fallbackImage = ogImage && validateAllowedUrl(ogImage, 'proxy') ? ogImage : undefined;
+
+          let authorName: string | undefined;
+          let caption = ogDesc;
+          if (ogTitle) {
+            const handleMatch = ogTitle.match(/@([A-Za-z0-9_.]+)/);
+            if (handleMatch?.[1]) authorName = handleMatch[1];
+            const quoteMatch = ogTitle.match(/:\s*["“]([\s\S]+)["”]$/);
+            if (quoteMatch?.[1] && (!caption || quoteMatch[1].length > caption.length)) {
+              caption = quoteMatch[1];
+            }
+          }
+          if (ogDesc) {
+            const descHandle = ogDesc.match(/-\s*([A-Za-z0-9_.]+)\s+on\s+/i);
+            if (!authorName && descHandle?.[1]) authorName = descHandle[1];
+            const descCaption = ogDesc.match(/:\s*["“]([\s\S]+)["”]$/);
+            if (descCaption?.[1]) caption = descCaption[1];
+          }
+
+          if (fallbackImage) {
+            const ogPayload: ParsedPostPayload = {
+              success: true,
+              statusType: 'ok',
+              shortcode,
+              canonicalUrl,
+              thumbnailUrl: fallbackImage,
+              mediaUrl: ogVideo && validateAllowedUrl(ogVideo, 'proxy') ? ogVideo : fallbackImage,
+              mediaType: isReel || ogVideo ? 'video' : 'image',
+              width: ogWidth,
+              height: ogHeight,
+              caption,
+              title: caption || ogTitle,
+              description: ogDesc,
+              authorName,
+              authorUrl: authorName ? `https://www.instagram.com/${authorName}/` : undefined,
+              sourceStrategy: 'opengraph',
+            };
+            recordResult(ogPayload, 'googlebot', canonicalUrl);
+          }
+
+          if (bestPayload?.success) {
+            recordServerSignal('ok');
+            const finalOk = attachDiagnostic(bestPayload);
+            setCachedPost(canonicalUrl, finalOk);
+            if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalOk);
+            return finalOk;
+          }
+        }
+      } catch {
+        // Return bestPayload or unavailable
+      } finally {
+        releaseUpstreamSlot();
       }
     }
 
-    res.json({
-      success: true,
-      text,
-      sources,
+    if (bestPayload?.success) {
+      const finalOk = attachDiagnostic(bestPayload);
+      setCachedPost(canonicalUrl, finalOk);
+      if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalOk);
+      return finalOk;
+    }
+
+    const unavailable = attachDiagnostic({
+      success: false,
+      statusType: 'private_or_login',
+      shortcode,
+      canonicalUrl,
+      message: 'Preview unavailable on Instagram right now. Use Open on Instagram to view it.',
     });
-  } catch (err: any) {
-    console.error("[Research API Error]:", err.message);
-    res.status(500).json({ success: false, error: err.message });
+    setCachedPost(canonicalUrl, unavailable);
+    return unavailable;
+  };
+
+  if (skipCache) {
+    return runFetch();
   }
-});
+
+  const flight = runFetch().finally(() => {
+    inFlightPostFetches.delete(initialInfo.canonicalUrl);
+  });
+  inFlightPostFetches.set(initialInfo.canonicalUrl, flight);
+  return flight;
+}
 
 async function startServer() {
-  // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
+  const app = express();
+  const PORT = 3000;
+
+  app.use(cors());
+  app.use(express.json({ limit: '10mb' }));
+
+  process.on('unhandledRejection', (reason) => {
+    console.warn('Unhandled Rejection:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.warn('Uncaught Exception:', err);
+  });
+
+  const thumbnailsDir = path.join(__dirname, 'thumbnails');
+  if (!fs.existsSync(thumbnailsDir)) {
+    fs.mkdirSync(thumbnailsDir, { recursive: true });
+  }
+  app.use('/thumbnails', express.static(thumbnailsDir));
+
+  // Hardened Streaming Media Proxy with redirect validation, Range/206, conditional headers,
+  // in-flight coalescing for non-Range images, and magic-bytes validation.
+  app.get('/api/proxy-image', async (req, res) => {
+    const rawUrl = req.query.url as string;
+    if (!rawUrl) {
+      return res.status(400).send('Missing url parameter');
+    }
+
+    const safeUrl = validateAllowedUrl(rawUrl, 'proxy');
+    if (!safeUrl) {
+      return res.status(400).send('URL is not an allowed HTTPS Instagram media origin');
+    }
+
+    const cacheKey = safeUrl.toString();
+    const rangeHeader = typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range.trim())
+      ? req.headers.range.trim()
+      : undefined;
+    const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+    const ifModifiedSince = typeof req.headers['if-modified-since'] === 'string' ? req.headers['if-modified-since'] : undefined;
+
+    // Fast path: serve recently coalesced small image from in-memory LRU
+    if (!rangeHeader) {
+      const memHit = recentProxyImages.get(cacheKey);
+      if (memHit && memHit.expiresAt > Date.now()) {
+        if (ifNoneMatch && memHit.etag && ifNoneMatch === memHit.etag) {
+          return res.status(304).end();
+        }
+        res.status(200);
+        res.setHeader('Content-Type', memHit.contentType);
+        res.setHeader('Content-Length', String(memHit.body.length));
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+        if (memHit.etag) res.setHeader('ETag', memHit.etag);
+        if (memHit.lastModified) res.setHeader('Last-Modified', memHit.lastModified);
+        return res.end(memHit.body);
+      }
+
+      const existingFlight = inFlightProxyBuffers.get(cacheKey);
+      if (existingFlight) {
+        try {
+          const coalesced = await existingFlight;
+          if (coalesced && coalesced.body.length > 0) {
+            res.status(coalesced.status);
+            res.setHeader('Content-Type', coalesced.contentType);
+            res.setHeader('Content-Length', String(coalesced.body.length));
+            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+            if (coalesced.etag) res.setHeader('ETag', coalesced.etag);
+            if (coalesced.lastModified) res.setHeader('Last-Modified', coalesced.lastModified);
+            return res.end(coalesced.body);
+          }
+        } catch {
+          // fall through to normal fetch
+        }
+      }
+    }
+
+    const upstreamController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        upstreamController.abort();
+      }
+    };
+    req.on('close', onClientClose);
+
+    try {
+      const requestHeaders: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
+        Referer: '',
+      };
+
+      if (rangeHeader) requestHeaders.Range = rangeHeader;
+      if (ifNoneMatch) requestHeaders['If-None-Match'] = ifNoneMatch;
+      if (ifModifiedSince) requestHeaders['If-Modified-Since'] = ifModifiedSince;
+
+      const response = await fetchWithSafeRedirects(
+        safeUrl,
+        requestHeaders,
+        'proxy',
+        10000,
+        upstreamController.signal
+      );
+
+      if (response.status === 304) {
+        return res.status(304).end();
+      }
+
+      if (!response.ok && response.status !== 206) {
+        return res.status(response.status).send('Failed to fetch upstream media');
+      }
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.startsWith('image/') && !contentType.startsWith('video/')) {
+        return res.status(415).send('Unsupported upstream media content type');
+      }
+
+      const declaredLength = Number(response.headers.get('content-length') || '0');
+      if (declaredLength > MAX_PROXY_BYTES) {
+        return res.status(413).send('Media exceeds maximum proxy transfer size');
+      }
+
+      const etag = response.headers.get('etag') || undefined;
+      const lastModified = response.headers.get('last-modified') || undefined;
+
+      if (!response.body) {
+        return res.end();
+      }
+
+      const canCoalesce =
+        !rangeHeader &&
+        contentType.startsWith('image/') &&
+        response.status === 200 &&
+        declaredLength > 0 &&
+        declaredLength <= FETCH_CONFIG.MAX_COALESCED_PROXY_BYTES;
+
+      if (canCoalesce) {
+        const bufferPromise = (async () => {
+          const ab = await response.arrayBuffer();
+          const buf = Buffer.from(ab);
+          if (buf.length < 16) return null;
+          const magic = inspectMediaMagicBytes(buf.subarray(0, 16));
+          if (!magic.valid) return null;
+          if (recentProxyImages.size > 120) {
+            const oldest = recentProxyImages.keys().next().value;
+            if (oldest) recentProxyImages.delete(oldest);
+          }
+          recentProxyImages.set(cacheKey, {
+            expiresAt: Date.now() + 60_000,
+            contentType: magic.detectedMime || contentType,
+            body: buf,
+            etag,
+            lastModified,
+          });
+          return {
+            status: 200,
+            contentType: magic.detectedMime || contentType,
+            body: buf,
+            etag,
+            lastModified,
+          };
+        })();
+        inFlightProxyBuffers.set(cacheKey, bufferPromise);
+        try {
+          const result = await bufferPromise;
+          if (!result) {
+            return res.status(415).send('Invalid upstream media signature');
+          }
+          res.status(200);
+          res.setHeader('Content-Type', result.contentType);
+          res.setHeader('Content-Length', String(result.body.length));
+          res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+          if (etag) res.setHeader('ETag', etag);
+          if (lastModified) res.setHeader('Last-Modified', lastModified);
+          return res.end(result.body);
+        } finally {
+          inFlightProxyBuffers.delete(cacheKey);
+        }
+      }
+
+      // Streaming path with magic-bytes check on the very first chunk
+      const nodeStream = Readable.fromWeb(response.body as any);
+      let streamedBytes = 0;
+      let checkedMagic = Boolean(rangeHeader);
+
+      const sendHeaders = (effectiveType: string) => {
+        res.status(response.status === 206 ? 206 : 200);
+        res.setHeader('Content-Type', effectiveType);
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+        if (etag) res.setHeader('ETag', etag);
+        if (lastModified) res.setHeader('Last-Modified', lastModified);
+        const acceptRanges = response.headers.get('accept-ranges');
+        if (acceptRanges) {
+          res.setHeader('Accept-Ranges', acceptRanges);
+        } else if (effectiveType.startsWith('video/')) {
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+        const contentRange = response.headers.get('content-range');
+        if (contentRange) res.setHeader('Content-Range', contentRange);
+        if (declaredLength > 0) res.setHeader('Content-Length', String(declaredLength));
+      };
+
+      nodeStream.on('data', (chunk: Buffer) => {
+        streamedBytes += chunk.length;
+        if (streamedBytes > MAX_PROXY_BYTES) {
+          upstreamController.abort();
+          nodeStream.destroy(new Error('Stream exceeded max proxy transfer size'));
+          return;
+        }
+        if (!checkedMagic) {
+          checkedMagic = true;
+          const magic = inspectMediaMagicBytes(chunk.subarray(0, 16));
+          if (!magic.valid && chunk.length >= 12) {
+            upstreamController.abort();
+            nodeStream.destroy(new Error('Invalid media signature'));
+            if (!res.headersSent) {
+              res.status(415).send('Invalid upstream media signature');
+            }
+            return;
+          }
+          sendHeaders(magic.detectedMime || contentType);
+        }
+        if (!res.headersSent) {
+          sendHeaders(contentType);
+        }
+        res.write(chunk);
+      });
+
+      nodeStream.on('end', () => {
+        if (!res.headersSent) sendHeaders(contentType);
+        if (!res.writableEnded) res.end();
+      });
+
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).send('Error streaming media');
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+    } catch (error: any) {
+      if (upstreamController.signal.aborted && res.writableEnded) {
+        return;
+      }
+      if (!res.headersSent) {
+        const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+        res.status(isTimeout ? 504 : 502).send(isTimeout ? 'Upstream media timed out' : 'Error proxying media');
+      }
+    } finally {
+      req.off('close', onClientClose);
+    }
+  });
+
+  // Unified public post metadata + media resolver (with compatible /api/fetch-thumbnail alias)
+  const handleFetchPost = async (req: express.Request, res: express.Response) => {
+    const { url, forceRefresh } = req.body || {};
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ error: 'Missing url' });
+    }
+
+    const safeUrl = validateAllowedUrl(url, 'instagram');
+    if (!safeUrl) {
+      return res.status(400).json({ error: 'Only public HTTPS Instagram post URLs are supported' });
+    }
+
+    try {
+      const result = await fetchPublicInstagramPost(safeUrl, Boolean(forceRefresh));
+      if (result.statusType === 'rate_limited') {
+        if (result.retryAfterMs) {
+          res.setHeader('Retry-After', String(Math.ceil(result.retryAfterMs / 1000)));
+        }
+        return res.status(429).json(result);
+      }
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(502).json({ error: err?.message || 'Upstream request failed' });
+    }
+  };
+
+  app.post('/api/fetch-post', handleFetchPost);
+  app.post('/api/fetch-thumbnail', handleFetchPost);
+
+  // Streaming NDJSON batch resolver for fast paced bulk imports
+  app.post('/api/fetch-posts-batch', async (req, res) => {
+    const rawUrls = req.body?.urls;
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+    if (!Array.isArray(rawUrls) || rawUrls.length === 0) {
+      return res.status(400).json({ error: 'Expected non-empty urls array' });
+    }
+
+    const limitedUrls = rawUrls.slice(0, 100).filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const workers = Math.min(FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY, limitedUrls.length);
+    let cursor = 0;
+
+    const runWorker = async () => {
+      while (cursor < limitedUrls.length && !clientClosed) {
+        const index = cursor++;
+        const rawUrl = limitedUrls[index];
+        const safeUrl = validateAllowedUrl(rawUrl, 'instagram');
+        if (!safeUrl) {
+          if (!res.writableEnded) {
+            res.write(
+              JSON.stringify({
+                index,
+                url: rawUrl,
+                result: {
+                  success: false,
+                  statusType: 'not_found',
+                  shortcode: '',
+                  canonicalUrl: rawUrl,
+                  message: 'Unsupported URL',
+                },
+              }) + '\n'
+            );
+          }
+          continue;
+        }
+        try {
+          const result = await fetchPublicInstagramPost(safeUrl, forceRefresh);
+          if (!clientClosed && !res.writableEnded) {
+            res.write(JSON.stringify({ index, url: rawUrl, result }) + '\n');
+          }
+        } catch (err: any) {
+          if (!clientClosed && !res.writableEnded) {
+            res.write(
+              JSON.stringify({
+                index,
+                url: rawUrl,
+                result: {
+                  success: false,
+                  statusType: 'private_or_login',
+                  shortcode: '',
+                  canonicalUrl: rawUrl,
+                  message: err?.message || 'Fetch error',
+                },
+              }) + '\n'
+            );
+          }
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  // Lightweight health endpoint for server fetch engine status
+  app.get('/api/fetch-health', (_req, res) => {
+    res.json({
+      circuitBreakerOpen: isServerCircuitOpen(),
+      circuitOpenUntil: isServerCircuitOpen() ? serverCircuitOpenUntil : 0,
+      cacheEntries: postMetadataCache.size,
+      uaStats: uaHealthStats,
+      preferredUaOrder: getPreferredUaOrder().map(i => EMBED_UA_LABELS[i]),
+    });
+  });
+
+  const distDir = path.join(__dirname, 'dist');
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    const nestedAppletDist = path.join(distDir, 'app', 'applet');
+    if (fs.existsSync(nestedAppletDist)) {
+      app.use(express.static(nestedAppletDist));
+    }
+
+    app.get('*', (_req, res) => {
+      const candidates = [
+        path.join(distDir, 'index.html'),
+        path.join(distDir, 'app', 'applet', 'index.html'),
+      ];
+      for (const c of candidates) {
+        if (fs.existsSync(c)) return res.sendFile(c);
+      }
+      return res.sendFile(path.join(__dirname, 'index.html'));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+const isMainModule =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isMainModule) {
+  startServer();
+}
