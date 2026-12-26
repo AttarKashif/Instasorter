@@ -28,8 +28,11 @@ export function getFriendlyMediaError(rawError?: string): string {
   if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('abort')) {
     return 'Preview took too long and was skipped.';
   }
-  if (lower.includes('404') || lower.includes('deleted')) {
-    return 'This post may be deleted or unavailable.';
+  if (lower.includes('age- or region-restricted') || lower.includes('age-restricted') || lower.includes('geoblock') || lower.includes('under 18') || lower.includes('under 21') || lower.includes('under 13')) {
+    return 'Age- or region-restricted on Instagram. Open in the Instagram app while signed in to view.';
+  }
+  if (lower.includes('404') || lower.includes('deleted') || lower.includes('unavailable on instagram web')) {
+    return 'Unavailable on Instagram web — it may be deleted, archived, or only viewable in the Instagram app.';
   }
   if (lower.includes('placeholder') || lower.includes('logo')) {
     return 'Instagram returned a placeholder image instead of post media.';

@@ -7,6 +7,12 @@ interface IosSearchBarProps {
   placeholder?: string;
   className?: string;
   ariaLabel?: string;
+  id?: string;
+  inputRef?: React.RefObject<HTMLInputElement>;
+  autoFocus?: boolean;
+  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+  onFocus?: React.FocusEventHandler<HTMLInputElement>;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
 }
 
 /**
@@ -18,6 +24,12 @@ export const IosSearchBar: React.FC<IosSearchBarProps> = ({
   placeholder = 'Search',
   className = '',
   ariaLabel,
+  id,
+  inputRef,
+  autoFocus,
+  onKeyDown,
+  onFocus,
+  onBlur,
 }) => {
   return (
     <div className={`relative min-w-0 ${className}`}>
@@ -26,12 +38,18 @@ export const IosSearchBar: React.FC<IosSearchBarProps> = ({
         style={{ color: 'var(--ios-tertiary-label)' }}
       />
       <input
+        id={id}
+        ref={inputRef}
         type="text"
         value={value}
+        autoFocus={autoFocus}
         onChange={e => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
+        onFocus={onFocus}
+        onBlur={onBlur}
         placeholder={placeholder}
         aria-label={ariaLabel || placeholder}
-        className="ios-input w-full rounded-full pl-10 pr-10 py-2 text-[14px] sm:text-[13px] focus:outline-none min-h-[44px] sm:min-h-[38px]"
+        className="ios-input w-full rounded-full pl-10 pr-10 py-2 text-[14px] sm:text-[13px] focus:outline-none min-h-[44px] sm:min-h-[36px]"
       />
       {value && (
         <button

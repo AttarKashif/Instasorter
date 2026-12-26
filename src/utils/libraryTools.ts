@@ -2,28 +2,53 @@ import { Post } from '../types';
 
 export interface DuplicateGroup {
   key: string;
+  reason?: 'url' | 'content';
   posts: Post[];
 }
 
 /**
- * Finds duplicate bookmarks sharing the same shortcode or canonical URL.
+ * Finds duplicate bookmarks sharing the same shortcode/canonical URL, or identical contentHash reposts.
  */
 export function findDuplicatePosts(posts: Post[]): DuplicateGroup[] {
-  const groups = new Map<string, Post[]>();
+  const urlGroups = new Map<string, Post[]>();
+  const hashGroups = new Map<string, Post[]>();
+
   for (const post of posts) {
     const cleanUrl = (post.canonicalUrl || post.postUrl || '').split('?')[0].replace(/\/+$/, '').toLowerCase();
-    const key = (post.shortcode && post.shortcode.trim().toLowerCase()) || cleanUrl;
-    if (!key) continue;
-    const list = groups.get(key) || [];
-    list.push(post);
-    groups.set(key, list);
+    const urlKey = (post.shortcode && post.shortcode.trim().toLowerCase()) || cleanUrl;
+    if (urlKey) {
+      const list = urlGroups.get(urlKey) || [];
+      list.push(post);
+      urlGroups.set(urlKey, list);
+    }
+    const hash = (post.contentHash || '').trim();
+    if (hash && hash.length >= 12) {
+      const list = hashGroups.get(hash) || [];
+      list.push(post);
+      hashGroups.set(hash, list);
+    }
   }
-  return Array.from(groups.entries())
-    .filter(([, list]) => list.length > 1)
-    .map(([key, list]) => ({
-      key,
-      posts: list.sort((a, b) => (a.importedAt || a.createdAt) - (b.importedAt || b.createdAt)),
-    }));
+
+  const results: DuplicateGroup[] = [];
+  const groupedPostIds = new Set<string>();
+
+  for (const [key, list] of urlGroups.entries()) {
+    if (list.length > 1) {
+      const sorted = list.sort((a, b) => (a.importedAt || a.createdAt) - (b.importedAt || b.createdAt));
+      sorted.forEach(p => groupedPostIds.add(p.id));
+      results.push({ key, reason: 'url', posts: sorted });
+    }
+  }
+
+  for (const [hash, list] of hashGroups.entries()) {
+    const remaining = list.filter(p => !groupedPostIds.has(p.id));
+    if (remaining.length > 1) {
+      const sorted = remaining.sort((a, b) => (a.importedAt || a.createdAt) - (b.importedAt || b.createdAt));
+      results.push({ key: `hash:${hash.slice(0, 12)}`, reason: 'content', posts: sorted });
+    }
+  }
+
+  return results;
 }
 
 /**

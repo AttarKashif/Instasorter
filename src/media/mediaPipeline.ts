@@ -8,14 +8,17 @@ import {
   StorageSettings,
 } from '../types';
 import { DEFAULT_STORAGE_SETTINGS, localDb } from '../storage/indexedDbStore';
+import { generateDownscaledThumb } from '../utils/thumbGenerator';
 import {
   decodeHtmlEntities,
   extractCdnExpiryMs,
   extractHashtags,
+  extractShortcode,
   isCdnUrlExpired,
   isPlaceholderInstagramMediaUrl,
   isSafeHttpUrl,
   isSuspiciousPlaceholderDimensions,
+  isVideoMediaUrl,
 } from '../utils/instagram';
 import { fetchWithTimeout } from '../utils/mediaStatus';
 import { FETCH_CONFIG } from '../../shared/instagramConfig';
@@ -44,6 +47,10 @@ export interface MediaQueueSnapshot {
   suspectedPlaceholderCount: number;
   timeoutCount: number;
   dataSaverActive: boolean;
+  reasonCounts: Partial<Record<FetchReasonCode, number>>;
+  partialCount: number;
+  followerTabActive: boolean;
+  urgentCount: number;
 }
 
 export interface MediaCompletionEvent {
@@ -72,6 +79,10 @@ export interface MediaCompletionEvent {
   contentHash?: string;
   fetchDiagnostic?: FetchDiagnostic;
   tags?: string[];
+  mediaUrl?: string;
+  thumbnailUrl?: string;
+  resolvedCanonicalUrl?: string;
+  isPartialMetadata?: boolean;
 }
 
 export interface BatchStreamItem {
@@ -80,18 +91,36 @@ export interface BatchStreamItem {
   result: any;
 }
 
+type BinaryFailureReason =
+  | 'cdn_expired'
+  | 'rate_limited'
+  | 'timeout'
+  | 'bad_content_type'
+  | 'proxy_failed';
+
+interface BinaryFetchResult {
+  blob: Blob | null;
+  status?: number;
+  failureReason?: BinaryFailureReason;
+}
+
 type SnapshotListener = (snapshot: MediaQueueSnapshot) => void;
 type CompleteListener = (event: MediaCompletionEvent) => void;
 
-const MAX_TRANSIENT_RETRIES = 2;
-const RETRY_BASE_DELAY_MS = 1200;
-const FETCH_POST_TIMEOUT_MS = 7500;
-const PROXY_MEDIA_TIMEOUT_MS = 8500;
+const RETRY_BACKOFF_MS = [2_000, 8_000, 30_000, 120_000];
+const MAX_TRANSIENT_RETRIES = RETRY_BACKOFF_MS.length;
+const QUIET_SWEEP_DELAY_MS = 120_000;
+const MAX_URGENT_POST_IDS = 40;
+const FETCH_POST_TIMEOUT_MS = 13000;
+const PROXY_MEDIA_TIMEOUT_MS = 10000;
 const LOCAL_CHECK_TIMEOUT_MS = 1500;
 const RATE_LIMIT_COOLDOWN_MS = 30000;
+const AIMD_RECOVERY_SUCCESS_THRESHOLD = 8;
 const MAX_CACHED_CAROUSEL_SLIDES = FETCH_CONFIG.MAX_CACHED_CAROUSEL_SLIDES;
 const SLIDE_CACHE_CONCURRENCY = FETCH_CONFIG.SLIDE_CACHE_CONCURRENCY;
 const GRID_THUMB_MAX_DIM = 480;
+const LEADER_LOCK_NAME = 'instasorter-media-pipeline';
+const SYNC_CHANNEL_NAME = 'instasorter-media-sync';
 
 function isDataSaverEnabled(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -156,7 +185,9 @@ async function generateGridThumbnailBlob(
 ): Promise<Blob | null> {
   if (!mimeType.startsWith('image/')) return null;
   if (width && height && Math.max(width, height) <= GRID_THUMB_MAX_DIM + 80) return null;
-  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') return null;
+  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') {
+    return generateDownscaledThumb(blob, GRID_THUMB_MAX_DIM, 0.78);
+  }
   try {
     const bitmap = await createImageBitmap(blob);
     const maxDim = Math.max(bitmap.width, bitmap.height);
@@ -171,20 +202,24 @@ async function generateGridThumbnailBlob(
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       bitmap.close?.();
-      return null;
+      return generateDownscaledThumb(blob, GRID_THUMB_MAX_DIM, 0.78);
     }
     ctx.drawImage(bitmap, 0, 0, tw, th);
     bitmap.close?.();
     const thumb = await canvas.convertToBlob({ type: 'image/webp', quality: 0.78 });
     return thumb && thumb.size > 0 && thumb.size < blob.size ? thumb : null;
   } catch {
-    return null;
+    return generateDownscaledThumb(blob, GRID_THUMB_MAX_DIM, 0.78);
   }
 }
 
 export class MediaRetrievalPipeline {
   private jobs = new Map<string, MediaJob>();
   private inFlight = new Set<string>();
+  private inFlightHeavy = new Set<string>();
+  private urgentPostIds = new Set<string>();
+  private prefetchedMetaMap = new Map<string, any>();
+  private prefetchedWaiters = new Map<string, Promise<any>>();
   private jobControllers = new Map<string, AbortController>();
   private forceRefreshSet = new Set<string>();
   private forceVideoDownloadSet = new Set<string>();
@@ -192,6 +227,9 @@ export class MediaRetrievalPipeline {
   private isDispatching = false;
   private cooldownUntil = 0;
   private consecutiveTransientFailures = 0;
+  private consecutiveRateLimits = 0;
+  private consecutiveSuccesses = 0;
+  private aimdConcurrencyCap: number | null = null;
   private circuitBreakerOpen = false;
   private settings: StorageSettings = { ...DEFAULT_STORAGE_SETTINGS };
   private snapshotListeners = new Set<SnapshotListener>();
@@ -202,13 +240,26 @@ export class MediaRetrievalPipeline {
   private hashOccurrences = new Map<string, Set<string>>();
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
+  private quietSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private quietSweepScheduled = false;
+  private quietSweepDone = false;
+  private leaderRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasLeaderLock = false;
+  private leaderLockRelease: (() => void) | null = null;
+  private followerTabActive = false;
+  private syncChannel: BroadcastChannel | null = null;
   private snapshotEmitTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSnapshotEmitAt = 0;
   private rateLimitCooldownMs: number;
+  private retryBackoffMs: number[];
   private initialized = false;
 
-  constructor(options?: { rateLimitCooldownMs?: number }) {
+  constructor(options?: { rateLimitCooldownMs?: number; retryBackoffMs?: number[] }) {
     this.rateLimitCooldownMs = options?.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS;
+    this.retryBackoffMs =
+      options?.retryBackoffMs && options.retryBackoffMs.length > 0
+        ? options.retryBackoffMs
+        : RETRY_BACKOFF_MS;
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
         this.emitSnapshot();
@@ -219,38 +270,105 @@ export class MediaRetrievalPipeline {
       window.addEventListener('offline', () => {
         this.emitSnapshot();
       });
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          this.syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+          this.syncChannel.addEventListener('message', event => {
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'leader_active' && !this.hasLeaderLock) {
+              if (!this.followerTabActive) {
+                this.followerTabActive = true;
+                this.emitSnapshot();
+              }
+            } else if (msg.type === 'leader_idle' && !this.hasLeaderLock) {
+              if (this.followerTabActive) {
+                this.followerTabActive = false;
+                this.emitSnapshot();
+                if (!this.isPaused && this.checkOnline() && this.hasRunnableJobs()) {
+                  void this.processLoop();
+                }
+              }
+            }
+          });
+        } catch {
+          this.syncChannel = null;
+        }
+      }
     }
   }
 
-  public async init(): Promise<void> {
+  public async init(preloadedBookmarks?: Post[]): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
     try {
       this.settings = await localDb.getSettings();
-      const persistedJobs = await localDb.getAllMediaJobs();
+      const [persistedJobs, alreadyHealedV2] = await Promise.all([
+        localDb.getAllMediaJobs(),
+        localDb.getSettingFlag('self_heal_unavailable_v2'),
+      ]);
       const now = Date.now();
       const jobsToPersist: MediaJob[] = [];
+      let didHealNon404V2 = false;
       for (const job of persistedJobs) {
+        let modified = false;
         if (job.status === 'downloading') {
           job.status = 'pending';
           job.nextRetryAt = now;
           job.updatedAt = now;
-          jobsToPersist.push(job);
+          modified = true;
         } else if (job.status === 'failed' && !job.permanentFailure) {
           job.status = 'pending';
           job.retryCount = 0;
           job.nextRetryAt = now;
           job.updatedAt = now;
+          modified = true;
+        }
+        // Unstick previously imported Reels that were blocked at priority 3 when downloadVideos is off
+        if (job.mediaType === 'video' && job.priority === 3 && job.status === 'pending') {
+          job.priority = 1;
+          job.nextRetryAt = Math.min(job.nextRetryAt || 0, now);
+          job.updatedAt = now;
+          modified = true;
+        }
+        // Always self-heal posts that were wrongly marked permanently unavailable after /api/fetch-post succeeded.
+        // On the first launch after upgrading to the oEmbed + transient-aware fetcher, also self-heal
+        // previously misclassified non-404 unavailable jobs once without endlessly looping genuinely private posts.
+        const isProxyFailOnPublicPost = job.diagnostic?.statusType === 'ok';
+        const isNon404LegacyUnavailable =
+          !alreadyHealedV2 &&
+          Boolean(job.diagnostic) &&
+          job.diagnostic?.statusType !== 'not_found' &&
+          job.diagnostic?.httpStatus !== 404;
+        if (
+          job.status === 'not_available' &&
+          job.reasonCode !== 'placeholder_suspected' &&
+          (isProxyFailOnPublicPost || isNon404LegacyUnavailable)
+        ) {
+          job.status = 'pending';
+          job.permanentFailure = false;
+          job.retryCount = 0;
+          job.nextRetryAt = now;
+          job.lastError = undefined;
+          job.updatedAt = now;
+          this.forceRefreshSet.add(job.postId);
+          modified = true;
+          if (isNon404LegacyUnavailable) didHealNon404V2 = true;
+        }
+        if (modified) {
           jobsToPersist.push(job);
         }
         this.jobs.set(job.postId, job);
       }
       if (jobsToPersist.length > 0) {
-        await Promise.all(jobsToPersist.map(j => localDb.putMediaJob(j)));
+        await localDb.bulkPutMediaJobs(jobsToPersist);
       }
-      // Seed placeholder hash map from existing bookmarks
-      const db = await localDb.getDb();
-      const bookmarks = await db.getAll('bookmarks');
+      if (!alreadyHealedV2 && (didHealNon404V2 || persistedJobs.length > 0)) {
+        await localDb.setSettingFlag('self_heal_unavailable_v2', true);
+      }
+      // Seed placeholder hash map from preloaded bookmarks (avoids a duplicate 20k IndexedDB scan on startup)
+      const bookmarks =
+        preloadedBookmarks ?? (await (await localDb.getDb()).getAll('bookmarks'));
       for (const bm of bookmarks) {
         if (bm.contentHash && (bm.mediaSizeBytes || 0) >= 1024 && (bm.mediaSizeBytes || 0) <= FETCH_CONFIG.PLACEHOLDER_HASH_MAX_BYTES) {
           let set = this.hashOccurrences.get(bm.contentHash);
@@ -316,6 +434,8 @@ export class MediaRetrievalPipeline {
     let incompleteCarouselCount = 0;
     let suspectedPlaceholderCount = 0;
     let timeoutCount = 0;
+    let partialCount = 0;
+    const reasonCounts: Partial<Record<FetchReasonCode, number>> = {};
     const byPriority: Record<MediaPriority, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
 
     for (const job of this.jobs.values()) {
@@ -332,6 +452,12 @@ export class MediaRetrievalPipeline {
         notAvailable += 1;
       } else if (job.status === 'cancelled') {
         cancelled += 1;
+      }
+      if (job.reasonCode && job.reasonCode !== 'ok') {
+        reasonCounts[job.reasonCode] = (reasonCounts[job.reasonCode] || 0) + 1;
+      }
+      if (job.isPartialMetadata || job.reasonCode === 'oembed_partial') {
+        partialCount += 1;
       }
       if (job.reasonCode === 'incomplete_carousel') incompleteCarouselCount += 1;
       if (job.reasonCode === 'placeholder_suspected' || job.diagnostic?.suspectedPlaceholder) {
@@ -387,6 +513,10 @@ export class MediaRetrievalPipeline {
       suspectedPlaceholderCount,
       timeoutCount,
       dataSaverActive: isDataSaverEnabled(),
+      reasonCounts,
+      partialCount,
+      followerTabActive: this.followerTabActive,
+      urgentCount: this.urgentPostIds.size,
     };
   }
 
@@ -416,8 +546,9 @@ export class MediaRetrievalPipeline {
 
   private emitSnapshot(immediate = false): void {
     if (this.snapshotListeners.size === 0) return;
+    const throttleMs = this.jobs.size > 2000 ? 600 : 220;
     const elapsed = Date.now() - this.lastSnapshotEmitAt;
-    if (immediate || elapsed >= 220) {
+    if (immediate || elapsed >= throttleMs) {
       if (this.snapshotEmitTimer) {
         clearTimeout(this.snapshotEmitTimer);
         this.snapshotEmitTimer = null;
@@ -428,7 +559,7 @@ export class MediaRetrievalPipeline {
     if (!this.snapshotEmitTimer) {
       this.snapshotEmitTimer = setTimeout(() => {
         this.flushSnapshot();
-      }, 220 - elapsed);
+      }, throttleMs - elapsed);
     }
   }
 
@@ -510,11 +641,7 @@ export class MediaRetrievalPipeline {
 
     const priority: MediaPriority =
       priorityOverride ??
-      (post.mediaType === 'video'
-        ? 3
-        : post.lastAccessedAt > now - 14 * 24 * 60 * 60 * 1000
-        ? 1
-        : 2);
+      (post.lastAccessedAt > now - 14 * 24 * 60 * 60 * 1000 ? 1 : 2);
 
     const job: MediaJob = {
       postId: post.id,
@@ -698,6 +825,21 @@ export class MediaRetrievalPipeline {
       }
     }
     this.jobControllers.clear();
+    this.inFlightHeavy.clear();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.quietSweepTimer) {
+      clearTimeout(this.quietSweepTimer);
+      this.quietSweepTimer = null;
+      this.quietSweepScheduled = false;
+    }
+    if (this.leaderRecheckTimer) {
+      clearTimeout(this.leaderRecheckTimer);
+      this.leaderRecheckTimer = null;
+    }
+    this.releaseLeaderLock();
     this.emitSnapshot(true);
   }
 
@@ -706,6 +848,9 @@ export class MediaRetrievalPipeline {
     this.cooldownUntil = 0;
     this.circuitBreakerOpen = false;
     this.consecutiveTransientFailures = 0;
+    this.consecutiveRateLimits = 0;
+    this.consecutiveSuccesses = 0;
+    this.aimdConcurrencyCap = null;
     if (this.cooldownTimer) {
       clearTimeout(this.cooldownTimer);
       this.cooldownTimer = null;
@@ -756,7 +901,151 @@ export class MediaRetrievalPipeline {
     void this.processLoop();
   }
 
+  /**
+   * Moves currently visible / user-opened post IDs to the front of the download queue
+   * so thumbnails and previews in the viewport resolve ahead of background backlog.
+   */
+  public prioritizeVisiblePosts(postIds: string[]): void {
+    if (!postIds || postIds.length === 0) return;
+    let promoted = false;
+    for (const id of postIds) {
+      if (!id) continue;
+      if (this.urgentPostIds.has(id)) {
+        // Refresh insertion order
+        this.urgentPostIds.delete(id);
+      }
+      this.urgentPostIds.add(id);
+      const job = this.jobs.get(id);
+      if (job && job.status === 'pending' && job.nextRetryAt > Date.now()) {
+        job.nextRetryAt = 0;
+        promoted = true;
+      } else if (job && job.status === 'pending') {
+        promoted = true;
+      }
+    }
+    while (this.urgentPostIds.size > MAX_URGENT_POST_IDS) {
+      const oldest = this.urgentPostIds.values().next().value;
+      if (oldest === undefined) break;
+      this.urgentPostIds.delete(oldest);
+    }
+    if (promoted) {
+      this.emitSnapshot();
+      if (!this.isPaused && this.checkOnline()) {
+        void this.processLoop();
+      }
+    }
+  }
+
+  /**
+   * Requests a lazy background upgrade for an oEmbed-partial post so full caption,
+   * HD video URL, and carousel slides fill in without resetting cached media.
+   */
+  public requestMetadataUpgrade(postId: string): void {
+    const job = this.jobs.get(postId);
+    if (!job || this.inFlight.has(postId)) return;
+    if (!job.isPartialMetadata && job.reasonCode !== 'oembed_partial') return;
+    job.status = 'pending';
+    job.permanentFailure = false;
+    job.retryCount = 0;
+    job.nextRetryAt = 0;
+    job.priority = 1;
+    job.updatedAt = Date.now();
+    this.forceRefreshSet.add(postId);
+    this.urgentPostIds.add(postId);
+    void localDb.putMediaJob(job);
+    this.emitSnapshot();
+    if (!this.isPaused && this.checkOnline()) {
+      void this.processLoop();
+    }
+  }
+
+  /**
+   * Queues all posts that currently only have partial oEmbed metadata for a full embed upgrade.
+   */
+  public async upgradePartialPosts(): Promise<number> {
+    const changed: MediaJob[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.isPartialMetadata || job.reasonCode === 'oembed_partial') {
+        job.status = 'pending';
+        job.permanentFailure = false;
+        job.retryCount = 0;
+        job.nextRetryAt = 0;
+        job.updatedAt = Date.now();
+        this.forceRefreshSet.add(job.postId);
+        changed.push(job);
+      }
+    }
+    if (changed.length > 0) {
+      await localDb.bulkPutMediaJobs(changed);
+      this.isPaused = false;
+      this.emitSnapshot();
+      void this.processLoop();
+    }
+    return changed.length;
+  }
+
+  /**
+   * Retries ONLY the missing/failed slide indices of carousels without resetting slide 0.
+   */
+  public async retryFailedSlides(postId?: string): Promise<number> {
+    const db = await localDb.getDb();
+    const targets: Post[] = [];
+    if (postId) {
+      const single = await db.get('bookmarks', postId);
+      if (single) targets.push(single);
+    } else {
+      const all = await db.getAll('bookmarks');
+      for (const p of all) {
+        if (p.failedSlideIndices && p.failedSlideIndices.length > 0 && p.additionalSlides?.length) {
+          targets.push(p);
+        }
+      }
+    }
+    let retriedSlides = 0;
+    for (const post of targets) {
+      const failedIndices = (post.failedSlideIndices || []).filter(
+        idx => idx > 0 && idx < (post.additionalSlides?.length || 0)
+      );
+      if (failedIndices.length === 0 || !post.additionalSlides) continue;
+      const res = await this.cacheAdditionalSlides(
+        post.id,
+        post.additionalSlides,
+        false,
+        undefined,
+        failedIndices,
+        true
+      );
+      const mergedCached = new Set([...(post.cachedSlideIndices || [0]), ...res.cachedSlideIndices]);
+      post.cachedSlideIndices = Array.from(mergedCached).sort((a, b) => a - b);
+      post.failedSlideIndices = res.failedSlideIndices;
+      post.additionalSlides = res.slides;
+      await db.put('bookmarks', post);
+      retriedSlides += res.cachedSlideIndices.filter(idx => failedIndices.includes(idx)).length;
+      const job = this.jobs.get(post.id);
+      if (job && res.failedSlideIndices.length === 0 && job.reasonCode === 'incomplete_carousel') {
+        job.reasonCode = 'ok';
+        job.updatedAt = Date.now();
+        await localDb.putMediaJob(job);
+      }
+      this.emitComplete({
+        postId: post.id,
+        mediaStatus: post.mediaStatus,
+        thumbnailStatus: post.thumbnailStatus,
+        additionalSlides: post.additionalSlides,
+        cachedSlideIndices: post.cachedSlideIndices,
+        failedSlideIndices: post.failedSlideIndices,
+        expectedCarouselSlides: post.additionalSlides.length,
+        reasonCode: res.failedSlideIndices.length === 0 ? 'ok' : 'incomplete_carousel',
+      });
+    }
+    if (targets.length > 0) this.emitSnapshot();
+    return retriedSlides;
+  }
+
   public async retryByReason(reason: FetchReasonCode): Promise<number> {
+    if (reason === 'oembed_partial') {
+      return this.upgradePartialPosts();
+    }
     const changed: MediaJob[] = [];
     for (const job of this.jobs.values()) {
       if (job.reasonCode === reason) {
@@ -766,9 +1055,44 @@ export class MediaRetrievalPipeline {
         job.nextRetryAt = 0;
         job.lastError = undefined;
         job.updatedAt = Date.now();
-        if (reason === 'incomplete_carousel' || reason === 'placeholder_suspected') {
+        if (
+          reason === 'incomplete_carousel' ||
+          reason === 'placeholder_suspected' ||
+          reason === 'cdn_expired' ||
+          reason === 'embed_blocked' ||
+          reason === 'age_restricted' ||
+          reason === 'deleted_404'
+        ) {
           this.forceRefreshSet.add(job.postId);
         }
+        changed.push(job);
+      }
+    }
+    if (changed.length > 0) {
+      await localDb.bulkPutMediaJobs(changed);
+      this.isPaused = false;
+      this.emitSnapshot();
+      void this.processLoop();
+    }
+    return changed.length;
+  }
+
+  /**
+   * Re-checks all posts previously marked unavailable (excluding detected placeholders),
+   * bypassing the server negative cache so public posts with updated embed/OpenGraph availability recover.
+   */
+  public async retryUnavailable(): Promise<number> {
+    const changed: MediaJob[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.status === 'not_available' && job.reasonCode !== 'placeholder_suspected') {
+        job.status = 'pending';
+        job.permanentFailure = false;
+        job.retryCount = 0;
+        job.nextRetryAt = 0;
+        job.lastError = undefined;
+        job.reasonCode = undefined;
+        job.updatedAt = Date.now();
+        this.forceRefreshSet.add(job.postId);
         changed.push(job);
       }
     }
@@ -819,6 +1143,94 @@ export class MediaRetrievalPipeline {
       }
     }
     return count;
+  }
+
+  /**
+   * Proactively refreshes signed CDN URLs expiring within the next `withinHours` hours
+   * so media keeps playing smoothly before links break.
+   */
+  public async refreshExpiringLinks(withinHours = 4): Promise<number> {
+    const db = await localDb.getDb();
+    const bookmarks = await db.getAll('bookmarks');
+    const thresholdMs = Date.now() + withinHours * 3600_000;
+    let count = 0;
+    for (const post of bookmarks) {
+      if (!isSafeHttpUrl(post.postUrl)) continue;
+      const urls = [post.mediaUrl, post.thumbnailUrl, ...(post.additionalSlides || []).map(s => s.url)];
+      const expiringSoon = urls.some(u => {
+        if (!u) return false;
+        const exp = extractCdnExpiryMs(u);
+        return typeof exp === 'number' && exp > 0 && exp <= thresholdMs;
+      });
+      if (expiringSoon) {
+        this.enqueuePost(post, 3, true);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Queues full MP4 video caching for Reels (all or favorites-only).
+   */
+  public async cacheAllReelVideos(options?: { favoritesOnly?: boolean }): Promise<number> {
+    const db = await localDb.getDb();
+    const bookmarks = await db.getAll('bookmarks');
+    let queued = 0;
+    for (const post of bookmarks) {
+      const isReelOrVid = post.isReel || post.mediaType === 'video';
+      if (!isReelOrVid || post.hasVideoCache) continue;
+      if (options?.favoritesOnly && !post.isFavorite) continue;
+      if (!isSafeHttpUrl(post.postUrl)) continue;
+      this.cacheVideoNow(post);
+      queued += 1;
+    }
+    return queued;
+  }
+
+  /**
+   * Audits all media jobs & bookmarks to distinguish temporary blocks/rate limits
+   * from truly unavailable posts and expiring CDN links.
+   */
+  public async auditLinkHealth(): Promise<{
+    healthy: number;
+    expiringSoon: number;
+    rateLimited: number;
+    transientFailed: number;
+    unavailable: number;
+  }> {
+    const db = await localDb.getDb();
+    const bookmarks = await db.getAll('bookmarks');
+    const thresholdMs = Date.now() + 6 * 3600_000;
+    let healthy = 0;
+    let expiringSoon = 0;
+    let rateLimited = 0;
+    let transientFailed = 0;
+    let unavailable = 0;
+
+    for (const post of bookmarks) {
+      const job = this.jobs.get(post.id);
+      if (job?.reasonCode === 'rate_limited' || job?.reasonCode === 'challenge') {
+        rateLimited++;
+      } else if (post.mediaStatus === 'not_available') {
+        unavailable++;
+      } else if (post.mediaStatus === 'failed') {
+        transientFailed++;
+      } else {
+        healthy++;
+      }
+      const urls = [post.mediaUrl, post.thumbnailUrl];
+      if (
+        urls.some(u => {
+          const exp = u ? extractCdnExpiryMs(u) : null;
+          return typeof exp === 'number' && exp > Date.now() && exp <= thresholdMs;
+        })
+      ) {
+        expiringSoon++;
+      }
+    }
+
+    return { healthy, expiringSoon, rateLimited, transientFailed, unavailable };
   }
 
   /**
@@ -927,20 +1339,20 @@ export class MediaRetrievalPipeline {
         checkedCount += 1;
       }
 
-      const storedBlob = await localDb.getMediaBlob(post.id);
-      if (storedBlob && storedBlob.byteSize > 0) {
+      const meta = await localDb.getMediaMeta(post.id);
+      if (meta && meta.byteSize > 0) {
         if (isMarkedCached) {
           verifiedCount += 1;
           if (
-            post.mediaSizeBytes !== storedBlob.byteSize ||
+            post.mediaSizeBytes !== meta.byteSize ||
             post.thumbnailStatus !== 'loaded' ||
             post.mediaError
           ) {
             modifiedBookmarks.push({
               ...post,
-              mediaSizeBytes: storedBlob.byteSize,
-              cachedMimeType: storedBlob.mimeType,
-              hasVideoCache: storedBlob.mediaKind === 'video',
+              mediaSizeBytes: meta.byteSize,
+              cachedMimeType: post.cachedMimeType || (meta.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg'),
+              hasVideoCache: meta.mediaKind === 'video',
               thumbnailStatus: 'loaded',
               mediaError: undefined,
             });
@@ -950,19 +1362,21 @@ export class MediaRetrievalPipeline {
           checkedCount += 1;
           verifiedCount += 1;
           repairedCount += 1;
+          const storedBlob = await localDb.getMediaBlob(post.id);
+          const mimeType = storedBlob?.mimeType || post.cachedMimeType || (meta.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg');
           modifiedBookmarks.push({
             ...post,
             mediaStatus: 'cached',
             thumbnailStatus: 'loaded',
-            mediaSizeBytes: storedBlob.byteSize,
-            cachedMimeType: storedBlob.mimeType,
-            hasVideoCache: storedBlob.mediaKind === 'video',
+            mediaSizeBytes: meta.byteSize,
+            cachedMimeType: mimeType,
+            hasVideoCache: meta.mediaKind === 'video',
             mediaError: undefined,
           });
           const existingJob = this.jobs.get(post.id);
           if (existingJob && existingJob.status !== 'cached') {
             existingJob.status = 'cached';
-            existingJob.byteSize = storedBlob.byteSize;
+            existingJob.byteSize = meta.byteSize;
             existingJob.lastError = undefined;
             existingJob.updatedAt = now;
             jobsToUpdate.push(existingJob);
@@ -1042,24 +1456,92 @@ export class MediaRetrievalPipeline {
     };
   }
 
-  private pickNextBatch(maxCount: number): MediaJob[] {
+  private isHeavyJob(job: MediaJob): boolean {
+    if (this.forceVideoDownloadSet.has(job.postId)) return true;
+    return (
+      job.mediaType === 'video' &&
+      this.settings.downloadVideos &&
+      !this.settings.lazyVideoCaching &&
+      !isDataSaverEnabled()
+    );
+  }
+
+  /**
+   * Single-pass O(N) top-K selection with viewport urgency priority and dedicated
+   * fast thumbnail vs. heavy video lane separation.
+   */
+  private pickNextBatch(maxCount: number, totalLimit: number): MediaJob[] {
+    if (maxCount <= 0) return [];
     const now = Date.now();
-    const eligible: MediaJob[] = [];
-    for (const job of this.jobs.values()) {
-      if (
-        job.status === 'pending' &&
-        !this.inFlight.has(job.postId) &&
-        job.nextRetryAt <= now &&
-        this.isPriorityAllowed(job.priority)
-      ) {
-        eligible.push(job);
-      }
-    }
-    eligible.sort((a, b) => {
+    const maxHeavy = totalLimit >= 2 ? totalLimit - 1 : 1;
+    let activeHeavy = this.inFlightHeavy.size;
+
+    const scoreCmp = (a: MediaJob, b: MediaJob): number => {
+      const aUrgent = this.urgentPostIds.has(a.postId) ? 0 : 1;
+      const bUrgent = this.urgentPostIds.has(b.postId) ? 0 : 1;
+      if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+      const aHeavy = this.isHeavyJob(a) ? 1 : 0;
+      const bHeavy = this.isHeavyJob(b) ? 1 : 0;
+      if (aHeavy !== bHeavy) return aHeavy - bHeavy;
       if (a.priority !== b.priority) return a.priority - b.priority;
       return a.createdAt - b.createdAt;
-    });
-    return eligible.slice(0, maxCount);
+    };
+
+    const top: MediaJob[] = [];
+    const heavyTop: MediaJob[] = [];
+
+    for (const job of this.jobs.values()) {
+      if (
+        job.status !== 'pending' ||
+        this.inFlight.has(job.postId) ||
+        job.nextRetryAt > now ||
+        !this.isPriorityAllowed(job.priority)
+      ) {
+        continue;
+      }
+
+      const bucket = this.isHeavyJob(job) && totalLimit >= 2 ? heavyTop : top;
+      const cap = maxCount;
+      if (bucket.length < cap) {
+        bucket.push(job);
+        bucket.sort(scoreCmp);
+        continue;
+      }
+      const worst = bucket[bucket.length - 1];
+      if (scoreCmp(job, worst) < 0) {
+        bucket[bucket.length - 1] = job;
+        bucket.sort(scoreCmp);
+      }
+    }
+
+    // Prioritize urgent/lightweight jobs first, reserving at least 1 slot for thumbnails when limit >= 2
+    const picked: MediaJob[] = [];
+    const combined = [...top];
+    for (const hj of heavyTop) {
+      if (this.urgentPostIds.has(hj.postId)) {
+        combined.unshift(hj);
+      }
+    }
+    const seen = new Set<string>();
+    for (const candidate of combined) {
+      if (picked.length >= maxCount) break;
+      if (seen.has(candidate.postId)) continue;
+      const heavy = this.isHeavyJob(candidate);
+      if (heavy && activeHeavy >= maxHeavy) continue;
+      if (heavy) activeHeavy += 1;
+      seen.add(candidate.postId);
+      picked.push(candidate);
+    }
+    for (const hj of heavyTop) {
+      if (picked.length >= maxCount) break;
+      if (seen.has(hj.postId)) continue;
+      if (activeHeavy >= maxHeavy) break;
+      activeHeavy += 1;
+      seen.add(hj.postId);
+      picked.push(hj);
+    }
+
+    return picked;
   }
 
   private scheduleRetryCheck(): void {
@@ -1082,13 +1564,195 @@ export class MediaRetrievalPipeline {
           void this.processLoop();
         }
       }, waitMs);
+    } else {
+      this.scheduleQuietCleanupSweep();
     }
   }
 
+  private scheduleQuietCleanupSweep(): void {
+    if (this.quietSweepDone || this.quietSweepScheduled || this.isPaused) return;
+    let hasRetryableFailure = false;
+    for (const job of this.jobs.values()) {
+      if (
+        job.status === 'failed' ||
+        (job.status === 'pending' && job.nextRetryAt > Date.now()) ||
+        job.reasonCode === 'timeout' ||
+        job.reasonCode === 'rate_limited'
+      ) {
+        hasRetryableFailure = true;
+        break;
+      }
+    }
+    if (!hasRetryableFailure) return;
+    this.quietSweepScheduled = true;
+    this.quietSweepTimer = setTimeout(() => {
+      this.quietSweepTimer = null;
+      this.quietSweepScheduled = false;
+      this.quietSweepDone = true;
+      if (this.isPaused || !this.checkOnline()) return;
+      const changed: MediaJob[] = [];
+      for (const job of this.jobs.values()) {
+        if (
+          job.status === 'failed' &&
+          !job.permanentFailure &&
+          (job.reasonCode === 'timeout' ||
+            job.reasonCode === 'network' ||
+            job.reasonCode === 'rate_limited' ||
+            job.reasonCode === 'proxy_failed')
+        ) {
+          job.status = 'pending';
+          job.retryCount = 0;
+          job.nextRetryAt = 0;
+          job.updatedAt = Date.now();
+          changed.push(job);
+        }
+      }
+      if (changed.length > 0) {
+        void localDb.bulkPutMediaJobs(changed).then(() => {
+          this.emitSnapshot();
+          void this.processLoop();
+        });
+      }
+    }, QUIET_SWEEP_DELAY_MS);
+    (this.quietSweepTimer as any)?.unref?.();
+  }
+
+  private async ensureLeaderLock(): Promise<boolean> {
+    if (this.hasLeaderLock) return true;
+    const locksApi = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
+    if (!locksApi || typeof locksApi.request !== 'function') {
+      return true;
+    }
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      try {
+        void locksApi.request(LEADER_LOCK_NAME, { ifAvailable: true }, async (lock: any) => {
+          if (!lock) {
+            if (!settled) {
+              settled = true;
+              this.followerTabActive = true;
+              this.emitSnapshot();
+              if (!this.leaderRecheckTimer) {
+                this.leaderRecheckTimer = setTimeout(() => {
+                  this.leaderRecheckTimer = null;
+                  if (!this.isPaused && this.checkOnline() && this.hasRunnableJobs()) {
+                    void this.processLoop();
+                  }
+                }, 8000);
+                (this.leaderRecheckTimer as any)?.unref?.();
+              }
+              resolve(false);
+            }
+            return;
+          }
+          this.hasLeaderLock = true;
+          this.followerTabActive = false;
+          try {
+            this.syncChannel?.postMessage({ type: 'leader_active', ts: Date.now() });
+          } catch {
+            // ignore
+          }
+          await new Promise<void>(release => {
+            this.leaderLockRelease = () => {
+              this.leaderLockRelease = null;
+              this.hasLeaderLock = false;
+              try {
+                this.syncChannel?.postMessage({ type: 'leader_idle', ts: Date.now() });
+              } catch {
+                // ignore
+              }
+              release();
+            };
+            if (!settled) {
+              settled = true;
+              resolve(true);
+            }
+          });
+        });
+      } catch {
+        if (!settled) {
+          settled = true;
+          resolve(true);
+        }
+      }
+    });
+  }
+
+  private releaseLeaderLock(): void {
+    if (this.leaderLockRelease) {
+      this.leaderLockRelease();
+    }
+  }
+
+  private resolveBatchMetadata(jobs: MediaJob[]): void {
+    const urlsToPrefetch: string[] = [];
+    for (const job of jobs) {
+      if (this.forceRefreshSet.has(job.postId)) continue;
+      if (!isSafeHttpUrl(job.postUrl)) continue;
+      if (this.prefetchedMetaMap.has(job.postUrl) || this.prefetchedWaiters.has(job.postUrl)) {
+        continue;
+      }
+      const hasValidCandidate = job.candidateUrls.some(
+        u => !isPlaceholderInstagramMediaUrl(u) && !isCdnUrlExpired(u)
+      );
+      if (!hasValidCandidate) {
+        urlsToPrefetch.push(job.postUrl);
+      }
+    }
+    if (urlsToPrefetch.length < 2) return;
+
+    const resolvers = new Map<string, (val: any) => void>();
+    for (const url of urlsToPrefetch) {
+      const waiter = new Promise<any>(resolve => {
+        resolvers.set(url, resolve);
+      });
+      this.prefetchedWaiters.set(url, waiter);
+    }
+
+    void this.fetchBatchStreaming(urlsToPrefetch, item => {
+      if (item?.url && item.result) {
+        this.prefetchedMetaMap.set(item.url, item.result);
+        const resolve = resolvers.get(item.url);
+        if (resolve) {
+          resolvers.delete(item.url);
+          resolve(item.result);
+        }
+        this.prefetchedWaiters.delete(item.url);
+      }
+    })
+      .catch(() => {
+        // Fallback to per-job /api/fetch-post inside executeJob
+      })
+      .finally(() => {
+        for (const [url, resolve] of resolvers.entries()) {
+          this.prefetchedWaiters.delete(url);
+          resolve(null);
+        }
+      });
+  }
+
+  private getEffectiveConcurrencyLimit(): number {
+    const baseLimit = Math.max(1, Math.min(8, this.settings.concurrencyLimit || 3));
+    const networkLimit = isDataSaverEnabled() ? Math.min(2, baseLimit) : baseLimit;
+    if (this.aimdConcurrencyCap !== null) {
+      return Math.max(1, Math.min(networkLimit, this.aimdConcurrencyCap));
+    }
+    return networkLimit;
+  }
+
   private triggerRateLimitCooldown(retryAfterMs?: number, isCircuitBreaker = false): void {
-    const waitMs = retryAfterMs && retryAfterMs > 0
-      ? Math.min(120_000, Math.max(2000, retryAfterMs))
-      : this.rateLimitCooldownMs;
+    this.consecutiveRateLimits += 1;
+    this.consecutiveSuccesses = 0;
+    // AIMD multiplicative decrease: halve active concurrency on congestion signals
+    const currentLimit = this.getEffectiveConcurrencyLimit();
+    this.aimdConcurrencyCap = Math.max(1, Math.floor(currentLimit / 2));
+
+    const backoffMultiplier = Math.pow(2, Math.min(this.consecutiveRateLimits - 1, 3));
+    const computedBackoffMs = Math.min(120_000, this.rateLimitCooldownMs * backoffMultiplier);
+    const waitMs =
+      retryAfterMs && retryAfterMs > 0
+        ? Math.min(120_000, Math.max(2000, retryAfterMs))
+        : computedBackoffMs;
     this.cooldownUntil = Date.now() + waitMs;
     if (isCircuitBreaker) this.circuitBreakerOpen = true;
     if (this.cooldownTimer) {
@@ -1120,23 +1784,36 @@ export class MediaRetrievalPipeline {
 
     this.isDispatching = true;
     try {
-      const baseLimit = Math.max(1, Math.min(8, this.settings.concurrencyLimit || 3));
-      const limit = isDataSaverEnabled() ? Math.min(2, baseLimit) : baseLimit;
+      const limit = this.getEffectiveConcurrencyLimit();
       const slots = limit - this.inFlight.size;
       if (slots <= 0) return;
 
-      const nextJobs = this.pickNextBatch(slots);
+      const nextJobs = this.pickNextBatch(slots, limit);
       if (nextJobs.length === 0) {
         if (this.inFlight.size === 0) {
+          this.releaseLeaderLock();
           this.scheduleRetryCheck();
         }
         return;
+      }
+
+      const isLeader = await this.ensureLeaderLock();
+      if (!isLeader || this.isPaused || !this.checkOnline()) {
+        return;
+      }
+
+      // Stream metadata for multi-job batches via /api/fetch-posts-batch (NDJSON)
+      if (nextJobs.length >= 2) {
+        this.resolveBatchMetadata(nextJobs);
       }
 
       for (const job of nextJobs) {
         const controller = new AbortController();
         this.jobControllers.set(job.postId, controller);
         this.inFlight.add(job.postId);
+        if (this.isHeavyJob(job)) {
+          this.inFlightHeavy.add(job.postId);
+        }
         job.status = 'downloading';
         job.updatedAt = Date.now();
         void this.runWorker(job, controller.signal);
@@ -1154,6 +1831,8 @@ export class MediaRetrievalPipeline {
     } finally {
       this.recordFetchDuration(Date.now() - startMs);
       this.inFlight.delete(job.postId);
+      this.inFlightHeavy.delete(job.postId);
+      this.urgentPostIds.delete(job.postId);
       this.jobControllers.delete(job.postId);
       const delay = Math.max(0, Math.min(1000, this.settings.batchDelayMs || 0));
       if (delay > 0 && !this.isPaused && this.checkOnline() && Date.now() >= this.cooldownUntil) {
@@ -1164,8 +1843,11 @@ export class MediaRetrievalPipeline {
         if (this.hasRunnableJobs()) {
           void this.processLoop();
         } else if (this.inFlight.size === 0) {
+          this.releaseLeaderLock();
           this.scheduleRetryCheck();
         }
+      } else if (this.inFlight.size === 0) {
+        this.releaseLeaderLock();
       }
     }
   }
@@ -1178,7 +1860,7 @@ export class MediaRetrievalPipeline {
     try {
       if (signal.aborted) return;
 
-      const existingBlob = !isForceRefresh ? await localDb.getMediaBlob(job.postId) : null;
+      const existingBlob = !isForceRefresh && !forceVideoNow ? await localDb.getMediaBlob(job.postId) : null;
       if (existingBlob) {
         job.status = 'cached';
         job.byteSize = existingBlob.byteSize;
@@ -1210,11 +1892,14 @@ export class MediaRetrievalPipeline {
       let videoDurationSec: number | undefined;
       let resolvedMediaUrl: string | undefined;
       let resolvedThumbUrl: string | undefined;
+      let resolvedCanonicalUrl: string | undefined;
+      let isPartialMetadata = false;
       let serverDiag: FetchDiagnostic | undefined;
       let slidesUpdate:
         | { url: string; type: 'image' | 'video'; width?: number; height?: number }[]
         | undefined;
       let hasCarouselHint = false;
+      let didForceRefreshOnExpiry = false;
 
       const shouldDownloadVideoBinary =
         forceVideoNow ||
@@ -1236,10 +1921,18 @@ export class MediaRetrievalPipeline {
               break;
             }
           } else if (isSafeHttpUrl(candidateUrl)) {
-            // Respect lazy video caching even if a candidate URL points directly to .mp4
+            // Respect lazy video caching even if a candidate URL points directly to .mp4,
+            // and conversely skip thumbnail-only candidates when full video download is requested.
             if (
               !shouldDownloadVideoBinary &&
               (job.mediaType === 'video' || /\.mp4(?:\?|$)/i.test(candidateUrl))
+            ) {
+              continue;
+            }
+            if (
+              shouldDownloadVideoBinary &&
+              job.mediaType === 'video' &&
+              !isVideoMediaUrl(candidateUrl)
             ) {
               continue;
             }
@@ -1255,141 +1948,192 @@ export class MediaRetrievalPipeline {
         }
       }
 
-      // 2. Try enhanced public post resolver (/api/fetch-post)
+      // 2. Try enhanced public post resolver (using NDJSON batch prefetch when available, with 403/410 auto-refresh)
       if ((!resolvedBlob || isForceRefresh) && isSafeHttpUrl(job.postUrl) && this.checkOnline()) {
-        if (signal.aborted) return;
-        let metaRes: Response;
-        try {
-          metaRes = await fetchWithTimeout(
-            '/api/fetch-post',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ url: job.postUrl, forceRefresh: isForceRefresh }),
-              signal,
-            },
-            FETCH_POST_TIMEOUT_MS
-          );
-        } catch (fetchErr: any) {
-          if (this.isPaused || !this.jobs.has(job.postId)) return;
-          if (fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError') {
-            throw new TransientMediaError('Preview timed out — retrying shortly', 'timeout');
-          }
-          throw new TransientMediaError(fetchErr?.message || 'Network error', 'network');
-        }
-
-        if (metaRes.status === 429) {
-          const retryAfterHeader = metaRes.headers?.get?.('retry-after');
-          const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : undefined;
-          this.triggerRateLimitCooldown(retryAfterMs, true);
-          throw new TransientMediaError('Instagram temporarily paused requests (429)', 'rate_limited');
-        }
-
-        if (!metaRes.ok) {
-          if (metaRes.status >= 500) {
-            throw new TransientMediaError(`HTTP ${metaRes.status}`, 'network');
-          }
-          throw new PermanentMediaError('Preview unavailable on Instagram', 'not_found');
-        }
-
-        const data = await metaRes.json();
-        if (data.statusType === 'rate_limited') {
-          this.triggerRateLimitCooldown(data.retryAfterMs, true);
-          throw new TransientMediaError(
-            data.message || 'Instagram temporarily paused requests',
-            'rate_limited'
-          );
-        }
-
-        if (data.diagnostic && typeof data.diagnostic === 'object') {
-          serverDiag = data.diagnostic as FetchDiagnostic;
-        }
-        hasCarouselHint = Boolean(data.hasCarouselHint);
-        captionUpdate = data.caption || data.title || data.description;
-        authorUpdate = data.authorName;
-        authorFullNameUpdate = data.authorFullName;
-        takenAtUpdate = typeof data.takenAt === 'number' ? data.takenAt : undefined;
-        videoDurationSec =
-          typeof data.videoDurationSec === 'number' && data.videoDurationSec > 0
-            ? data.videoDurationSec
-            : undefined;
-        if (typeof data.width === 'number' && data.width > 0) mediaWidth = Math.round(data.width);
-        if (typeof data.height === 'number' && data.height > 0) mediaHeight = Math.round(data.height);
-        if (data.mediaType === 'video' || data.mediaType === 'carousel' || data.mediaType === 'image') {
-          mediaTypeUpdate = data.mediaType;
-        }
-        if (Array.isArray(data.slides) && data.slides.length > 0) {
-          slidesUpdate = data.slides
-            .filter((s: any) => s && typeof s.url === 'string' && s.url.trim())
-            .map((s: any) => ({
-              url: decodeHtmlEntities(s.url),
-              type: s.type === 'video' ? 'video' : 'image',
-              width: typeof s.width === 'number' && s.width > 0 ? Math.round(s.width) : undefined,
-              height: typeof s.height === 'number' && s.height > 0 ? Math.round(s.height) : undefined,
-            }));
-        }
-
-        const isVideoPost = data.mediaType === 'video' || mediaTypeUpdate === 'video';
-        resolvedMediaUrl = data.mediaUrl;
-        resolvedThumbUrl = data.thumbnailUrl;
-
-        const safePosterUrl =
-          data.thumbnailUrl &&
-          isSafeHttpUrl(data.thumbnailUrl) &&
-          !isPlaceholderInstagramMediaUrl(data.thumbnailUrl)
-            ? decodeHtmlEntities(data.thumbnailUrl)
-            : undefined;
-        const safePrimaryUrl =
-          data.mediaUrl &&
-          isSafeHttpUrl(data.mediaUrl) &&
-          !isPlaceholderInstagramMediaUrl(data.mediaUrl)
-            ? decodeHtmlEntities(data.mediaUrl)
-            : undefined;
-
-        if (data.success) {
-          // For videos/Reels: always prefer caching a tiny poster separately when lazyVideoCaching is on
-          if (isVideoPost && !shouldDownloadVideoBinary && safePosterUrl) {
-            const posterProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
-            const fetchedPoster = await this.tryFetchBinary(posterProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-            if (fetchedPoster) {
-              resolvedBlob = fetchedPoster;
-              resolvedMime = fetchedPoster.type || 'image/jpeg';
-              posterBlob = fetchedPoster;
-              posterMime = resolvedMime;
+        const fetchMetadata = async (forceRefreshFlag: boolean): Promise<any> => {
+          if (!forceRefreshFlag) {
+            const prefetched = this.prefetchedMetaMap.get(job.postUrl);
+            if (prefetched) {
+              this.prefetchedMetaMap.delete(job.postUrl);
+              return prefetched;
             }
-          } else {
-            const targetUrl = safePrimaryUrl || safePosterUrl;
-            if (targetUrl) {
-              const proxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
-              const fetchedBlob = await this.tryFetchBinary(proxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-              if (fetchedBlob) {
-                resolvedBlob = fetchedBlob;
-                resolvedMime = fetchedBlob.type || 'image/jpeg';
-              }
-            }
-            // Fallback to poster URL if full video failed
-            if (!resolvedBlob && safePosterUrl && safePosterUrl !== safePrimaryUrl) {
-              const thumbProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
-              const thumbBlob = await this.tryFetchBinary(thumbProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-              if (thumbBlob) {
-                resolvedBlob = thumbBlob;
-                resolvedMime = thumbBlob.type || 'image/jpeg';
-              }
-            }
-            // If we downloaded a full MP4 video, also grab its lightweight poster blob for smooth grids!
-            if (resolvedBlob && resolvedMime.startsWith('video/') && safePosterUrl && !isDataSaverEnabled()) {
-              const pRes = await this.tryFetchBinary(
-                `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`,
-                false,
-                PROXY_MEDIA_TIMEOUT_MS,
-                signal
-              );
-              if (pRes && (pRes.type || '').startsWith('image/')) {
-                posterBlob = pRes;
-                posterMime = pRes.type || 'image/jpeg';
+            const waiter = this.prefetchedWaiters.get(job.postUrl);
+            if (waiter) {
+              const awaited = await waiter;
+              if (awaited) {
+                this.prefetchedMetaMap.delete(job.postUrl);
+                return awaited;
               }
             }
           }
+          let metaRes: Response;
+          try {
+            metaRes = await fetchWithTimeout(
+              '/api/fetch-post',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: job.postUrl, forceRefresh: forceRefreshFlag }),
+                signal,
+              },
+              FETCH_POST_TIMEOUT_MS
+            );
+          } catch (fetchErr: any) {
+            if (this.isPaused || !this.jobs.has(job.postId)) return null;
+            if (fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError') {
+              throw new TransientMediaError('Preview timed out — retrying shortly', 'timeout');
+            }
+            throw new TransientMediaError(fetchErr?.message || 'Network error', 'network');
+          }
+
+          if (metaRes.status === 429) {
+            const retryAfterHeader = metaRes.headers?.get?.('retry-after');
+            const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : undefined;
+            this.triggerRateLimitCooldown(retryAfterMs, true);
+            throw new TransientMediaError('Instagram temporarily paused requests (429)', 'rate_limited');
+          }
+
+          if (!metaRes.ok) {
+            if (metaRes.status >= 500 || metaRes.status === 408 || metaRes.status === 425) {
+              throw new TransientMediaError(`HTTP ${metaRes.status}`, metaRes.status === 408 ? 'timeout' : 'network');
+            }
+            throw new PermanentMediaError('Preview unavailable on Instagram', 'not_found');
+          }
+
+          return metaRes.json();
+        };
+
+        let requestForceRefresh = isForceRefresh;
+        let data: any = null;
+        let lastBinaryFailureReason: BinaryFailureReason | undefined;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (signal.aborted) return;
+          data = await fetchMetadata(requestForceRefresh);
+          if (!data) return;
+
+          if (data.statusType === 'rate_limited') {
+            this.triggerRateLimitCooldown(data.retryAfterMs, true);
+            throw new TransientMediaError(
+              data.message || 'Instagram temporarily paused requests',
+              'rate_limited'
+            );
+          }
+
+          if (data.diagnostic && typeof data.diagnostic === 'object') {
+            serverDiag = data.diagnostic as FetchDiagnostic;
+          }
+          hasCarouselHint = Boolean(data.hasCarouselHint);
+          captionUpdate = data.caption || data.title || data.description;
+          authorUpdate = data.authorName;
+          authorFullNameUpdate = data.authorFullName;
+          takenAtUpdate = typeof data.takenAt === 'number' ? data.takenAt : undefined;
+          videoDurationSec =
+            typeof data.videoDurationSec === 'number' && data.videoDurationSec > 0
+              ? data.videoDurationSec
+              : undefined;
+          if (typeof data.width === 'number' && data.width > 0) mediaWidth = Math.round(data.width);
+          if (typeof data.height === 'number' && data.height > 0) mediaHeight = Math.round(data.height);
+          if (data.mediaType === 'video' || data.mediaType === 'carousel' || data.mediaType === 'image') {
+            mediaTypeUpdate = data.mediaType;
+          }
+          if (typeof data.resolvedCanonicalUrl === 'string' && isSafeHttpUrl(data.resolvedCanonicalUrl)) {
+            resolvedCanonicalUrl = data.resolvedCanonicalUrl;
+          }
+          isPartialMetadata = Boolean(data.isPartialMetadata || serverDiag?.isPartialMetadata);
+          if (Array.isArray(data.slides) && data.slides.length > 0) {
+            slidesUpdate = data.slides
+              .filter((s: any) => s && typeof s.url === 'string' && s.url.trim())
+              .map((s: any) => ({
+                url: decodeHtmlEntities(s.url),
+                type: s.type === 'video' ? 'video' : 'image',
+                width: typeof s.width === 'number' && s.width > 0 ? Math.round(s.width) : undefined,
+                height: typeof s.height === 'number' && s.height > 0 ? Math.round(s.height) : undefined,
+              }));
+          }
+
+          const isVideoPost = data.mediaType === 'video' || mediaTypeUpdate === 'video';
+          resolvedMediaUrl = data.mediaUrl;
+          resolvedThumbUrl = data.thumbnailUrl;
+          lastBinaryFailureReason = undefined;
+
+          const safePosterUrl =
+            data.thumbnailUrl &&
+            isSafeHttpUrl(data.thumbnailUrl) &&
+            !isPlaceholderInstagramMediaUrl(data.thumbnailUrl) &&
+            !isVideoMediaUrl(data.thumbnailUrl)
+              ? decodeHtmlEntities(data.thumbnailUrl)
+              : undefined;
+          const safePrimaryUrl =
+            data.mediaUrl &&
+            isSafeHttpUrl(data.mediaUrl) &&
+            !isPlaceholderInstagramMediaUrl(data.mediaUrl)
+              ? decodeHtmlEntities(data.mediaUrl)
+              : undefined;
+
+          if (data.success) {
+            // For videos/Reels: always prefer caching a tiny poster separately when lazyVideoCaching is on
+            if (isVideoPost && !shouldDownloadVideoBinary && (safePosterUrl || (safePrimaryUrl && !isVideoMediaUrl(safePrimaryUrl)))) {
+              const posterCandidate = safePosterUrl || safePrimaryUrl!;
+              const posterProxied = `/api/proxy-image?url=${encodeURIComponent(posterCandidate)}`;
+              const res = await this.tryFetchBinaryDetailed(posterProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+              lastBinaryFailureReason = res.failureReason;
+              if (res.blob) {
+                resolvedBlob = res.blob;
+                resolvedMime = res.blob.type || 'image/jpeg';
+                posterBlob = res.blob;
+                posterMime = resolvedMime;
+              }
+            } else {
+              const targetUrl = safePrimaryUrl || safePosterUrl;
+              if (targetUrl) {
+                const proxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
+                const res = await this.tryFetchBinaryDetailed(proxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+                lastBinaryFailureReason = res.failureReason;
+                if (res.blob) {
+                  resolvedBlob = res.blob;
+                  resolvedMime = res.blob.type || 'image/jpeg';
+                }
+              }
+              // Fallback to poster URL if full video failed
+              if (!resolvedBlob && safePosterUrl && safePosterUrl !== safePrimaryUrl) {
+                const thumbProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
+                const res = await this.tryFetchBinaryDetailed(thumbProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+                if (!lastBinaryFailureReason) lastBinaryFailureReason = res.failureReason;
+                if (res.blob) {
+                  resolvedBlob = res.blob;
+                  resolvedMime = res.blob.type || 'image/jpeg';
+                }
+              }
+              // If we downloaded a full MP4 video, also grab its lightweight poster blob for smooth grids!
+              if (resolvedBlob && resolvedMime.startsWith('video/') && safePosterUrl && !isDataSaverEnabled()) {
+                const pRes = await this.tryFetchBinary(
+                  `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`,
+                  false,
+                  PROXY_MEDIA_TIMEOUT_MS,
+                  signal
+                );
+                if (pRes && (pRes.type || '').startsWith('image/')) {
+                  posterBlob = pRes;
+                  posterMime = pRes.type || 'image/jpeg';
+                }
+              }
+            }
+          }
+
+          if (
+            !resolvedBlob &&
+            data.success &&
+            lastBinaryFailureReason === 'cdn_expired' &&
+            !requestForceRefresh &&
+            !didForceRefreshOnExpiry
+          ) {
+            // Auto-refresh expired signed CDN URLs (403/410) once before failing
+            didForceRefreshOnExpiry = true;
+            requestForceRefresh = true;
+            continue;
+          }
+          break;
         }
 
         if (!resolvedBlob && isForceRefresh) {
@@ -1397,14 +2141,41 @@ export class MediaRetrievalPipeline {
         }
 
         if (!resolvedBlob) {
+          // If /api/fetch-post succeeded, the post IS public — a missing binary means the CDN/proxy failed transiently.
+          if (data?.success) {
+            const failReason: FetchReasonCode =
+              lastBinaryFailureReason === 'cdn_expired'
+                ? 'cdn_expired'
+                : lastBinaryFailureReason === 'proxy_failed'
+                ? 'proxy_failed'
+                : 'network';
+            throw new TransientMediaError(
+              lastBinaryFailureReason === 'cdn_expired'
+                ? 'Signed media link expired — refreshing shortly.'
+                : 'Public post found, but preview media could not be downloaded right now. Retrying shortly.',
+              failReason
+            );
+          }
+          if (data?.statusType === 'transient') {
+            throw new TransientMediaError(
+              data.message || 'Instagram did not return a preview in time — retrying automatically.',
+              serverDiag?.reasonCode === 'embed_blocked' ? 'embed_blocked' : 'timeout'
+            );
+          }
           const reason: FetchReasonCode =
-            data.statusType === 'not_found'
+            serverDiag?.reasonCode === 'age_restricted'
+              ? 'age_restricted'
+              : serverDiag?.reasonCode === 'deleted_404'
+              ? 'deleted_404'
+              : serverDiag?.reasonCode === 'embed_blocked'
+              ? 'embed_blocked'
+              : data?.statusType === 'not_found'
               ? 'not_found'
-              : data.statusType === 'private_or_login'
+              : data?.statusType === 'private_or_login'
               ? 'private_or_login'
               : 'not_found';
           throw new PermanentMediaError(
-            data.message || 'No public preview available from Instagram',
+            data?.message || 'No public preview available from Instagram',
             reason,
             serverDiag
           );
@@ -1475,6 +2246,16 @@ export class MediaRetrievalPipeline {
       }
 
       this.consecutiveTransientFailures = 0;
+      this.consecutiveSuccesses += 1;
+      if (this.consecutiveSuccesses >= AIMD_RECOVERY_SUCCESS_THRESHOLD) {
+        this.consecutiveSuccesses = 0;
+        this.consecutiveRateLimits = 0;
+        if (this.aimdConcurrencyCap !== null) {
+          const baseLimit = Math.max(1, Math.min(8, this.settings.concurrencyLimit || 3));
+          const nextCap = this.aimdConcurrencyCap + 1;
+          this.aimdConcurrencyCap = nextCap >= baseLimit ? null : nextCap;
+        }
+      }
 
       // Persist primary media blob
       await localDb.putMediaBlob(
@@ -1570,12 +2351,17 @@ export class MediaRetrievalPipeline {
         (mediaTypeUpdate === 'carousel' || hasCarouselHint || existingPost?.mediaType === 'carousel') &&
         (!updatedSlidesArray || updatedSlidesArray.length <= 1) &&
         (!existingPost?.additionalSlides || existingPost.additionalSlides.length <= 1);
-      const finalReasonCode: FetchReasonCode = isIncompleteCarousel ? 'incomplete_carousel' : 'ok';
+      const finalReasonCode: FetchReasonCode = isIncompleteCarousel
+        ? 'incomplete_carousel'
+        : isPartialMetadata
+        ? 'oembed_partial'
+        : 'ok';
 
       const finalDiagnostic: FetchDiagnostic = {
         ...(serverDiag || {}),
         elapsedMs: Date.now() - startedAt,
         reasonCode: finalReasonCode,
+        isPartialMetadata,
         slidesFound: updatedSlidesArray?.length || existingPost?.additionalSlides?.length || 1,
         slidesCached: cachedSlideIndices.length,
         oeExpiryMs: extractCdnExpiryMs(resolvedThumbUrl || resolvedMediaUrl || job.candidateUrls[0]),
@@ -1587,7 +2373,13 @@ export class MediaRetrievalPipeline {
       job.byteSize = resolvedBlob.size;
       job.lastError = undefined;
       job.reasonCode = finalReasonCode;
+      job.isPartialMetadata = isPartialMetadata;
       job.diagnostic = finalDiagnostic;
+      if (resolvedCanonicalUrl && job.postUrl !== resolvedCanonicalUrl) {
+        job.postUrl = resolvedCanonicalUrl;
+        const nextShortcode = extractShortcode(resolvedCanonicalUrl);
+        if (nextShortcode) job.shortcode = nextShortcode;
+      }
       job.updatedAt = Date.now();
       await localDb.putMediaJob(job);
 
@@ -1603,12 +2395,34 @@ export class MediaRetrievalPipeline {
         post.hasThumbBlob = hasThumbBlob || post.hasThumbBlob;
         post.mediaError = undefined;
         post.contentHash = contentHash || post.contentHash;
+        post.isPartialMetadata = isPartialMetadata;
         post.fetchDiagnostic = finalDiagnostic;
+        if (resolvedCanonicalUrl && post.postUrl !== resolvedCanonicalUrl) {
+          post.canonicalUrl = resolvedCanonicalUrl;
+          post.postUrl = resolvedCanonicalUrl;
+          const nextShortcode = extractShortcode(resolvedCanonicalUrl);
+          if (nextShortcode) post.shortcode = nextShortcode;
+        }
         if (videoDurationSec) post.videoDurationSec = videoDurationSec;
-        if (resolvedMediaUrl && isForceRefresh) post.mediaUrl = resolvedMediaUrl;
-        if (resolvedThumbUrl && isForceRefresh) post.thumbnailUrl = resolvedThumbUrl;
-        if (resolvedMediaUrl && !post.mediaUrl) post.mediaUrl = resolvedMediaUrl;
-        if (resolvedThumbUrl && !post.thumbnailUrl) post.thumbnailUrl = resolvedThumbUrl;
+        const hasFreshVideoUpgrade =
+          Boolean(resolvedMediaUrl) &&
+          isVideoMediaUrl(resolvedMediaUrl) &&
+          !isVideoMediaUrl(post.mediaUrl);
+        if (
+          resolvedMediaUrl &&
+          (isForceRefresh || !post.mediaUrl || isCdnUrlExpired(post.mediaUrl) || hasFreshVideoUpgrade)
+        ) {
+          post.mediaUrl = resolvedMediaUrl;
+        }
+        if (
+          resolvedThumbUrl &&
+          !isVideoMediaUrl(resolvedThumbUrl) &&
+          (isForceRefresh || !post.thumbnailUrl || isCdnUrlExpired(post.thumbnailUrl) || isVideoMediaUrl(post.thumbnailUrl))
+        ) {
+          post.thumbnailUrl = resolvedThumbUrl;
+        } else if (resolvedThumbUrl && !post.thumbnailUrl) {
+          post.thumbnailUrl = resolvedThumbUrl;
+        }
         if (mediaWidth && mediaHeight) {
           if (post.mediaRefs && post.mediaRefs.length > 0) {
             post.mediaRefs[0] = {
@@ -1694,6 +2508,10 @@ export class MediaRetrievalPipeline {
         contentHash,
         fetchDiagnostic: finalDiagnostic,
         tags: extractedTags.length > 0 ? extractedTags : undefined,
+        mediaUrl: post?.mediaUrl || resolvedMediaUrl,
+        thumbnailUrl: post?.thumbnailUrl || resolvedThumbUrl,
+        resolvedCanonicalUrl,
+        isPartialMetadata,
       });
     } catch (err: any) {
       if (this.isPaused || !this.jobs.has(job.postId)) return;
@@ -1714,15 +2532,16 @@ export class MediaRetrievalPipeline {
         }
       }
 
-      if (!isPermanent && job.retryCount < MAX_TRANSIENT_RETRIES) {
+      if (!isPermanent && job.retryCount < this.retryBackoffMs.length) {
         job.retryCount += 1;
-        const jitter = Math.floor(Math.random() * 450);
-        const backoff = RETRY_BASE_DELAY_MS * Math.pow(2, job.retryCount - 1) + jitter;
+        const baseBackoff = this.retryBackoffMs[Math.min(job.retryCount - 1, this.retryBackoffMs.length - 1)];
+        const jitter = Math.floor(Math.random() * Math.min(2000, Math.round(baseBackoff * 0.25)));
+        const backoff = baseBackoff + jitter;
         job.status = 'pending';
         job.nextRetryAt = Date.now() + backoff;
         job.reasonCode = reasonCode;
         job.diagnostic = diag;
-        job.lastError = `${err?.message || 'Transient failure'} (retry ${job.retryCount}/${MAX_TRANSIENT_RETRIES})`;
+        job.lastError = `${err?.message || 'Transient failure'} (retry ${job.retryCount}/${this.retryBackoffMs.length})`;
         job.updatedAt = Date.now();
         await localDb.putMediaJob(job);
       } else {
@@ -1761,7 +2580,9 @@ export class MediaRetrievalPipeline {
     postId: string,
     slides: { url: string; type: 'image' | 'video'; width?: number; height?: number }[],
     forceRefresh: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onlyIndices?: number[],
+    ignorePause = false
   ): Promise<{
     cachedBytes: number;
     cachedSlideIndices: number[];
@@ -1769,8 +2590,14 @@ export class MediaRetrievalPipeline {
     slides: { url: string; type: 'image' | 'video'; width?: number; height?: number }[];
   }> {
     const clonedSlides = slides.map(s => ({ ...s }));
-    const targets = clonedSlides.slice(1, MAX_CACHED_CAROUSEL_SLIDES);
-    if (targets.length === 0) {
+    const candidateIndices =
+      onlyIndices && onlyIndices.length > 0
+        ? onlyIndices.filter(idx => idx > 0 && idx < Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES))
+        : Array.from(
+            { length: Math.max(0, Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES) - 1) },
+            (_, i) => i + 1
+          );
+    if (candidateIndices.length === 0) {
       return {
         cachedBytes: 0,
         cachedSlideIndices: [0],
@@ -1785,11 +2612,10 @@ export class MediaRetrievalPipeline {
     const failedSet = new Set<number>();
 
     const worker = async () => {
-      while (cursor < targets.length) {
-        if (!this.checkOnline() || this.isPaused || signal?.aborted) return;
-        const localIdx = cursor++;
-        const slideIdx = localIdx + 1;
-        const slide = targets[localIdx];
+      while (cursor < candidateIndices.length) {
+        if (!this.checkOnline() || (!ignorePause && this.isPaused) || signal?.aborted) return;
+        const slideIdx = candidateIndices[cursor++];
+        const slide = clonedSlides[slideIdx];
         if (!slide?.url || !isSafeHttpUrl(slide.url) || isPlaceholderInstagramMediaUrl(slide.url)) {
           failedSet.add(slideIdx);
           continue;
@@ -1848,7 +2674,7 @@ export class MediaRetrievalPipeline {
       }
     };
 
-    const workerCount = Math.min(SLIDE_CACHE_CONCURRENCY, targets.length);
+    const workerCount = Math.min(SLIDE_CACHE_CONCURRENCY, candidateIndices.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
     return {
       cachedBytes,
@@ -1858,12 +2684,12 @@ export class MediaRetrievalPipeline {
     };
   }
 
-  private async tryFetchBinary(
+  private async tryFetchBinaryDetailed(
     url: string,
     throwOnTransient = false,
     timeoutMs = PROXY_MEDIA_TIMEOUT_MS,
     signal?: AbortSignal
-  ): Promise<Blob | null> {
+  ): Promise<BinaryFetchResult> {
     try {
       const res = await fetchWithTimeout(url, { signal }, timeoutMs);
       if (!res.ok) {
@@ -1872,33 +2698,52 @@ export class MediaRetrievalPipeline {
           const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : undefined;
           this.triggerRateLimitCooldown(retryAfterMs, true);
           if (throwOnTransient) throw new TransientMediaError('HTTP 429', 'rate_limited');
-          return null;
+          return { blob: null, status: 429, failureReason: 'rate_limited' };
         }
-        if (throwOnTransient && res.status >= 500) {
-          throw new TransientMediaError(`HTTP ${res.status}`, 'network');
+        if (res.status === 403 || res.status === 410) {
+          return { blob: null, status: res.status, failureReason: 'cdn_expired' };
         }
-        return null;
+        if (res.status >= 500) {
+          if (throwOnTransient) throw new TransientMediaError(`HTTP ${res.status}`, 'network');
+          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+        }
+        return { blob: null, status: res.status, failureReason: 'proxy_failed' };
       }
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (!ct.startsWith('image/') && !ct.startsWith('video/') && !ct.includes('octet-stream')) {
-        return null;
+        return { blob: null, status: res.status, failureReason: 'bad_content_type' };
       }
       const blob = await res.blob();
-      if (blob.size < 64) return null;
+      if (blob.size < 64) {
+        return { blob: null, status: res.status, failureReason: 'bad_content_type' };
+      }
       // Reject disguised HTML/XML/JSON error pages returned with image/* headers
       try {
         const headBytes = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
         if (isLikelyHtmlOrJsonBytes(headBytes)) {
-          return null;
+          return { blob: null, status: res.status, failureReason: 'bad_content_type' };
         }
       } catch {
         // Ignore slice read failures on polyfilled blobs
       }
-      return blob;
-    } catch (err) {
+      return { blob, status: res.status };
+    } catch (err: any) {
       if (throwOnTransient && err instanceof TransientMediaError) throw err;
-      return null;
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        return { blob: null, failureReason: 'timeout' };
+      }
+      return { blob: null, failureReason: 'proxy_failed' };
     }
+  }
+
+  private async tryFetchBinary(
+    url: string,
+    throwOnTransient = false,
+    timeoutMs = PROXY_MEDIA_TIMEOUT_MS,
+    signal?: AbortSignal
+  ): Promise<Blob | null> {
+    const res = await this.tryFetchBinaryDetailed(url, throwOnTransient, timeoutMs, signal);
+    return res.blob;
   }
 }
 

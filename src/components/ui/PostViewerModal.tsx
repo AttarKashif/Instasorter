@@ -1,15 +1,28 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { AnimatePresence, motion, useTransform } from 'framer-motion';
 import { Collection, Post } from '../../types';
 import { InstagramImage } from './InstagramImage';
+import { useEdgeSwipeDismiss } from '../../hooks/useEdgeSwipeDismiss';
+import {
+  SPRING_BOUNCE,
+  SPRING_DRAWER,
+  SPRING_SHEET,
+  SPRING_SNAPPY,
+  SPRING_SOFT,
+  lightboxBackdropVariants,
+  popoverVariants,
+} from '../../utils/motion';
 import { HighlightedText } from './HighlightedText';
 import { localDb } from '../../storage/indexedDbStore';
 import { mediaPipeline } from '../../media/mediaPipeline';
 import {
   extractCdnExpiryMs,
   getPostDisplayUrl,
+  isCdnUrlExpired,
   isPostCarousel,
   isPostVideo,
   isSafeHttpUrl,
+  isVideoMediaUrl,
 } from '../../utils/instagram';
 import { getFriendlyMediaStatusLabel } from '../../utils/mediaStatus';
 import {
@@ -32,11 +45,50 @@ import {
   Pin,
   Volume2,
   VolumeX,
+  PictureInPicture2,
+  ScanText,
+  Image as ImageIcon,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
 } from 'lucide-react';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
-import { MarkdownNote } from './MarkdownNote';
+import { MarkdownNote, MarkdownNoteEditor } from './MarkdownNote';
 import { formatPostAsMarkdown } from '../../utils/exportLibrary';
+import { downloadCarouselZipToDevice, downloadPostMediaToDevice } from '../../utils/downloadMedia';
+import { extractTextWithNativeOcr } from '../../utils/thumbGenerator';
 import { InstagramImage as ThumbImg } from './InstagramImage';
+
+const RESUME_MAP_KEY = 'instasorter_vid_resume_v1';
+function loadResumeTime(postId: string): number {
+  try {
+    const raw = localStorage.getItem(RESUME_MAP_KEY);
+    if (!raw) return 0;
+    const map = JSON.parse(raw) as Record<string, number>;
+    return typeof map[postId] === 'number' && Number.isFinite(map[postId]) ? map[postId] : 0;
+  } catch {
+    return 0;
+  }
+}
+function saveResumeTime(postId: string, timeSec: number, durationSec: number): void {
+  try {
+    if (!Number.isFinite(durationSec) || durationSec < 12) return;
+    const raw = localStorage.getItem(RESUME_MAP_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    if (timeSec < 2 || timeSec >= durationSec - 2) {
+      delete map[postId];
+    } else {
+      map[postId] = Math.floor(timeSec);
+    }
+    const keys = Object.keys(map);
+    if (keys.length > 100) {
+      delete map[keys[0]];
+    }
+    localStorage.setItem(RESUME_MAP_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const DRAWER_PREF_KEY = 'instasorter_lightbox_drawer_open';
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
@@ -59,10 +111,14 @@ interface PostViewerModalProps {
   onTagClick?: (tag: string) => void;
   onPrevPost?: () => void;
   onNextPost?: () => void;
+  prevPostPreview?: Post | null;
+  nextPostPreview?: Post | null;
   postPositionLabel?: string;
   relatedPosts?: Post[];
   onSelectRelatedPost?: (post: Post) => void;
   onNotify?: (message: string) => void;
+  autoAdvanceVideos?: boolean;
+  onVideoPrefsChange?: (prefs: { videoMutedDefault?: boolean; videoPlaybackRate?: number }) => void;
 }
 
 export const PostViewerModal: React.FC<PostViewerModalProps> = ({
@@ -76,10 +132,14 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   onTagClick,
   onPrevPost,
   onNextPost,
+  prevPostPreview = null,
+  nextPostPreview = null,
   postPositionLabel,
   relatedPosts = [],
   onSelectRelatedPost,
   onNotify,
+  autoAdvanceVideos = false,
+  onVideoPrefsChange,
 }) => {
   const isOnline = useOnlineStatus();
   const [activeSlide, setActiveSlide] = useState(0);
@@ -87,10 +147,13 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   const [showCollectionMenu, setShowCollectionMenu] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(() => {
     try {
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        return false;
+      }
       const saved = localStorage.getItem(DRAWER_PREF_KEY);
       return saved === null ? true : saved === 'true';
     } catch {
-      return true;
+      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
     }
   });
   const [notesDraft, setNotesDraft] = useState('');
@@ -98,7 +161,15 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   const [showDiag, setShowDiag] = useState(false);
   const [heartBounceKey, setHeartBounceKey] = useState(0);
   const [zoomScale, setZoomScale] = useState(1);
-  const [dragY, setDragY] = useState(0);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [ambientRgb, setAmbientRgb] = useState<string | null>(null);
+  const [videoLoadError, setVideoLoadError] = useState(false);
+  const [liveVideoUrl, setLiveVideoUrl] = useState<string | null>(null);
+  const [resolvingVideo, setResolvingVideo] = useState(false);
+  const [autoplayMutedFallback, setAutoplayMutedFallback] = useState(false);
+  const autoResolveAttemptedRef = useRef<Set<string>>(new Set());
+  const panDragRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const [playbackRate, setPlaybackRate] = useState<number>(() => {
     try {
       return Number(localStorage.getItem('instasorter_vid_rate')) || 1;
@@ -117,8 +188,40 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   const noteRef = useRef<HTMLTextAreaElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const pointerStartXRef = useRef<number | null>(null);
-  const pointerStartYRef = useRef<number | null>(null);
   const pinchStartDistRef = useRef<number | null>(null);
+
+  const viewerSwipe = useEdgeSwipeDismiss({
+    onClose,
+    disabled: zoomScale > 1.02 || editingNote,
+    allowSwipeDown: true,
+    thresholdPx: 92,
+  });
+  const drawerSwipe = useEdgeSwipeDismiss({
+    onClose: () => setDrawerOpen(false),
+    disabled: editingNote,
+    allowFullSurfaceRight: true,
+    allowSwipeDown: true,
+    thresholdPx: 72,
+  });
+
+  const dragBackdropOpacity = useTransform(
+    [viewerSwipe.x, viewerSwipe.y] as const,
+    ([vx, vy]: number[]) => {
+      const safeX = Number.isFinite(vx) ? vx : 0;
+      const safeY = Number.isFinite(vy) ? vy : 0;
+      const progress = Math.min(1, Math.max(Math.abs(safeX) / 340, Math.max(0, safeY) / 300));
+      return Math.min(1, Math.max(0.15, 1 - progress * 0.85));
+    }
+  );
+  const mediaDragScale = useTransform(
+    [viewerSwipe.x, viewerSwipe.y] as const,
+    ([vx, vy]: number[]) => {
+      const safeX = Number.isFinite(vx) ? vx : 0;
+      const safeY = Number.isFinite(vy) ? vy : 0;
+      const progress = Math.min(1, Math.max(Math.abs(safeX) / 500, Math.max(0, safeY) / 420));
+      return Math.min(1, Math.max(0.88, 1 - progress * 0.12));
+    }
+  );
 
   const handleUploadCustomCover = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -155,10 +258,12 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   const toggleDrawer = () => {
     setDrawerOpen(prev => {
       const next = !prev;
-      try {
-        localStorage.setItem(DRAWER_PREF_KEY, String(next));
-      } catch {
-        // Ignore storage write errors
+      if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+        try {
+          localStorage.setItem(DRAWER_PREF_KEY, String(next));
+        } catch {
+          // Ignore storage write errors
+        }
       }
       return next;
     });
@@ -207,16 +312,77 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
     setNotesDraft(post.notes || '');
     setEditingNote(false);
     setZoomScale(1);
-    setDragY(0);
+    setPanOffset({ x: 0, y: 0 });
+    setAmbientRgb(null);
+    setVideoLoadError(false);
+    setLiveVideoUrl(null);
+    setResolvingVideo(false);
+    setAutoplayMutedFallback(false);
+    viewerSwipe.x.set(0);
+    viewerSwipe.y.set(0);
+    drawerSwipe.x.set(0);
+    drawerSwipe.y.set(0);
     void localDb.touchMediaAccess(post.id);
   }, [post?.id]);
 
+  // Ambient dominant-color sampling from active cached blob or proxy image
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.playbackRate = playbackRate;
-      videoRef.current.muted = isMuted;
-    }
-  }, [playbackRate, isMuted, cachedVideoUrl, post?.id]);
+    if (!post) return;
+    let active = true;
+    const sample = async () => {
+      try {
+        const key = slides[activeSlide]?.cacheKey || post.id;
+        const entry = await localDb.getMediaBlob(key);
+        let blob: Blob | null = entry && entry.mediaKind !== 'video' ? entry.blob : null;
+        if (!blob) {
+          const thumbEntry =
+            (await localDb.getMediaBlob(`${key}__thumb`)) ||
+            (await localDb.getMediaBlob(`${key}__poster`));
+          if (thumbEntry && thumbEntry.mediaKind !== 'video') blob = thumbEntry.blob;
+        }
+        if (!blob || !active || typeof createImageBitmap !== 'function') return;
+        const bm = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = 16;
+        canvas.height = 16;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          bm.close?.();
+          return;
+        }
+        ctx.drawImage(bm, 0, 0, 16, 16);
+        bm.close?.();
+        const data = ctx.getImageData(0, 0, 16, 16).data;
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 128) continue;
+          r += data[i];
+          g += data[i + 1];
+          b += data[i + 2];
+          count += 1;
+        }
+        if (count > 0 && active) {
+          setAmbientRgb(`${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)}`);
+        }
+      } catch {
+        // Fallback to neutral black backdrop
+      }
+    };
+    void sample();
+    return () => {
+      active = false;
+    };
+  }, [post?.id, activeSlide, slides]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.playbackRate = playbackRate;
+    vid.muted = isMuted || autoplayMutedFallback;
+  }, [playbackRate, isMuted, autoplayMutedFallback, cachedVideoUrl, liveVideoUrl, post?.id]);
 
   useEffect(() => {
     if (!post) return;
@@ -242,7 +408,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
     if (slide && (isPostVideo(post) || slide.type === 'video')) {
       localDb.getMediaBlob(slide.cacheKey).then(entry => {
         if (!active) return;
-        if (entry && entry.mediaKind === 'video') {
+        if (entry && (entry.mediaKind === 'video' || entry.mimeType?.startsWith('video/'))) {
           createdUrl = URL.createObjectURL(entry.blob);
           setCachedVideoUrl(createdUrl);
         } else {
@@ -256,7 +422,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
       active = false;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [post, slides, activeSlide, isOnline]);
+  }, [post?.id, post?.hasVideoCache, post?.mediaStatus, slides, activeSlide, isOnline]);
 
   useEffect(() => {
     if (!post) return;
@@ -299,48 +465,232 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
         window.setTimeout(() => noteRef.current?.focus(), 30);
         return;
       }
+      if (lower === 'm') {
+        const vid = videoRef.current;
+        if (vid) {
+          e.preventDefault();
+          const nextMuted = !(isMuted || autoplayMutedFallback);
+          setAutoplayMutedFallback(false);
+          setIsMuted(nextMuted);
+          onVideoPrefsChange?.({ videoMutedDefault: nextMuted });
+          try {
+            localStorage.setItem('instasorter_vid_muted', String(nextMuted));
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+      if (e.key === ' ') {
+        const vid = videoRef.current;
+        if (vid) {
+          e.preventDefault();
+          if (vid.paused) vid.play().catch(() => {});
+          else vid.pause();
+          return;
+        }
+      }
+      if (lower === 'p') {
+        const vid = videoRef.current;
+        if (vid && document.pictureInPictureEnabled) {
+          e.preventDefault();
+          if (document.pictureInPictureElement) {
+            void document.exitPictureInPicture().catch(() => {});
+          } else {
+            void vid.requestPictureInPicture().catch(() => {});
+          }
+          return;
+        }
+      }
+      if (e.key === '[' || e.key === ']') {
+        const vid = videoRef.current;
+        if (vid) {
+          e.preventDefault();
+          const idx = SPEED_OPTIONS.indexOf(playbackRate);
+          const nextIdx = e.key === ']'
+            ? Math.min(SPEED_OPTIONS.length - 1, idx + 1)
+            : Math.max(0, idx - 1);
+          const nextRate = SPEED_OPTIONS[nextIdx];
+          setPlaybackRate(nextRate);
+          onVideoPrefsChange?.({ videoPlaybackRate: nextRate });
+          try {
+            localStorage.setItem('instasorter_vid_rate', String(nextRate));
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setZoomScale(s => Math.min(4, Number((s + 0.5).toFixed(2))));
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        setZoomScale(s => {
+          const next = Math.max(1, Number((s - 0.5).toFixed(2)));
+          if (next === 1) setPanOffset({ x: 0, y: 0 });
+          return next;
+        });
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        setZoomScale(1);
+        setPanOffset({ x: 0, y: 0 });
+        return;
+      }
       if (e.key === 'ArrowLeft') {
+        const vid = videoRef.current;
+        if (vid && e.shiftKey) {
+          e.preventDefault();
+          vid.currentTime = Math.max(0, vid.currentTime - 5);
+          return;
+        }
         if (slides.length > 1 && activeSlide > 0) {
+          setSlideDir(-1);
           setActiveSlide(prev => prev - 1);
         } else if (onPrevPost) {
           onPrevPost();
         } else if (slides.length > 1) {
+          setSlideDir(-1);
           setActiveSlide(slides.length - 1);
         }
       } else if (e.key === 'ArrowRight') {
+        const vid = videoRef.current;
+        if (vid && e.shiftKey) {
+          e.preventDefault();
+          vid.currentTime = Math.min(vid.duration || vid.currentTime + 5, vid.currentTime + 5);
+          return;
+        }
         if (slides.length > 1 && activeSlide < slides.length - 1) {
+          setSlideDir(1);
           setActiveSlide(prev => prev + 1);
         } else if (onNextPost) {
           onNextPost();
         } else if (slides.length > 1) {
+          setSlideDir(1);
           setActiveSlide(0);
         }
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [post, slides.length, activeSlide, onClose, onPrevPost, onNextPost, onUpdatePost]);
+  }, [post, slides.length, activeSlide, isMuted, autoplayMutedFallback, playbackRate, onClose, onPrevPost, onNextPost, onUpdatePost, onVideoPrefsChange]);
 
-  if (!post) return null;
-
-  const isVideo = isPostVideo(post);
-  const isCarousel = isPostCarousel(post);
+  const isVideo = post ? isPostVideo(post) : false;
+  const isCarousel = post ? isPostCarousel(post) : false;
   const currentSlide = slides[activeSlide] || slides[0];
-  const safeExternalUrl = isSafeHttpUrl(post.postUrl) ? post.postUrl : undefined;
-  const creatorHandle = post.creatorUsername || 'instagram_user';
+  const safeExternalUrl = post && isSafeHttpUrl(post.postUrl) ? post.postUrl : undefined;
+  const creatorHandle = post?.creatorUsername || 'instagram_user';
   const avatarInitial = creatorHandle.charAt(0).toUpperCase();
-  const isFetching = post.mediaStatus === 'downloading' || post.mediaStatus === 'pending';
-  const assignedCollections = collections.filter(c => post.collectionIds?.includes(c.id));
+  const isFetching = post ? post.mediaStatus === 'downloading' || post.mediaStatus === 'pending' : false;
+  const assignedCollections = post ? collections.filter(c => post.collectionIds?.includes(c.id)) : [];
 
   const remoteVideoSrc =
-    currentSlide?.type === 'video' && isSafeHttpUrl(currentSlide.url)
+    liveVideoUrl && isSafeHttpUrl(liveVideoUrl) && isVideoMediaUrl(liveVideoUrl) && !isCdnUrlExpired(liveVideoUrl)
+      ? `/api/proxy-image?url=${encodeURIComponent(liveVideoUrl)}`
+      : post &&
+        currentSlide?.type === 'video' &&
+        isSafeHttpUrl(currentSlide.url) &&
+        isVideoMediaUrl(currentSlide.url) &&
+        !isCdnUrlExpired(currentSlide.url)
       ? `/api/proxy-image?url=${encodeURIComponent(currentSlide.url)}`
-      : isVideo && isSafeHttpUrl(post.mediaUrl) && /\.mp4/i.test(post.mediaUrl!)
+      : post &&
+        isVideo &&
+        isSafeHttpUrl(post.mediaUrl) &&
+        isVideoMediaUrl(post.mediaUrl) &&
+        !isCdnUrlExpired(post.mediaUrl)
       ? `/api/proxy-image?url=${encodeURIComponent(post.mediaUrl!)}`
       : null;
-  const playableVideoSrc = cachedVideoUrl || remoteVideoSrc;
+  const videoPosterSrc =
+    post?.thumbnailUrl &&
+    isSafeHttpUrl(post.thumbnailUrl) &&
+    !isVideoMediaUrl(post.thumbnailUrl) &&
+    !isCdnUrlExpired(post.thumbnailUrl)
+      ? `/api/proxy-image?url=${encodeURIComponent(post.thumbnailUrl)}`
+      : undefined;
+  const playableVideoSrc = cachedVideoUrl || (!videoLoadError ? remoteVideoSrc : null);
+
+  // Auto-resolve a fresh playable MP4 URL when opening a Reel whose mediaUrl is missing, expired, or failed
+  useEffect(() => {
+    if (!post || !isOnline || !isVideo || cachedVideoUrl) return;
+    if (remoteVideoSrc && !videoLoadError) return;
+    if (!isSafeHttpUrl(post.postUrl)) return;
+    const attemptKey = `${post.id}:${videoLoadError ? 'retry' : 'init'}`;
+    if (autoResolveAttemptedRef.current.has(attemptKey)) return;
+    autoResolveAttemptedRef.current.add(attemptKey);
+
+    let active = true;
+    setResolvingVideo(true);
+    fetch('/api/fetch-post', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: post.postUrl, forceRefresh: videoLoadError }),
+    })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!active || !data?.success) return;
+        const freshUrl =
+          typeof data.mediaUrl === 'string' && isSafeHttpUrl(data.mediaUrl) && isVideoMediaUrl(data.mediaUrl)
+            ? data.mediaUrl
+            : null;
+        if (freshUrl) {
+          setVideoLoadError(false);
+          setLiveVideoUrl(freshUrl);
+          onUpdatePost({
+            ...post,
+            mediaUrl: freshUrl,
+            thumbnailUrl:
+              typeof data.thumbnailUrl === 'string' && !isVideoMediaUrl(data.thumbnailUrl)
+                ? data.thumbnailUrl
+                : post.thumbnailUrl,
+            videoDurationSec:
+              typeof data.videoDurationSec === 'number' && data.videoDurationSec > 0
+                ? data.videoDurationSec
+                : post.videoDurationSec,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep poster + manual Load Reel button
+      })
+      .finally(() => {
+        if (active) setResolvingVideo(false);
+      });
+    return () => {
+      active = false;
+      setResolvingVideo(false);
+    };
+  }, [post?.id, isOnline, isVideo, cachedVideoUrl, remoteVideoSrc, videoLoadError]);
+
+  // Gracefully fall back to muted playback if the browser blocks unmuted autoplay
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !playableVideoSrc) return;
+    let cancelled = false;
+    const tryPlay = () => {
+      const p = vid.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err: any) => {
+          if (cancelled) return;
+          if (err?.name === 'NotAllowedError' && !vid.muted) {
+            setAutoplayMutedFallback(true);
+            vid.muted = true;
+            vid.play().catch(() => {});
+          }
+        });
+      }
+    };
+    tryPlay();
+    return () => {
+      cancelled = true;
+    };
+  }, [playableVideoSrc]);
 
   const handleToggleCollection = (colId: string) => {
+    if (!post) return;
     const current = post.collectionIds || [];
     const next = current.includes(colId)
       ? current.filter(id => id !== colId)
@@ -349,32 +699,24 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
   };
 
   const handleSaveNotes = () => {
-    if ((post.notes || '') === notesDraft) return;
+    if (!post || (post.notes || '') === notesDraft) return;
     onUpdatePost({ ...post, notes: notesDraft.trim() || undefined });
   };
 
-  const handleSwipeStart = (clientX: number, clientY?: number) => {
+  const handleSwipeStart = (clientX: number) => {
     pointerStartXRef.current = clientX;
-    pointerStartYRef.current = typeof clientY === 'number' ? clientY : null;
   };
 
-  const handleSwipeEnd = (clientX: number, clientY?: number) => {
+  const handleSwipeEnd = (clientX: number) => {
     const startX = pointerStartXRef.current;
-    const startY = pointerStartYRef.current;
     pointerStartXRef.current = null;
-    pointerStartYRef.current = null;
-    if (startY !== null && typeof clientY === 'number' && zoomScale <= 1.02) {
-      const dy = clientY - startY;
-      if (dy > 110 && Math.abs(clientX - (startX ?? clientX)) < 80) {
-        onClose();
-        return;
-      }
-    }
-    setDragY(0);
     if (startX === null || zoomScale > 1.02) return;
+    // Left-edge swipe is dedicated to closing the lightbox
+    if (startX <= 40) return;
     const dx = clientX - startX;
     if (Math.abs(dx) > 48) {
       if (dx < 0) {
+        setSlideDir(1);
         if (slides.length > 1 && activeSlide < slides.length - 1) {
           setActiveSlide(prev => prev + 1);
         } else if (onNextPost) {
@@ -383,6 +725,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
           setActiveSlide(0);
         }
       } else {
+        setSlideDir(-1);
         if (slides.length > 1 && activeSlide > 0) {
           setActiveSlide(prev => prev - 1);
         } else if (onPrevPost) {
@@ -399,43 +742,108 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
       ? `${currentSlide.width} × ${currentSlide.height}`
       : undefined;
 
-  const statusLabel = getFriendlyMediaStatusLabel(post.mediaStatus);
-  const dateLabel = post.originalTimestamp
-    ? new Date(post.originalTimestamp).toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      })
-    : new Date(post.importedAt || post.createdAt).toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
+  const statusLabel = post ? getFriendlyMediaStatusLabel(post.mediaStatus) : '';
+  const dateLabel = post
+    ? post.originalTimestamp
+      ? new Date(post.originalTimestamp).toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        })
+      : new Date(post.importedAt || post.createdAt).toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        })
+    : '';
 
   return (
-    <div
-      className="fixed inset-0 h-[100dvh] z-50 bg-black/92 backdrop-blur-md flex flex-col lg:flex-row animate-lightbox-in"
+    <AnimatePresence>
+      {post && (
+    <motion.div
+      key="lightbox-root"
+      variants={lightboxBackdropVariants}
+      initial="hidden"
+      animate="visible"
+      exit="exit"
+      className="fixed inset-0 h-[100dvh] z-50 flex flex-col lg:flex-row overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label={`Post by @${creatorHandle}`}
       onClick={onClose}
+      onTouchStart={e => {
+        if (e.touches.length === 2) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          pinchStartDistRef.current = Math.hypot(dx, dy);
+          return;
+        }
+        viewerSwipe.handlers.onTouchStart(e);
+      }}
+      onTouchMove={e => {
+        if (e.touches.length === 2 && pinchStartDistRef.current) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          const dist = Math.hypot(dx, dy);
+          const ratio = dist / pinchStartDistRef.current;
+          setZoomScale(Math.max(1, Math.min(3, ratio)));
+          return;
+        }
+        viewerSwipe.handlers.onTouchMove(e);
+      }}
+      onTouchEnd={e => {
+        if (e.touches.length < 2) pinchStartDistRef.current = null;
+        viewerSwipe.handlers.onTouchEnd();
+      }}
+      onTouchCancel={viewerSwipe.handlers.onTouchCancel}
     >
-      {/* Full-Bleed Immersive Media Stage */}
+      {/* Live drag-synced ambient color-tinted backdrop */}
+      <motion.div
+        aria-hidden="true"
+        style={{
+          opacity: dragBackdropOpacity,
+          background: ambientRgb
+            ? `radial-gradient(ellipse at center, rgba(${ambientRgb}, 0.38) 0%, rgba(10, 12, 16, 0.94) 68%, rgba(6, 7, 10, 0.97) 100%)`
+            : 'rgba(8, 9, 12, 0.93)',
+        }}
+        className="absolute inset-0 backdrop-blur-md pointer-events-none transition-[background] duration-500"
+      />
+      {/* Subtle left-edge swipe-to-close affordance on mobile */}
       <div
-        className="relative flex-1 flex flex-col min-w-0 min-h-0"
+        aria-hidden="true"
+        className="lg:hidden fixed left-1 top-1/2 -translate-y-1/2 w-1 h-14 rounded-full bg-white/25 pointer-events-none z-30"
+      />
+      {/* Full-Bleed Immersive Media Stage */}
+      <motion.div
+        initial={{ opacity: 0, scale: 0.94 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={{ opacity: 0, x: '18%', scale: 0.92 }}
+        transition={SPRING_DRAWER}
+        className="relative z-10 flex-1 flex flex-col min-w-0 min-h-0"
         onClick={e => e.stopPropagation()}
       >
+        <motion.div
+          style={{
+            x: viewerSwipe.x,
+            y: viewerSwipe.y,
+            scale: mediaDragScale,
+          }}
+          className="relative flex-1 flex flex-col min-w-0 min-h-0 will-change-transform"
+        >
         {/* Floating Translucent Top Controls */}
         <div className="absolute inset-x-0 top-0 z-20 pt-safe px-3 sm:px-5 py-3 flex items-center justify-between gap-2 pointer-events-none">
           <div className="flex items-center gap-2 pointer-events-auto">
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.88 }}
+              whileHover={{ scale: 1.06 }}
+              transition={SPRING_SNAPPY}
               onClick={onClose}
               aria-label="Close viewer"
-              className="w-10 h-10 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-sm border border-white/18 text-white flex items-center justify-center transition-colors"
+              className="w-11 h-11 sm:w-10 sm:h-10 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-sm border border-white/18 text-white flex items-center justify-center transition-colors"
             >
               <X className="w-5 h-5" />
-            </button>
+            </motion.button>
 
             {postPositionLabel && (
               <span className="px-3 py-1.5 rounded-full bg-white/10 backdrop-blur-sm border border-white/14 text-white/90 text-xs font-mono tabular-nums">
@@ -456,7 +864,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
               onClick={toggleDrawer}
               aria-label={drawerOpen ? 'Hide details' : 'Show details'}
               title={drawerOpen ? 'Hide details' : 'Show details'}
-              className="flex w-10 h-10 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-sm border border-white/18 text-white items-center justify-center transition-colors"
+              className="flex w-11 h-11 sm:w-10 sm:h-10 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-sm border border-white/18 text-white items-center justify-center transition-colors active:scale-95"
             >
               {drawerOpen ? (
                 <PanelRightClose className="w-4 h-4" />
@@ -469,60 +877,129 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
 
         {/* Center Unobstructed Artwork Canvas */}
         <div
-          className="flex-1 flex items-center justify-center relative overflow-hidden select-none touch-pan-y px-2 sm:px-14 pt-16 pb-4 lg:py-16 min-h-[42vh]"
-          onTouchStart={e => {
-            if (e.touches.length === 2) {
-              const dx = e.touches[0].clientX - e.touches[1].clientX;
-              const dy = e.touches[0].clientY - e.touches[1].clientY;
-              pinchStartDistRef.current = Math.hypot(dx, dy);
-              return;
-            }
-            handleSwipeStart(e.touches[0]?.clientX ?? 0, e.touches[0]?.clientY ?? 0);
+          className={`flex-1 flex items-center justify-center relative overflow-hidden select-none touch-pan-y px-2 sm:px-14 pt-16 pb-10 lg:py-16 min-h-[42vh] ${
+            zoomScale > 1.02 ? 'cursor-grab active:cursor-grabbing' : ''
+          }`}
+          onWheel={e => {
+            if (playableVideoSrc) return;
+            if (!e.ctrlKey && Math.abs(e.deltaY) < 4) return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.25 : -0.25;
+            setZoomScale(prev => {
+              const next = Math.max(1, Math.min(4, Number((prev + delta).toFixed(2))));
+              if (next === 1) setPanOffset({ x: 0, y: 0 });
+              return next;
+            });
           }}
-          onTouchMove={e => {
-            if (e.touches.length === 2 && pinchStartDistRef.current) {
-              const dx = e.touches[0].clientX - e.touches[1].clientX;
-              const dy = e.touches[0].clientY - e.touches[1].clientY;
-              const dist = Math.hypot(dx, dy);
-              const ratio = dist / pinchStartDistRef.current;
-              setZoomScale(Math.max(1, Math.min(3, ratio)));
-              return;
-            }
-            if (pointerStartYRef.current !== null && zoomScale <= 1.02) {
-              const dy = (e.touches[0]?.clientY ?? 0) - pointerStartYRef.current;
-              if (dy > 0) setDragY(Math.min(140, dy));
+          onTouchStart={e => {
+            if (e.touches.length === 1) {
+              handleSwipeStart(e.touches[0]?.clientX ?? 0);
             }
           }}
           onTouchEnd={e => {
-            if (e.touches.length < 2) pinchStartDistRef.current = null;
-            handleSwipeEnd(e.changedTouches[0]?.clientX ?? 0, e.changedTouches[0]?.clientY ?? 0);
+            handleSwipeEnd(e.changedTouches[0]?.clientX ?? 0);
           }}
-          onDoubleClick={() => setZoomScale(s => (s > 1 ? 1 : 2))}
+          onDoubleClick={() => {
+            setZoomScale(s => {
+              const next = s > 1 ? 1 : 2;
+              if (next === 1) setPanOffset({ x: 0, y: 0 });
+              return next;
+            });
+          }}
           onPointerDown={e => {
+            if (e.pointerType === 'mouse' && zoomScale > 1.02) {
+              panDragRef.current = { x: e.clientX, y: e.clientY, ox: panOffset.x, oy: panOffset.y };
+              return;
+            }
             if (e.pointerType === 'mouse') handleSwipeStart(e.clientX);
           }}
+          onPointerMove={e => {
+            if (!panDragRef.current || zoomScale <= 1.02) return;
+            setPanOffset({
+              x: panDragRef.current.ox + (e.clientX - panDragRef.current.x),
+              y: panDragRef.current.oy + (e.clientY - panDragRef.current.y),
+            });
+          }}
           onPointerUp={e => {
+            if (panDragRef.current) {
+              panDragRef.current = null;
+              return;
+            }
             if (e.pointerType === 'mouse') handleSwipeEnd(e.clientX);
           }}
           onClick={e => {
-            if (e.target === e.currentTarget) onClose();
-          }}
-          style={{
-            transform: dragY > 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
-            transition: dragY === 0 ? 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)' : undefined,
+            if (e.target === e.currentTarget && zoomScale <= 1.02) onClose();
           }}
         >
+          {/* Peeking Previous Post Edge Card (Wide Desktop) */}
+          {prevPostPreview && onPrevPost && (
+            <button
+              type="button"
+              onClick={onPrevPost}
+              aria-label={`Preview previous post by @${prevPostPreview.creatorUsername}`}
+              className="hidden xl:block absolute -left-8 top-1/2 -translate-y-1/2 w-24 h-44 rounded-[14px] overflow-hidden opacity-25 hover:opacity-55 transition-all hover:-translate-x-0 hover:left-2 border border-white/15 shadow-xl z-10"
+            >
+              <ThumbImg
+                postId={prevPostPreview.id}
+                src={getPostDisplayUrl(prevPostPreview)}
+                alt=""
+                preferThumb
+                className="w-full h-full object-cover"
+              />
+            </button>
+          )}
+          {/* Peeking Next Post Edge Card (Wide Desktop) */}
+          {nextPostPreview && onNextPost && (
+            <button
+              type="button"
+              onClick={onNextPost}
+              aria-label={`Preview next post by @${nextPostPreview.creatorUsername}`}
+              className="hidden xl:block absolute -right-8 top-1/2 -translate-y-1/2 w-24 h-44 rounded-[14px] overflow-hidden opacity-25 hover:opacity-55 transition-all hover:right-2 border border-white/15 shadow-xl z-10"
+            >
+              <ThumbImg
+                postId={nextPostPreview.id}
+                src={getPostDisplayUrl(nextPostPreview)}
+                alt=""
+                preferThumb
+                className="w-full h-full object-cover"
+              />
+            </button>
+          )}
           {playableVideoSrc ? (
             <div className="relative flex flex-col items-center gap-2 max-w-full">
               <video
                 ref={videoRef}
                 key={playableVideoSrc}
                 src={playableVideoSrc}
+                poster={videoPosterSrc}
+                preload="auto"
                 controls
                 autoPlay
                 playsInline
-                loop
-                muted={isMuted}
+                loop={!autoAdvanceVideos}
+                muted={isMuted || autoplayMutedFallback}
+                onLoadedMetadata={e => {
+                  const v = e.currentTarget;
+                  const saved = loadResumeTime(post.id);
+                  if (saved > 2 && saved < (v.duration || 0) - 2) {
+                    v.currentTime = saved;
+                  }
+                }}
+                onTimeUpdate={e => {
+                  const v = e.currentTarget;
+                  if (Math.floor(v.currentTime) % 3 === 0) {
+                    saveResumeTime(post.id, v.currentTime, v.duration);
+                  }
+                }}
+                onEnded={() => {
+                  saveResumeTime(post.id, 0, 20);
+                  if (autoAdvanceVideos && onNextPost) {
+                    onNextPost();
+                  }
+                }}
+                onError={() => {
+                  if (!cachedVideoUrl) setVideoLoadError(true);
+                }}
                 className={`max-w-full w-auto h-auto rounded-[12px] object-contain shadow-2xl bg-black ${
                   drawerOpen ? 'max-h-[46dvh] lg:max-h-[82dvh]' : 'max-h-[78dvh] lg:max-h-[84dvh]'
                 }`}
@@ -531,8 +1008,11 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const nextMuted = !isMuted;
+                    const currentlyMuted = isMuted || autoplayMutedFallback;
+                    const nextMuted = !currentlyMuted;
+                    setAutoplayMutedFallback(false);
                     setIsMuted(nextMuted);
+                    onVideoPrefsChange?.({ videoMutedDefault: nextMuted });
                     try {
                       localStorage.setItem('instasorter_vid_muted', String(nextMuted));
                     } catch {
@@ -541,8 +1021,8 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   }}
                   className="px-2.5 py-1 rounded-full bg-white/12 hover:bg-white/22 flex items-center gap-1"
                 >
-                  {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  <span>{isMuted ? 'Muted' : 'Sound'}</span>
+                  {isMuted || autoplayMutedFallback ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span>{isMuted || autoplayMutedFallback ? 'Muted' : 'Sound'}</span>
                 </button>
                 <button
                   type="button"
@@ -550,6 +1030,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                     const idx = SPEED_OPTIONS.indexOf(playbackRate);
                     const next = SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
                     setPlaybackRate(next);
+                    onVideoPrefsChange?.({ videoPlaybackRate: next });
                     try {
                       localStorage.setItem('instasorter_vid_rate', String(next));
                     } catch {
@@ -560,18 +1041,43 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                 >
                   {playbackRate}×
                 </button>
+                {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+                  <button
+                    type="button"
+                    aria-label="Picture in Picture"
+                    title="Picture in Picture (P)"
+                    onClick={() => {
+                      const vid = videoRef.current;
+                      if (!vid) return;
+                      if (document.pictureInPictureElement) {
+                        void document.exitPictureInPicture().catch(() => {});
+                      } else {
+                        void vid.requestPictureInPicture().catch(() => {});
+                      }
+                    }}
+                    className="px-2 py-1 rounded-full bg-white/12 hover:bg-white/22 flex items-center"
+                  >
+                    <PictureInPicture2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ) : (
-            <div
+            <AnimatePresence mode="popLayout" initial={false}>
+            <motion.div
               key={isCarousel ? currentSlide.cacheKey : post.id}
-              className={`relative max-w-full flex items-center justify-center animate-slide-fade ${
+              initial={{ opacity: 0, x: slideDir * 36, scale: 0.94 }}
+              animate={{
+                opacity: 1,
+                x: zoomScale > 1 ? panOffset.x : 0,
+                y: zoomScale > 1 ? panOffset.y : 0,
+                scale: zoomScale > 1 ? zoomScale : 1,
+              }}
+              exit={{ opacity: 0, x: slideDir * -36, scale: 0.94 }}
+              transition={zoomScale > 1 && panDragRef.current ? { duration: 0 } : SPRING_SOFT}
+              className={`relative max-w-full flex items-center justify-center will-change-transform ${
                 drawerOpen ? 'max-h-[50dvh] lg:max-h-[86dvh]' : 'max-h-[82dvh] lg:max-h-[88dvh]'
               }`}
-              style={{
-                transform: zoomScale > 1 ? `scale(${zoomScale})` : undefined,
-                transition: 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
-              }}
             >
               <InstagramImage
                 postId={currentSlide.cacheKey}
@@ -592,12 +1098,28 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   {isOnline ? (
                     <button
                       type="button"
-                      onClick={() => onRetryMedia(post)}
-                      disabled={isFetching}
+                      onClick={() => {
+                        setVideoLoadError(false);
+                        setLiveVideoUrl(null);
+                        autoResolveAttemptedRef.current.delete(`${post.id}:init`);
+                        autoResolveAttemptedRef.current.delete(`${post.id}:retry`);
+                        if (isVideo) {
+                          mediaPipeline.cacheVideoNow(post);
+                          onUpdatePost({
+                            ...post,
+                            mediaStatus: 'pending',
+                            thumbnailStatus: 'queued',
+                            mediaError: undefined,
+                          });
+                        } else {
+                          onRetryMedia(post);
+                        }
+                      }}
+                      disabled={isFetching || resolvingVideo}
                       className="px-4 py-2.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/25 text-white text-xs font-semibold flex items-center gap-2 hover:bg-black/80"
                     >
                       <Play className="w-4 h-4 fill-current" />
-                      <span>{isFetching ? 'Loading Reel...' : 'Load Reel Video'}</span>
+                      <span>{resolvingVideo || isFetching ? 'Loading Reel...' : 'Load Reel Video'}</span>
                     </button>
                   ) : (
                     <div className="w-12 h-12 rounded-full bg-black/55 backdrop-blur-sm border border-white/25 flex items-center justify-center text-white">
@@ -606,14 +1128,19 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   )}
                 </div>
               )}
-            </div>
+            </motion.div>
+            </AnimatePresence>
           )}
 
           {/* Left Navigation Arrow (Carousel slide or previous post) */}
           {((isCarousel && slides.length > 1) || onPrevPost) && (
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.88 }}
+              whileHover={{ scale: 1.08 }}
+              transition={SPRING_SNAPPY}
               onClick={() => {
+                setSlideDir(-1);
                 if (isCarousel && slides.length > 1 && activeSlide > 0) {
                   setActiveSlide(prev => prev - 1);
                 } else if (onPrevPost) {
@@ -626,14 +1153,18 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
               aria-label={isCarousel && activeSlide > 0 ? 'Previous slide' : 'Previous post'}
             >
               <ChevronLeft className="w-5 h-5" />
-            </button>
+            </motion.button>
           )}
 
           {/* Right Navigation Arrow (Carousel slide or next post) */}
           {((isCarousel && slides.length > 1) || onNextPost) && (
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.88 }}
+              whileHover={{ scale: 1.08 }}
+              transition={SPRING_SNAPPY}
               onClick={() => {
+                setSlideDir(1);
                 if (isCarousel && slides.length > 1 && activeSlide < slides.length - 1) {
                   setActiveSlide(prev => prev + 1);
                 } else if (onNextPost) {
@@ -646,12 +1177,12 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
               aria-label={isCarousel && activeSlide < slides.length - 1 ? 'Next slide' : 'Next post'}
             >
               <ChevronRight className="w-5 h-5" />
-            </button>
+            </motion.button>
           )}
 
           {/* Carousel Filmstrip Thumbnail Strip */}
           {isCarousel && slides.length > 1 && (
-            <div className="absolute bottom-2.5 lg:bottom-5 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] overflow-x-auto no-scrollbar flex items-center gap-1.5 px-2 py-1.5 rounded-[14px] bg-black/55 backdrop-blur-sm border border-white/14">
+            <div data-swipe-ignore="true" className="absolute bottom-7 lg:bottom-9 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] overflow-x-auto no-scrollbar flex items-center gap-1.5 px-2 py-1.5 rounded-[14px] bg-black/55 backdrop-blur-sm border border-white/14">
               {slides.slice(0, 12).map((slide, idx) => (
                 <button
                   key={slide.cacheKey}
@@ -675,23 +1206,87 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
               ))}
             </div>
           )}
-        </div>
-      </div>
 
-      {/* Collapsible Translucent Glass Detail Drawer (Right on desktop, bottom on mobile) */}
-      <aside
-        className={`w-full lg:shrink-0 border-t lg:border-t-0 lg:border-l flex flex-col max-h-[46dvh] lg:max-h-none pb-safe transition-[width] duration-200 ease-out ${
-          drawerOpen ? 'lg:w-[360px]' : 'hidden'
-        }`}
-        style={{
-          backgroundColor: 'rgba(18, 21, 29, 0.86)',
-          backdropFilter: 'saturate(150%) blur(16px)',
-          WebkitBackdropFilter: 'saturate(150%) blur(16px)',
-          borderColor: 'rgba(255, 255, 255, 0.12)',
-          color: '#f4f6fa',
-        }}
+          {/* Subtle Desktop Zoom + Shortcut Hint Strip */}
+          <div className="hidden lg:flex items-center gap-3 absolute bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/45 backdrop-blur-sm border border-white/10 text-[10.5px] font-mono text-white/60 whitespace-nowrap">
+            <span>J/K next/prev</span>
+            <span>F favorite</span>
+            <span>C collect</span>
+            <span>←/→ slide</span>
+            {!playableVideoSrc && (
+              <span className="inline-flex items-center gap-1 pl-1.5 border-l border-white/15">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoomScale(s => {
+                      const next = Math.max(1, Number((s - 0.5).toFixed(2)));
+                      if (next === 1) setPanOffset({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                  aria-label="Zoom out"
+                  className="hover:text-white"
+                >
+                  <ZoomOut className="w-3 h-3" />
+                </button>
+                <span className="tabular-nums min-w-[30px] text-center">{Math.round(zoomScale * 100)}%</span>
+                <button
+                  type="button"
+                  onClick={() => setZoomScale(s => Math.min(4, Number((s + 0.5).toFixed(2))))}
+                  aria-label="Zoom in"
+                  className="hover:text-white"
+                >
+                  <ZoomIn className="w-3 h-3" />
+                </button>
+                {zoomScale > 1.02 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setZoomScale(1);
+                      setPanOffset({ x: 0, y: 0 });
+                    }}
+                    aria-label="Reset zoom"
+                    className="hover:text-white ml-0.5"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+        </div>
+        </motion.div>
+      </motion.div>
+
+      {/* Collapsible Translucent Glass Detail Drawer (Right on desktop, swipeable bottom sheet on mobile) */}
+      <AnimatePresence initial={false}>
+      {drawerOpen && (
+      <motion.aside
+        key="lightbox-detail-drawer"
+        initial={{ opacity: 0, x: 24, y: 24 }}
+        animate={{ opacity: 1, x: 0, y: 0 }}
+        exit={{ opacity: 0, x: 32, y: 28 }}
+        transition={SPRING_SHEET}
+        className="relative z-10 w-full lg:w-[360px] lg:shrink-0 flex flex-col max-h-[62dvh] lg:max-h-none"
         onClick={e => e.stopPropagation()}
+        {...drawerSwipe.handlers}
       >
+        <motion.div
+          className="w-full flex-1 min-h-0 border-t lg:border-t-0 lg:border-l rounded-t-[26px] lg:rounded-none flex flex-col pb-safe will-change-transform"
+          style={{
+            x: drawerSwipe.x,
+            y: drawerSwipe.y,
+            backgroundColor: 'rgba(18, 21, 29, 0.9)',
+            backdropFilter: 'saturate(150%) blur(18px)',
+            WebkitBackdropFilter: 'saturate(150%) blur(18px)',
+            borderColor: 'rgba(255, 255, 255, 0.14)',
+            color: '#f4f6fa',
+          }}
+        >
+        {/* Mobile grabber bar */}
+        <div className="lg:hidden flex justify-center pt-2.5 pb-0.5 shrink-0 cursor-grab active:cursor-grabbing">
+          <div className="w-9 h-1 rounded-full bg-white/30" />
+        </div>
         {/* Creator Header */}
         <div
           className="px-4 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
@@ -751,30 +1346,36 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
           style={{ borderColor: 'rgba(255, 255, 255, 0.08)' }}
         >
           <div className="flex items-center gap-1">
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.88 }}
+              whileHover={{ scale: 1.04 }}
+              transition={SPRING_SNAPPY}
               onClick={() => {
                 if (!post.isFavorite) setHeartBounceKey(k => k + 1);
                 onUpdatePost({ ...post, isFavorite: !post.isFavorite });
               }}
-              className="px-3 h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium transition-transform active:scale-95"
+              className="relative px-3 min-h-[44px] sm:min-h-0 sm:h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium"
               style={{ color: post.isFavorite ? '#ff4558' : '#e5e9f2' }}
             >
-              <Heart
+              <motion.span
                 key={heartBounceKey}
-                className={`w-4 h-4 ${post.isFavorite ? 'fill-current' : ''} ${
-                  heartBounceKey > 0 ? 'animate-heart-bounce' : ''
-                }`}
-              />
+                initial={heartBounceKey > 0 && post.isFavorite ? { scale: 0.6 } : false}
+                animate={{ scale: 1 }}
+                transition={SPRING_BOUNCE}
+                className="inline-flex"
+              >
+                <Heart className={`w-4 h-4 ${post.isFavorite ? 'fill-current' : ''}`} />
+              </motion.span>
               <span>{post.isFavorite ? 'Favorited' : 'Favorite'}</span>
-            </button>
+            </motion.button>
 
             {safeExternalUrl && (
               <a
                 href={safeExternalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-3 h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium text-white/85"
+                className="px-3 min-h-[44px] sm:min-h-0 sm:h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium text-white/85"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>Instagram</span>
@@ -786,7 +1387,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             <button
               type="button"
               onClick={() => setShowCollectionMenu(prev => !prev)}
-              className="px-3 h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium"
+              className="px-3 min-h-[44px] sm:min-h-0 sm:h-9 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-xs font-medium"
               style={{ color: (post.collectionIds?.length || 0) > 0 ? '#7ab0ff' : '#e5e9f2' }}
             >
               <Bookmark
@@ -795,9 +1396,15 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
               <span>Collect</span>
             </button>
 
+            <AnimatePresence>
             {showCollectionMenu && (
-              <div
-                className="animate-popover-in absolute right-0 top-full mt-1.5 w-56 rounded-2xl py-1.5 z-30 border"
+              <motion.div
+                key="lightbox-col-popover"
+                variants={popoverVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="absolute right-0 top-full mt-1.5 w-56 max-w-[calc(100vw-24px)] rounded-2xl py-1.5 z-30 border origin-top-right"
                 style={{
                   backgroundColor: 'rgba(24, 28, 38, 0.96)',
                   backdropFilter: 'blur(14px)',
@@ -824,7 +1431,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                           key={col.id}
                           type="button"
                           onClick={() => handleToggleCollection(col.id)}
-                          className="w-full px-3.5 min-h-[40px] py-2 text-left text-xs hover:bg-white/10 flex items-center justify-between gap-2 text-white"
+                          className="w-full px-3.5 min-h-[44px] sm:min-h-[40px] py-2 text-left text-xs hover:bg-white/10 flex items-center justify-between gap-2 text-white"
                         >
                           <span className="truncate font-medium">{col.name}</span>
                           {inCol && <Check className="w-4 h-4 shrink-0 text-[#7ab0ff]" />}
@@ -833,8 +1440,9 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                     })
                   )}
                 </div>
-              </div>
+              </motion.div>
             )}
+            </AnimatePresence>
           </div>
         </div>
 
@@ -941,24 +1549,37 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                 {editingNote ? 'Done' : post.notes ? 'Edit' : 'Add note'}
               </button>
             </div>
-            {editingNote || !post.notes ? (
-              <textarea
-                ref={noteRef}
-                id="lightbox-notes"
+            {editingNote ? (
+              <MarkdownNoteEditor
+                inputRef={noteRef}
                 value={notesDraft}
-                onChange={e => setNotesDraft(e.target.value)}
-                onBlur={handleSaveNotes}
+                onChange={setNotesDraft}
+                onSave={() => {
+                  handleSaveNotes();
+                  setEditingNote(false);
+                }}
+                onCancel={() => {
+                  setNotesDraft(post.notes || '');
+                  setEditingNote(false);
+                }}
+                darkSurface
                 rows={3}
-                placeholder="Add a note (supports **bold**, - bullets, - [ ] tasks, links)…"
-                className="w-full rounded-[12px] px-3 py-2 text-[13px] bg-white/8 border border-white/12 text-white placeholder:text-white/40 focus:outline-none focus:border-[#5294ff] resize-none"
               />
-            ) : (
+            ) : post.notes ? (
               <div
                 onClick={() => setEditingNote(true)}
                 className="rounded-[12px] px-3 py-2.5 bg-white/6 border border-white/10 text-white/90 cursor-text"
               >
                 <MarkdownNote text={post.notes} />
               </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setEditingNote(true)}
+                className="w-full text-left rounded-[12px] px-3 py-2 bg-white/5 border border-white/10 text-xs text-white/45 hover:text-white/75"
+              >
+                Add a note with formatting, checklists, or links…
+              </button>
             )}
           </div>
 
@@ -985,6 +1606,63 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             <button
               type="button"
               onClick={() => {
+                const text = [post.caption?.trim(), post.postUrl].filter(Boolean).join('\n\n');
+                void navigator.clipboard?.writeText(text);
+                onNotify?.('Copied caption + link');
+              }}
+              className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Caption + link</span>
+            </button>
+
+            {!isVideo && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+                      onNotify?.('Image copy not supported in this browser');
+                      return;
+                    }
+                    const entry = await localDb.getMediaBlob(currentSlide.cacheKey);
+                    let blob: Blob | null = entry && entry.mediaKind !== 'video' ? entry.blob : null;
+                    if (!blob && currentSlide.url) {
+                      const res = await fetch(`/api/proxy-image?url=${encodeURIComponent(currentSlide.url)}`);
+                      if (res.ok) blob = await res.blob();
+                    }
+                    if (!blob) {
+                      onNotify?.('No image cached to copy yet');
+                      return;
+                    }
+                    let pngBlob: Blob = blob;
+                    if (blob.type !== 'image/png') {
+                      const bm = await createImageBitmap(blob);
+                      const canvas = document.createElement('canvas');
+                      canvas.width = bm.width;
+                      canvas.height = bm.height;
+                      canvas.getContext('2d')?.drawImage(bm, 0, 0);
+                      bm.close?.();
+                      pngBlob = await new Promise<Blob>((resolve, reject) =>
+                        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob'))), 'image/png')
+                      );
+                    }
+                    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+                    onNotify?.('Copied image to clipboard');
+                  } catch {
+                    onNotify?.('Could not copy image');
+                  }
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>Copy image</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
                 const md = formatPostAsMarkdown(post, collections);
                 void navigator.clipboard?.writeText(md);
                 onNotify?.('Copied post as Markdown');
@@ -998,27 +1676,84 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             <button
               type="button"
               onClick={async () => {
-                const entry = await localDb.getMediaBlob(currentSlide.cacheKey);
-                if (entry) {
-                  const url = URL.createObjectURL(entry.blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  const ext = entry.mimeType.includes('mp4') ? 'mp4' : entry.mimeType.includes('webp') ? 'webp' : 'jpg';
-                  a.download = `${creatorHandle}_${post.shortcode || post.id}.${ext}`;
-                  a.click();
-                  setTimeout(() => URL.revokeObjectURL(url), 4000);
-                } else if (isSafeHttpUrl(currentSlide.url || primaryUrl)) {
-                  const a = document.createElement('a');
-                  a.href = `/api/proxy-image?url=${encodeURIComponent(currentSlide.url || primaryUrl)}`;
-                  a.download = `${creatorHandle}_${post.shortcode || post.id}.jpg`;
-                  a.click();
-                }
+                const res = await downloadPostMediaToDevice(post, liveVideoUrl || currentSlide.url || primaryUrl);
+                onNotify?.(res.message);
               }}
               className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download</span>
+              <span>{isVideo ? 'Save MP4' : 'Download'}</span>
             </button>
+
+            {isCarousel && slides.length > 1 && (
+              <button
+                type="button"
+                onClick={async () => {
+                  onNotify?.('Bundling carousel slides…');
+                  const res = await downloadCarouselZipToDevice(
+                    post,
+                    slides.map(s => ({
+                      url: s.url,
+                      cacheKey: s.cacheKey,
+                      type: s.type === 'video' ? 'video' : 'image',
+                    }))
+                  );
+                  onNotify?.(res.message);
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>All ZIP</span>
+              </button>
+            )}
+
+            {isCarousel && isOnline && (
+              <button
+                type="button"
+                onClick={async () => {
+                  onNotify?.(
+                    activeSlide > 0
+                      ? `Retrying slide ${activeSlide + 1}…`
+                      : 'Retrying missing carousel slides…'
+                  );
+                  if (activeSlide > 0) {
+                    const ok = await mediaPipeline.prioritizeSlide(post.id, activeSlide);
+                    onNotify?.(ok ? `Slide ${activeSlide + 1} updated` : 'Could not fetch this slide yet');
+                  } else {
+                    const count = await mediaPipeline.retryFailedSlides(post.id);
+                    onNotify?.(count > 0 ? `Retrying ${count} slide(s)…` : 'All slides look up to date');
+                  }
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{activeSlide > 0 ? `Retry slide ${activeSlide + 1}` : 'Retry slides'}</span>
+              </button>
+            )}
+
+            {!isVideo && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const entry = await localDb.getMediaBlob(currentSlide.cacheKey);
+                  if (!entry?.blob) {
+                    onNotify?.('Save the image offline first to scan text.');
+                    return;
+                  }
+                  const text = await extractTextWithNativeOcr(entry.blob);
+                  if (text) {
+                    onUpdatePost({ ...post, ocrText: text });
+                    onNotify?.('Image text indexed for search.');
+                  } else {
+                    onNotify?.('No readable text detected (or OCR is unavailable in this browser).');
+                  }
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/16 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5"
+              >
+                <ScanText className="w-3.5 h-3.5" />
+                <span>{post.ocrText ? 'Re-scan text' : 'Scan text'}</span>
+              </button>
+            )}
 
             {isVideo && !cachedVideoUrl && isOnline && (
               <button
@@ -1113,7 +1848,12 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             )}
           </div>
         </div>
-      </aside>
-    </div>
+        </motion.div>
+      </motion.aside>
+      )}
+      </AnimatePresence>
+    </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

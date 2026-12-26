@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutMode, StorageSettings, StorageStats } from '../../types';
+import { LayoutMode, Post, StorageSettings, StorageStats } from '../../types';
 import { localDb } from '../../storage/indexedDbStore';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { formatBytes } from '../../utils/instagram';
@@ -28,6 +28,8 @@ import {
   List as ListIcon,
   ShieldAlert,
   Upload,
+  Wand2,
+  RotateCcw,
 } from 'lucide-react';
 
 export type SettingsTab = 'general' | 'import' | 'downloads' | 'storage' | 'maintenance';
@@ -35,6 +37,8 @@ export type SettingsTab = 'general' | 'import' | 'downloads' | 'storage' | 'main
 interface StorageViewProps {
   settings: StorageSettings;
   mediaSnapshot?: MediaQueueSnapshot;
+  posts?: Post[];
+  onAttachManualMedia?: (postId: string, file: File) => Promise<void>;
   theme: IosTheme;
   onChangeTheme: (next: IosTheme) => void;
   onUpdateSettings: (next: Partial<StorageSettings>) => void;
@@ -49,12 +53,24 @@ interface StorageViewProps {
   onRunIntegrityCheck?: () => Promise<{ missingCount: number; orphanCount: number; freedBytes: number }>;
   onPreviewBackupRestore?: (rawJson: string) => BackupRestorePreview | null;
   onRestoreBackup?: (preview: BackupRestorePreview, mode: 'merge' | 'replace') => Promise<void>;
+  onOpenDiffModal?: (preview: BackupRestorePreview, sourceLabel: string) => void;
+  driveSyncNode?: React.ReactNode;
+  instagramAccountNode?: React.ReactNode;
+  onOpenAutoRules?: () => void;
+  autoRulesCount?: number;
+  safetySnapshotMeta?: {
+    createdAt: number;
+    reason: string;
+    postCount: number;
+    byteSize: number;
+  } | null;
+  onRestoreSafetySnapshot?: () => Promise<void>;
   importViewNode?: React.ReactNode;
   initialTab?: SettingsTab;
   defaultShowAdvanced?: boolean;
 }
 
-const CACHE_LIMIT_OPTIONS_MB = [100, 250, 500, 1024, 2048];
+const CACHE_LIMIT_OPTIONS_MB = [250, 500, 1024, 2048, 5120, 10240];
 
 const NAV_ITEMS: { id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'general', label: 'General', icon: SlidersHorizontal },
@@ -67,6 +83,8 @@ const NAV_ITEMS: { id: SettingsTab; label: string; icon: React.ComponentType<{ c
 export const StorageView: React.FC<StorageViewProps> = ({
   settings,
   mediaSnapshot,
+  posts,
+  onAttachManualMedia,
   theme,
   onChangeTheme,
   onUpdateSettings,
@@ -81,6 +99,13 @@ export const StorageView: React.FC<StorageViewProps> = ({
   onRunIntegrityCheck,
   onPreviewBackupRestore,
   onRestoreBackup,
+  onOpenDiffModal,
+  driveSyncNode,
+  instagramAccountNode,
+  onOpenAutoRules,
+  autoRulesCount = 0,
+  safetySnapshotMeta = null,
+  onRestoreSafetySnapshot,
   importViewNode,
   initialTab,
   defaultShowAdvanced = false,
@@ -145,6 +170,10 @@ export const StorageView: React.FC<StorageViewProps> = ({
   };
 
   const handleEnforceLimit = async () => {
+    if (!settings.maxCacheBytes || settings.maxCacheBytes <= 0) {
+      setNotice('Cache limit is set to Unlimited — no files were trimmed.');
+      return;
+    }
     setBusyAction('lru');
     try {
       const res = await localDb.enforceCacheLimit(settings.maxCacheBytes);
@@ -178,14 +207,15 @@ export const StorageView: React.FC<StorageViewProps> = ({
   const imagePct = stats ? Math.round((stats.cachedImageBytes / totalUsed) * 100) : 0;
   const videoPct = stats ? Math.round((stats.cachedVideoBytes / totalUsed) * 100) : 0;
   const metaPct = stats ? Math.max(0, 100 - imagePct - videoPct) : 0;
-  const currentLimitMb = Math.round(settings.maxCacheBytes / (1024 * 1024));
+  const isUnlimited = !settings.maxCacheBytes || settings.maxCacheBytes <= 0;
+  const currentLimitMb = isUnlimited ? 0 : Math.round(settings.maxCacheBytes / (1024 * 1024));
 
   const visibleNavItems = importViewNode
     ? NAV_ITEMS
     : NAV_ITEMS.filter(item => item.id !== 'import');
 
   return (
-    <div className="w-full max-w-[980px] mx-auto space-y-5">
+    <div className="w-full max-w-[980px] mx-auto space-y-3.5 sm:space-y-4">
       {/* Mobile Horizontal Scrollable Tab Strip */}
       <div className="lg:hidden overflow-x-auto no-scrollbar -mx-1 px-1">
         <IosSegmentedControl<SettingsTab>
@@ -206,10 +236,10 @@ export const StorageView: React.FC<StorageViewProps> = ({
       </div>
 
       {/* Desktop Centered Two-Column Settings Hub */}
-      <div className="grid grid-cols-1 lg:grid-cols-[204px_minmax(0,1fr)] gap-6 lg:gap-8 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[204px_minmax(0,1fr)] gap-5 lg:gap-8 items-start">
         <nav
           aria-label="Settings categories"
-          className="hidden lg:flex flex-col gap-1 sticky top-[76px]"
+          className="hidden lg:flex flex-col gap-1 sticky top-[64px]"
         >
           {visibleNavItems.map(item => {
             const Icon = item.icon;
@@ -220,7 +250,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveTab(item.id)}
-                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[11px] text-[13.5px] text-left transition-colors"
+                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[11px] text-[13.5px] text-left transition-all duration-200 hover:translate-x-[2px] active:scale-[0.97]"
                 style={{
                   backgroundColor: active ? 'var(--ios-fill)' : 'transparent',
                   color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
@@ -241,7 +271,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
             <div
               role="status"
               aria-live="polite"
-              className="rounded-[12px] px-4 py-3 text-xs font-medium flex items-center justify-between gap-3"
+              className="rounded-[12px] px-4 py-3 text-xs font-medium flex items-center justify-between gap-3 animate-pop-in"
               style={{
                 backgroundColor: 'var(--ios-blue-tint)',
                 color: 'var(--ios-blue)',
@@ -260,7 +290,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
 
           {/* Tab 1: General */}
           {activeTab === 'general' && (
-            <div className="space-y-5">
+            <div key="tab-general" className="space-y-5 animate-view-enter">
               <IosInsetGroup title="Appearance">
                 <IosListRow
                   label="Theme"
@@ -312,6 +342,59 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   }
                 />
                 <IosListRow
+                  label="Dark surface"
+                  subtitle="Pure black OLED or elevated dark charcoal"
+                  trailing={
+                    <IosSegmentedControl<'oled' | 'charcoal'>
+                      value={settings.darkSurface || 'oled'}
+                      onChange={next => onUpdateSettings({ darkSurface: next })}
+                      ariaLabel="Dark surface"
+                      compact
+                      options={[
+                        { id: 'oled', label: 'OLED' },
+                        { id: 'charcoal', label: 'Charcoal' },
+                      ]}
+                    />
+                  }
+                />
+                <IosListRow
+                  label="Accent color"
+                  subtitle="Applied to active tabs, links, and focus rings"
+                  trailing={
+                    <div className="flex items-center gap-1.5" role="radiogroup" aria-label="Accent color">
+                      {(
+                        [
+                          { id: 'blue', hex: '#0095f6', label: 'Blue' },
+                          { id: 'rose', hex: '#e11d48', label: 'Rose' },
+                          { id: 'violet', hex: '#7c3aed', label: 'Violet' },
+                          { id: 'emerald', hex: '#059669', label: 'Emerald' },
+                          { id: 'amber', hex: '#d97706', label: 'Amber' },
+                        ] as const
+                      ).map(swatch => {
+                        const selected = (settings.accentColor || 'blue') === swatch.id;
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            aria-label={swatch.label}
+                            title={swatch.label}
+                            onClick={() => onUpdateSettings({ accentColor: swatch.id })}
+                            className={`w-6 h-6 rounded-full transition-transform ${
+                              selected ? 'scale-110 ring-2 ring-offset-2 ring-offset-[var(--ios-surface-solid)]' : 'opacity-75 hover:opacity-100'
+                            }`}
+                            style={{
+                              backgroundColor: swatch.hex,
+                              ['--tw-ring-color' as string]: swatch.hex,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                  }
+                />
+                <IosListRow
                   label="Reduce motion"
                   subtitle="Disable transitions and animations manually"
                   trailing={
@@ -319,6 +402,17 @@ export const StorageView: React.FC<StorageViewProps> = ({
                       checked={Boolean(settings.reducedMotion)}
                       onChange={checked => onUpdateSettings({ reducedMotion: checked })}
                       ariaLabel="Reduce motion"
+                    />
+                  }
+                />
+                <IosListRow
+                  label="Hover video preview"
+                  subtitle="Play muted previews when hovering cached Reels"
+                  trailing={
+                    <IosSwitch
+                      checked={settings.hoverVideoPreview ?? true}
+                      onChange={checked => onUpdateSettings({ hoverVideoPreview: checked })}
+                      ariaLabel="Hover video preview"
                     />
                   }
                 />
@@ -331,7 +425,12 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   trailing={
                     <IosSwitch
                       checked={settings.lazyVideoCaching ?? true}
-                      onChange={checked => onUpdateSettings({ lazyVideoCaching: checked })}
+                      onChange={checked =>
+                        onUpdateSettings({
+                          lazyVideoCaching: checked,
+                          ...(checked ? {} : { downloadVideos: true }),
+                        })
+                      }
                       ariaLabel="Stream videos first"
                     />
                   }
@@ -348,6 +447,72 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   }
                 />
               </IosInsetGroup>
+
+              <IosInsetGroup title="Video Playback">
+                <IosListRow
+                  label="Mute videos by default"
+                  subtitle="Avoid unexpected audio when opening Reels"
+                  trailing={
+                    <IosSwitch
+                      checked={Boolean(settings.videoMutedDefault)}
+                      onChange={checked => onUpdateSettings({ videoMutedDefault: checked })}
+                      ariaLabel="Mute videos by default"
+                    />
+                  }
+                />
+                <IosListRow
+                  label="Default playback speed"
+                  subtitle="Applied across the Reels feed and post viewer"
+                  trailing={
+                    <IosSegmentedControl<'0.75' | '1' | '1.25' | '1.5' | '2'>
+                      value={String(settings.videoPlaybackRate ?? 1) as '0.75' | '1' | '1.25' | '1.5' | '2'}
+                      onChange={v => onUpdateSettings({ videoPlaybackRate: Number(v) })}
+                      ariaLabel="Default playback speed"
+                      compact
+                      options={[
+                        { id: '0.75', label: '0.75x' },
+                        { id: '1', label: '1x' },
+                        { id: '1.25', label: '1.25x' },
+                        { id: '1.5', label: '1.5x' },
+                        { id: '2', label: '2x' },
+                      ]}
+                    />
+                  }
+                />
+                <IosListRow
+                  label="Auto-advance Reels"
+                  subtitle="Automatically jump to the next video when playback ends"
+                  trailing={
+                    <IosSwitch
+                      checked={Boolean(settings.videoAutoAdvance)}
+                      onChange={checked => onUpdateSettings({ videoAutoAdvance: checked })}
+                      ariaLabel="Auto-advance Reels"
+                    />
+                  }
+                />
+              </IosInsetGroup>
+
+              {onOpenAutoRules && (
+                <IosInsetGroup title="Automation">
+                  <IosListRow
+                    label="Auto-tag & folder rules"
+                    subtitle={
+                      autoRulesCount > 0
+                        ? `${autoRulesCount} active ${autoRulesCount === 1 ? 'rule' : 'rules'} run automatically on new saves`
+                        : 'Automatically tag or file posts by creator, keyword, or media type'
+                    }
+                    icon={<Wand2 className="w-4 h-4" style={{ color: 'var(--ios-blue)' }} />}
+                    onClick={onOpenAutoRules}
+                    trailing={
+                      <span className="text-xs font-semibold" style={{ color: 'var(--ios-blue)' }}>
+                        Manage
+                      </span>
+                    }
+                  />
+                </IosInsetGroup>
+              )}
+
+              {instagramAccountNode}
 
               {importViewNode && (
                 <IosInsetGroup title="Data">
@@ -369,7 +534,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
 
           {/* Tab 2: Import (unified inside Settings hub) */}
           {activeTab === 'import' && importViewNode && (
-            <div className="space-y-4">{importViewNode}</div>
+            <div key="tab-import" className="space-y-4 animate-view-enter">{importViewNode}</div>
           )}
 
           {/* Tab 3: Downloads & Queue */}
@@ -378,12 +543,14 @@ export const StorageView: React.FC<StorageViewProps> = ({
               snapshot={liveSnap}
               settings={settings}
               onUpdateSettings={onUpdateSettings}
+              posts={posts}
+              onAttachManualMedia={onAttachManualMedia}
             />
           )}
 
           {/* Tab 4: Storage & Backup */}
           {activeTab === 'storage' && (
-            <div className="space-y-5">
+            <div key="tab-storage" className="space-y-5 animate-view-enter">
               <IosInsetGroup title="Device Storage">
                 <div className="px-4 py-4 space-y-3" style={{ borderColor: 'var(--ios-separator)' }}>
                   <div className="flex items-baseline justify-between gap-3">
@@ -396,12 +563,12 @@ export const StorageView: React.FC<StorageViewProps> = ({
                   </div>
 
                   <div
-                    className="w-full h-2.5 rounded-full overflow-hidden flex"
+                    className="w-full h-2.5 rounded-full overflow-hidden flex progress-sheen"
                     style={{ backgroundColor: 'var(--ios-fill)' }}
                   >
-                    <div style={{ width: `${imagePct}%`, backgroundColor: 'var(--ios-green)' }} />
-                    <div style={{ width: `${videoPct}%`, backgroundColor: 'var(--ios-blue)' }} />
-                    <div style={{ width: `${metaPct}%`, backgroundColor: 'var(--ios-separator-strong)' }} />
+                    <div className="transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${imagePct}%`, backgroundColor: 'var(--ios-green)' }} />
+                    <div className="transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${videoPct}%`, backgroundColor: 'var(--ios-blue)' }} />
+                    <div className="transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${metaPct}%`, backgroundColor: 'var(--ios-separator-strong)' }} />
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
@@ -417,7 +584,13 @@ export const StorageView: React.FC<StorageViewProps> = ({
                       Cache size limit
                     </span>
                     <span className="font-mono tabular-nums font-semibold" style={{ color: 'var(--ios-blue)' }}>
-                      {currentLimitMb >= 1024 ? `${(currentLimitMb / 1024).toFixed(1)} GB` : `${currentLimitMb} MB`}
+                      {isUnlimited
+                        ? stats?.browserQuotaBytes
+                          ? `Unlimited (${formatBytes(stats.browserQuotaBytes)} available)`
+                          : 'Unlimited'
+                        : currentLimitMb >= 1024
+                        ? `${(currentLimitMb / 1024).toFixed(currentLimitMb % 1024 === 0 ? 0 : 1)} GB`
+                        : `${currentLimitMb} MB`}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -427,7 +600,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
                         type="button"
                         onClick={() => onUpdateSettings({ maxCacheBytes: mb * 1024 * 1024 })}
                         className={`px-3 py-1.5 rounded-[10px] font-mono text-[11px] font-semibold ${
-                          currentLimitMb === mb ? 'ios-btn-primary' : 'ios-btn-secondary'
+                          !isUnlimited && currentLimitMb === mb ? 'ios-btn-primary' : 'ios-btn-secondary'
                         }`}
                       >
                         {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
@@ -435,9 +608,18 @@ export const StorageView: React.FC<StorageViewProps> = ({
                     ))}
                     <button
                       type="button"
+                      onClick={() => onUpdateSettings({ maxCacheBytes: 0 })}
+                      className={`px-3 py-1.5 rounded-[10px] text-[11px] font-semibold ${
+                        isUnlimited ? 'ios-btn-primary' : 'ios-btn-secondary'
+                      }`}
+                    >
+                      Unlimited
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handleEnforceLimit()}
-                      disabled={busyAction !== null}
-                      className="ios-btn-tinted px-3 py-1.5 rounded-[10px] text-[11px] font-semibold ml-auto"
+                      disabled={busyAction !== null || isUnlimited}
+                      className="ios-btn-tinted px-3 py-1.5 rounded-[10px] text-[11px] font-semibold ml-auto disabled:opacity-45"
                     >
                       Trim now
                     </button>
@@ -464,6 +646,8 @@ export const StorageView: React.FC<StorageViewProps> = ({
                 </div>
               </IosInsetGroup>
 
+              {driveSyncNode}
+
               <IosInsetGroup title="Backup & Restore">
                 <div className="px-4 py-4 space-y-3.5" style={{ borderColor: 'var(--ios-separator)' }}>
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -473,11 +657,11 @@ export const StorageView: React.FC<StorageViewProps> = ({
                       </div>
                       <div className="text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
                         {settings.lastBackupAt
-                          ? `Last backup: ${new Date(settings.lastBackupAt).toLocaleDateString()} (${Math.max(
+                          ? `Filter by type & status · Last backup: ${new Date(settings.lastBackupAt).toLocaleDateString()} (${Math.max(
                               0,
                               Math.floor((Date.now() - settings.lastBackupAt) / 86400000)
                             )}d ago)`
-                          : 'No backup exported yet — download a copy anytime.'}
+                          : 'Filter by post type and status before downloading.'}
                       </div>
                     </div>
                     {settings.backupReminderDays &&
@@ -519,6 +703,10 @@ export const StorageView: React.FC<StorageViewProps> = ({
                               const prev = onPreviewBackupRestore(raw);
                               if (!prev) {
                                 setNotice('That file is not a valid Instasorter backup JSON.');
+                                return;
+                              }
+                              if (onOpenDiffModal) {
+                                onOpenDiffModal(prev, file.name);
                                 return;
                               }
                               setRestorePreview(prev);
@@ -713,8 +901,43 @@ export const StorageView: React.FC<StorageViewProps> = ({
           {/* Tab 5: Maintenance & Danger Zone */}
           {activeTab === 'maintenance' && (
             <div className="space-y-5">
-              {(onMergeAllDuplicates || onRunIntegrityCheck) && (
+              {(onMergeAllDuplicates || onRunIntegrityCheck || (safetySnapshotMeta && onRestoreSafetySnapshot)) && (
                 <IosInsetGroup title="Library Maintenance">
+                  {safetySnapshotMeta && onRestoreSafetySnapshot && (
+                    <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium" style={{ color: 'var(--ios-label)' }}>
+                          Restore safety snapshot
+                        </div>
+                        <div className="text-xs tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                          Saved {new Date(safetySnapshotMeta.createdAt).toLocaleString()} before{' '}
+                          {safetySnapshotMeta.reason} · {safetySnapshotMeta.postCount.toLocaleString()} posts ·{' '}
+                          {formatBytes(safetySnapshotMeta.byteSize)} compressed
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={async () => {
+                          setBusyAction('restore-snapshot');
+                          try {
+                            await onRestoreSafetySnapshot();
+                            setNotice('Restored library from your last safety snapshot.');
+                            await refreshStats();
+                          } catch {
+                            setNotice('Could not restore safety snapshot. Please try again.');
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                        className="ios-btn-tinted px-3.5 py-2 min-h-[38px] rounded-[10px] text-xs font-semibold flex items-center gap-1.5 shrink-0 self-start sm:self-auto disabled:opacity-45"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Restore snapshot</span>
+                      </button>
+                    </div>
+                  )}
+
                   {onMergeAllDuplicates && (
                     <div className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3" style={{ borderColor: 'var(--ios-separator)' }}>
                       <div>

@@ -51,27 +51,33 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ open, onClose })
   return (
     <IosSheet open={open} onClose={onClose} title="Keyboard Shortcuts" maxWidthClass="max-w-md">
       <div className="space-y-4">
-        {SHORTCUT_GROUPS.map(group => (
-          <IosInsetGroup key={group.title} title={group.title}>
-            {group.items.map(item => (
-              <div
-                key={item.keys}
-                className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                style={{ borderColor: 'var(--ios-separator)' }}
-              >
-                <span style={{ color: 'var(--ios-label)' }}>{item.label}</span>
-                <kbd
-                  className="px-2 py-1 rounded-[7px] font-mono text-[10.5px] font-semibold shrink-0"
-                  style={{
-                    backgroundColor: 'var(--ios-fill)',
-                    color: 'var(--ios-secondary-label)',
-                  }}
+        {SHORTCUT_GROUPS.map((group, gIdx) => (
+          <div
+            key={group.title}
+            className="animate-stagger-item"
+            style={{ ['--stagger-i' as string]: gIdx }}
+          >
+            <IosInsetGroup title={group.title}>
+              {group.items.map(item => (
+                <div
+                  key={item.keys}
+                  className="group px-4 py-2.5 flex items-center justify-between gap-3 text-xs transition-colors hover:bg-[var(--ios-fill-secondary)]"
+                  style={{ borderColor: 'var(--ios-separator)' }}
                 >
-                  {item.keys}
-                </kbd>
-              </div>
-            ))}
-          </IosInsetGroup>
+                  <span style={{ color: 'var(--ios-label)' }}>{item.label}</span>
+                  <kbd
+                    className="px-2 py-1 rounded-[7px] font-mono text-[10.5px] font-semibold shrink-0 transition-transform duration-200 group-hover:scale-105 group-hover:-translate-y-[1px]"
+                    style={{
+                      backgroundColor: 'var(--ios-fill)',
+                      color: 'var(--ios-secondary-label)',
+                    }}
+                  >
+                    {item.keys}
+                  </kbd>
+                </div>
+              ))}
+            </IosInsetGroup>
+          </div>
         ))}
       </div>
     </IosSheet>

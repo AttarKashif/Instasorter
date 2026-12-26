@@ -210,12 +210,13 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
           </div>
         ) : statusMessage ? (
           <div
-            className="flex items-center gap-1.5 text-xs font-medium tabular-nums"
+            key={statusMessage}
+            className="flex items-center gap-1.5 text-xs font-medium tabular-nums animate-badge-pop"
             style={{ color: 'var(--ios-green)' }}
             role="status"
             aria-live="polite"
           >
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 animate-check-pop" />
             <span>{statusMessage}</span>
           </div>
         ) : (

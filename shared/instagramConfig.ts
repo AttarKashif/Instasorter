@@ -28,23 +28,79 @@ export const EMBED_UA_LABELS = [
   'curl',
 ] as const;
 
+export const IG_WEB_APP_ID = '936619743392459';
+
+export interface GraphQLQuerySpec {
+  id: string;
+  friendlyName: string;
+  docId: string;
+  buildVariables: (shortcode: string) => Record<string, unknown>;
+}
+
+export const IG_GRAPHQL_QUERIES: readonly GraphQLQuerySpec[] = [
+  {
+    id: 'load-post',
+    friendlyName: 'PolarisPostActionLoadPostQueryQuery',
+    docId: '8845758582119845',
+    buildVariables: (shortcode: string) => ({
+      shortcode,
+      fetch_tagged_user_count: null,
+      hoisted_comment_id: null,
+      hoisted_reply_id: null,
+    }),
+  },
+  {
+    id: 'post-root-v2',
+    friendlyName: 'PolarisPostRootQuery',
+    docId: '27128499623469141',
+    buildVariables: (shortcode: string) => ({
+      shortcode,
+      fetch_tagged_user_count: null,
+      hoisted_comment_id: null,
+      has_threaded_comments: false,
+    }),
+  },
+  {
+    id: 'post-root-v1',
+    friendlyName: 'PolarisPostRootQuery',
+    docId: '26130443479876713',
+    buildVariables: (shortcode: string) => ({
+      shortcode,
+      fetch_tagged_user_count: null,
+      hoisted_comment_id: null,
+      has_threaded_comments: false,
+    }),
+  },
+];
+
 export const FETCH_CONFIG = {
-  MAX_PROXY_BYTES: 25 * 1024 * 1024, // 25 MB cap
+  MAX_PROXY_BYTES: 100 * 1024 * 1024, // 100 MB cap for longer HD Reels
   MAX_COALESCED_PROXY_BYTES: 6 * 1024 * 1024, // Coalesce images up to 6 MB
   MAX_REDIRECTS: 4,
   POST_CACHE_TTL_MS: 15 * 60 * 1000,
-  NEGATIVE_CACHE_TTL_MS: 3 * 60 * 1000,
+  NEGATIVE_CACHE_TTL_MS: 45 * 1000,
   NOT_FOUND_CACHE_TTL_MS: 30 * 60 * 1000,
   RATE_LIMIT_CACHE_TTL_MS: 45 * 1000,
-  POST_FETCH_DEADLINE_MS: 6500,
-  POST_CACHE_MAX_ENTRIES: 800,
+  POST_FETCH_DEADLINE_MS: 11500,
+  EMBED_FIRST_TIMEOUT_MS: 3800,
+  GRAPHQL_TIMEOUT_MS: 2200,
+  MEDIA_INFO_TIMEOUT_MS: 2000,
+  ANON_TOKEN_TTL_MS: 20 * 60 * 1000,
+  MAX_GRAPHQL_JSON_BYTES: 1_500_000,
+  POST_CACHE_MAX_ENTRIES: 1200,
   MAX_BALANCED_SLICE_LEN: 1_200_000,
   MAX_CACHED_CAROUSEL_SLIDES: 20,
   SLIDE_CACHE_CONCURRENCY: 3,
   UPSTREAM_MAX_CONCURRENCY: 3,
   UPSTREAM_MIN_SPACING_MS: 120,
-  CIRCUIT_BREAKER_THRESHOLD: 4,
-  CIRCUIT_BREAKER_COOLDOWN_MS: 30_000,
+  EMBED_UPSTREAM_CONCURRENCY: 3,
+  OEMBED_UPSTREAM_CONCURRENCY: 4,
+  OTHER_UPSTREAM_CONCURRENCY: 2,
+  OEMBED_HEDGE_DELAY_MS: 850,
+  OE_CACHE_EXPIRY_BUFFER_MS: 120_000,
+  PROXY_UPSTREAM_RETRY_COUNT: 1,
+  CIRCUIT_BREAKER_THRESHOLD: 8,
+  CIRCUIT_BREAKER_COOLDOWN_MS: 25_000,
   PLACEHOLDER_HASH_REPEAT_THRESHOLD: 3,
   PLACEHOLDER_HASH_MAX_BYTES: 64 * 1024,
   EXPIRY_SKEW_MS: 60_000,
@@ -55,6 +111,11 @@ export function decodeBasicHtmlEntities(input: string): string {
   return input
     .replace(/\\u0026/gi, '&')
     .replace(/\\u002F/gi, '/')
+    .replace(/\\u003C/gi, '<')
+    .replace(/\\u003E/gi, '>')
+    .replace(/\\u003D/gi, '=')
+    .replace(/\\u0022/gi, '"')
+    .replace(/\\u0027/gi, "'")
     .replace(/\\\//g, '/')
     .replace(/&amp;/gi, '&')
     .replace(/&quot;/gi, '"')
@@ -64,12 +125,54 @@ export function decodeBasicHtmlEntities(input: string): string {
     .replace(/&nbsp;/gi, ' ')
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     });
+}
+
+const IG_SHORTCODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/**
+ * Converts a public Instagram shortcode (e.g. "CxYz123") into its exact 64-bit numeric media ID.
+ */
+export function shortcodeToMediaId(shortcode?: string | null): string | null {
+  if (!shortcode || typeof shortcode !== 'string') return null;
+  const trimmed = shortcode.trim();
+  if (!trimmed || trimmed.length > 14 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return null;
+  let id = 0n;
+  for (let i = 0; i < trimmed.length; i++) {
+    const idx = IG_SHORTCODE_ALPHABET.indexOf(trimmed[i]);
+    if (idx < 0) return null;
+    id = id * 64n + BigInt(idx);
+  }
+  return id > 0n ? id.toString(10) : null;
+}
+
+/**
+ * Strips Meta's anti-XSSI prefix (`for (;;);` or `while(1);`) before JSON.parse.
+ */
+export function stripJsonSecurityPrefix(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/^\uFEFF?\s*(?:for\s*\(\s*;\s*;\s*\)\s*;?|while\s*\(\s*1\s*\)\s*;?)\s*/i, '').trim();
+}
+
+/**
+ * Detects soft rate-limit / action-block responses returned by Instagram with HTTP 200 JSON payloads.
+ */
+export function isSoftRateLimitMessage(message?: string | null): boolean {
+  if (!message || typeof message !== 'string') return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('please wait a few minutes') ||
+    lower.includes('try again later') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('feedback_required') ||
+    lower.includes('throttled')
+  );
 }
 
 /**

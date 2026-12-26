@@ -1,5 +1,7 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
+import { gzipSync, gunzipSync, strToU8, strFromU8 } from 'fflate';
 import {
+  AutoTagRule,
   Collection,
   CreatorMeta,
   ImportHistoryEntry,
@@ -34,6 +36,14 @@ export const DEFAULT_STORAGE_SETTINGS: StorageSettings = {
   backupReminderDays: 14,
   videoMutedDefault: true,
   videoPlaybackRate: 1,
+  accentColor: 'blue',
+  darkSurface: 'oled',
+  gridColumnsDesktop: 4,
+  gridColumnsMobile: 3,
+  gridStyle: 'square',
+  inspectorWidthPx: 360,
+  videoVolume: 0.8,
+  hoverVideoPreview: true,
 };
 
 interface StoredMediaRow {
@@ -250,6 +260,22 @@ export class LocalDatabaseStore {
     return all;
   }
 
+  /**
+   * Cursor-loads only the most recent bookmarks for fast first paint on huge libraries.
+   */
+  public async getRecentBookmarks(limit = 150): Promise<Post[]> {
+    const db = await this.getDb();
+    const tx = db.transaction('bookmarks', 'readonly');
+    const idx = tx.store.index('createdAt');
+    const out: Post[] = [];
+    let cursor = await idx.openCursor(null, 'prev');
+    while (cursor && out.length < limit) {
+      out.push(cursor.value);
+      cursor = await cursor.continue();
+    }
+    return out;
+  }
+
   public async getBookmarkCount(): Promise<number> {
     const db = await this.getDb();
     return db.count('bookmarks');
@@ -283,12 +309,91 @@ export class LocalDatabaseStore {
     await this.deleteMediaBlob(postId);
     await this.deleteMediaBlob(`${postId}__poster`);
     await this.deleteMediaBlob(`${postId}__thumb`);
-    // Clean up any cached carousel slide blobs belonging to this post
-    const allKeys = await db.getAllKeys('media_blobs');
+    // Clean up only this post's cached carousel slide blobs via key range (O(slides), not O(totalBlobs))
     const prefix = `${postId}__slide_`;
-    for (const k of allKeys) {
-      if (typeof k === 'string' && k.startsWith(prefix)) {
-        await this.deleteMediaBlob(k);
+    let slideKeys: string[] = [];
+    if (this.mediaMetaIndex) {
+      for (const k of this.mediaMetaIndex.keys()) {
+        if (k.startsWith(prefix)) slideKeys.push(k);
+      }
+    } else if (typeof IDBKeyRange !== 'undefined') {
+      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+      const matched = await db.getAllKeys('media_blobs', range);
+      slideKeys = matched.filter((k): k is string => typeof k === 'string');
+    } else {
+      const allKeys = await db.getAllKeys('media_blobs');
+      slideKeys = allKeys.filter((k): k is string => typeof k === 'string' && k.startsWith(prefix));
+    }
+    for (const k of slideKeys) {
+      await this.deleteMediaBlob(k);
+    }
+  }
+
+  /**
+   * Batched delete for multiple bookmarks using chunked transactions and targeted key-range slide cleanup.
+   */
+  public async bulkDeleteBookmarks(postIds: string[], chunkSize = 250): Promise<void> {
+    if (postIds.length === 0) return;
+    const db = await this.getDb();
+
+    // 1. Delete bookmark & media_job rows in chunked transactions
+    for (let i = 0; i < postIds.length; i += chunkSize) {
+      const slice = postIds.slice(i, i + chunkSize);
+      const tx = db.transaction(['bookmarks', 'media_jobs'], 'readwrite');
+      const bmStore = tx.objectStore('bookmarks');
+      const jobStore = tx.objectStore('media_jobs');
+      for (const id of slice) {
+        bmStore.delete(id);
+        jobStore.delete(id);
+      }
+      await tx.done;
+    }
+
+    // 2. Collect all associated media blob keys cleanly
+    const keysToDelete: string[] = [];
+    for (const id of postIds) {
+      keysToDelete.push(id, `${id}__poster`, `${id}__thumb`);
+      const prefix = `${id}__slide_`;
+      if (this.mediaMetaIndex) {
+        for (const k of this.mediaMetaIndex.keys()) {
+          if (k.startsWith(prefix)) keysToDelete.push(k);
+        }
+      } else if (typeof IDBKeyRange !== 'undefined') {
+        const matched = await db.getAllKeys('media_blobs', IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+        for (const k of matched) {
+          if (typeof k === 'string') keysToDelete.push(k);
+        }
+      }
+    }
+
+    // 3. Delete external backend entries only for keys that actually exist, then clear IDB rows in chunks
+    const existingKeys: { key: string; backend?: MediaBackendKind }[] = [];
+    for (let i = 0; i < keysToDelete.length; i += chunkSize) {
+      const slice = keysToDelete.slice(i, i + chunkSize);
+      const tx = db.transaction('media_blobs', 'readwrite');
+      const rows = await Promise.all(slice.map(k => tx.store.get(k)));
+      for (let j = 0; j < slice.length; j++) {
+        const k = slice[j];
+        const row = rows[j];
+        if (row) {
+          existingKeys.push({ key: k, backend: row.externalBackend });
+          tx.store.delete(k);
+        }
+        this.mediaMetaIndex?.delete(k);
+        const oldUrl = this.objectUrlCache.get(k);
+        if (oldUrl) {
+          URL.revokeObjectURL(oldUrl);
+          this.objectUrlCache.delete(k);
+        }
+      }
+      await tx.done;
+    }
+
+    for (const entry of existingKeys) {
+      if (entry.backend === 'opfs') {
+        await this.opfsAdapter.delete(entry.key);
+      } else if (entry.backend === 'cache-api') {
+        await this.cacheAdapter.delete(entry.key);
       }
     }
   }
@@ -340,9 +445,10 @@ export class LocalDatabaseStore {
     await tx.done;
   }
 
-  public async deleteCollection(colId: string): Promise<void> {
+  public async deleteCollection(colId: string, options?: { skipBookmarkScan?: boolean }): Promise<void> {
     const db = await this.getDb();
     await db.delete('collections', colId);
+    if (options?.skipBookmarkScan) return;
     const tx = db.transaction('bookmarks', 'readwrite');
     let cursor = await tx.store.openCursor();
     while (cursor) {
@@ -381,11 +487,13 @@ export class LocalDatabaseStore {
     const limit = maxCacheBytes ?? settings.maxCacheBytes;
     const db = await this.getDb();
 
-    // Enforce LRU budget before writing if adding this item would exceed maxCacheBytes
+    // Enforce LRU budget before writing if a finite limit (> 0) is configured.
+    // A limit of 0 or less means Unlimited browser storage.
     let evictedCount = 0;
     let evictedBytes = 0;
-    if (limit > 0) {
-      const evictRes = await this.enforceCacheLimit(limit - entry.byteSize, entry.postId);
+    if (Number.isFinite(limit) && limit > 0) {
+      const targetBudget = Math.max(1, limit - entry.byteSize);
+      const evictRes = await this.enforceCacheLimit(targetBudget, entry.postId);
       evictedCount = evictRes.evictedCount;
       evictedBytes = evictRes.evictedBytes;
     }
@@ -410,17 +518,33 @@ export class LocalDatabaseStore {
 
     // Store row in IndexedDB (index + fallback binary bytes for cross-browser / test reliability)
     const buffer = storedExternally ? undefined : await entry.blob.arrayBuffer();
-    await db.put('media_blobs', {
-      postId: entry.postId,
-      blobBytes: buffer,
-      mimeType: entry.mimeType,
-      mediaKind: entry.mediaKind,
-      byteSize: entry.byteSize,
-      lastAccessedAt: entry.lastAccessedAt,
-      createdAt: entry.createdAt,
-      pinned: entry.pinned,
-      externalBackend: storedExternally ? backend : 'indexeddb',
-    });
+    try {
+      await db.put('media_blobs', {
+        postId: entry.postId,
+        blobBytes: buffer,
+        mimeType: entry.mimeType,
+        mediaKind: entry.mediaKind,
+        byteSize: entry.byteSize,
+        lastAccessedAt: entry.lastAccessedAt,
+        createdAt: entry.createdAt,
+        pinned: entry.pinned,
+        externalBackend: storedExternally ? backend : 'indexeddb',
+      });
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
+      if (errName === 'QuotaExceededError') {
+        if (storedExternally) {
+          try {
+            if (backend === 'opfs') await this.opfsAdapter.delete(entry.postId);
+            else if (backend === 'cache-api') await this.cacheAdapter.delete(entry.postId);
+          } catch {
+            // ignore rollback failure
+          }
+        }
+        return { stored: false, evictedCount, evictedBytes };
+      }
+      throw err;
+    }
 
     // Keep lightweight metadata index in sync without re-scanning all binary blobs
     if (this.mediaMetaIndex) {
@@ -441,6 +565,14 @@ export class LocalDatabaseStore {
     }
 
     return { stored: true, evictedCount, evictedBytes };
+  }
+
+  /**
+   * Lightweight metadata lookup that avoids deserializing full binary media blobs.
+   */
+  public async getMediaMeta(postId: string): Promise<MediaMetaRecord | null> {
+    const index = await this.ensureMediaMetaIndex();
+    return index.get(postId) ?? null;
   }
 
   public async getMediaBlob(postId: string): Promise<StoredMediaEntry | null> {
@@ -723,6 +855,29 @@ export class LocalDatabaseStore {
     }
   }
 
+  /**
+   * Updates the pinned flag on media_blobs in a single chunked transaction
+   * (call after bulkPutBookmarks has already updated bookmark records).
+   */
+  public async bulkSetMediaPinned(postIds: string[], pinned: boolean, chunkSize = 250): Promise<void> {
+    if (postIds.length === 0) return;
+    const db = await this.getDb();
+    for (let i = 0; i < postIds.length; i += chunkSize) {
+      const slice = postIds.slice(i, i + chunkSize);
+      const tx = db.transaction('media_blobs', 'readwrite');
+      for (const id of slice) {
+        const row = await tx.store.get(id);
+        if (row && row.pinned !== pinned) {
+          row.pinned = pinned;
+          tx.store.put(row);
+          const meta = this.mediaMetaIndex?.get(id);
+          if (meta) meta.pinned = pinned;
+        }
+      }
+      await tx.done;
+    }
+  }
+
   public async deleteMediaBlob(postId: string): Promise<void> {
     const db = await this.getDb();
     const row = await db.get('media_blobs', postId);
@@ -749,6 +904,10 @@ export class LocalDatabaseStore {
     targetMaxBytes: number,
     skipPostId?: string
   ): Promise<{ evictedCount: number; evictedBytes: number }> {
+    // 0 (or non-positive / non-finite) represents Unlimited browser storage — never evict.
+    if (!Number.isFinite(targetMaxBytes) || targetMaxBytes <= 0) {
+      return { evictedCount: 0, evictedBytes: 0 };
+    }
     const db = await this.getDb();
     const metaIndex = await this.ensureMediaMetaIndex();
     let totalBytes = 0;
@@ -923,6 +1082,17 @@ export class LocalDatabaseStore {
     await db.put('app_settings', { key: 'smart_collections', value: list });
   }
 
+  public async getAutoRules(): Promise<AutoTagRule[]> {
+    const db = await this.getDb();
+    const row = await db.get('app_settings', 'auto_tag_rules');
+    return Array.isArray(row?.value) ? (row.value as AutoTagRule[]) : [];
+  }
+
+  public async saveAutoRules(rules: AutoTagRule[]): Promise<void> {
+    const db = await this.getDb();
+    await db.put('app_settings', { key: 'auto_tag_rules', value: rules });
+  }
+
   public async getCreatorProfiles(): Promise<Record<string, CreatorMeta>> {
     const db = await this.getDb();
     const row = await db.get('app_settings', 'creator_profiles');
@@ -935,6 +1105,81 @@ export class LocalDatabaseStore {
   public async saveCreatorProfiles(profiles: Record<string, CreatorMeta>): Promise<void> {
     const db = await this.getDb();
     await db.put('app_settings', { key: 'creator_profiles', value: profiles });
+  }
+
+  public async getSettingFlag(key: string): Promise<boolean> {
+    const db = await this.getDb();
+    const row = await db.get('app_settings', key);
+    return Boolean(row?.value);
+  }
+
+  public async setSettingFlag(key: string, value = true): Promise<void> {
+    const db = await this.getDb();
+    await db.put('app_settings', { key, value });
+  }
+
+  /**
+   * Persists a gzip-compressed recovery snapshot in app_settings (survives deleteAllData)
+   * right before destructive actions such as Replace Library, Reset Library, or Merge Duplicates.
+   */
+  public async saveSafetySnapshot(
+    reason: string,
+    jsonPayload: string,
+    postCount: number
+  ): Promise<void> {
+    const db = await this.getDb();
+    const compressed = gzipSync(strToU8(jsonPayload), { level: 5 });
+    await db.put('app_settings', {
+      key: 'safety_snapshot_v1',
+      value: {
+        createdAt: Date.now(),
+        reason,
+        postCount,
+        byteSize: compressed.byteLength,
+        gzipBytes: compressed,
+      },
+    });
+  }
+
+  public async getSafetySnapshotMeta(): Promise<{
+    createdAt: number;
+    reason: string;
+    postCount: number;
+    byteSize: number;
+  } | null> {
+    const db = await this.getDb();
+    const row = await db.get('app_settings', 'safety_snapshot_v1');
+    const val = row?.value as
+      | { createdAt?: number; reason?: string; postCount?: number; byteSize?: number }
+      | undefined;
+    if (!val || typeof val.createdAt !== 'number') return null;
+    return {
+      createdAt: val.createdAt,
+      reason: val.reason || 'Safety snapshot',
+      postCount: val.postCount || 0,
+      byteSize: val.byteSize || 0,
+    };
+  }
+
+  public async getSafetySnapshotJson(): Promise<string | null> {
+    const db = await this.getDb();
+    const row = await db.get('app_settings', 'safety_snapshot_v1');
+    const val = row?.value as { gzipBytes?: Uint8Array | ArrayBuffer } | undefined;
+    if (!val?.gzipBytes) return null;
+    const bytes =
+      val.gzipBytes instanceof Uint8Array
+        ? val.gzipBytes
+        : new Uint8Array(val.gzipBytes);
+    try {
+      return strFromU8(gunzipSync(bytes));
+    } catch {
+      return null;
+    }
+  }
+
+  public async clearSafetySnapshot(): Promise<void> {
+    const db = await this.getDb();
+    await db.delete('app_settings', 'safety_snapshot_v1');
   }
 
   public async requestPersistentStorage(): Promise<boolean> {
@@ -950,24 +1195,25 @@ export class LocalDatabaseStore {
 
   public async getStorageStats(): Promise<StorageStats> {
     const db = await this.getDb();
-    const settings = await this.getSettings();
+    const [settings, totalBookmarks] = await Promise.all([
+      this.getSettings(),
+      db.count('bookmarks'),
+    ]);
 
-    // Estimate metadata bytes cleanly without blocking for long
+    // Sample only up to 200 bookmarks instead of scanning all 20k+ records
     let metadataUsageBytes = 0;
-    let bookmarkCursor = await db.transaction('bookmarks', 'readonly').store.openCursor();
-    let sampleCount = 0;
-    let sampleBytes = 0;
-    let totalBookmarks = 0;
-    while (bookmarkCursor) {
-      totalBookmarks += 1;
-      if (sampleCount < 200) {
+    if (totalBookmarks > 0) {
+      let bookmarkCursor = await db.transaction('bookmarks', 'readonly').store.openCursor();
+      let sampleCount = 0;
+      let sampleBytes = 0;
+      while (bookmarkCursor && sampleCount < 200) {
         sampleBytes += JSON.stringify(bookmarkCursor.value).length * 2;
         sampleCount += 1;
+        bookmarkCursor = await bookmarkCursor.continue();
       }
-      bookmarkCursor = await bookmarkCursor.continue();
-    }
-    if (sampleCount > 0) {
-      metadataUsageBytes = Math.round((sampleBytes / sampleCount) * totalBookmarks);
+      if (sampleCount > 0) {
+        metadataUsageBytes = Math.round((sampleBytes / sampleCount) * totalBookmarks);
+      }
     }
 
     const metaIndex = await this.ensureMediaMetaIndex();

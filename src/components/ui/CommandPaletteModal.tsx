@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Collection, ViewMode } from '../../types';
+import { backdropVariants, dialogDesktopVariants } from '../../utils/motion';
 import {
   Search,
   Folder,
@@ -244,8 +246,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       ?.scrollIntoView({ block: 'nearest' });
   }, [open, activeIndex, filtered]);
 
-  if (!open) return null;
-
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -266,23 +266,35 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm animate-backdrop-in flex items-start justify-center pt-[12vh] px-3"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command palette"
-    >
-      <div
-        className="w-full max-w-lg rounded-[22px] overflow-hidden animate-popover-in"
-        style={{
-          backgroundColor: 'var(--ios-surface-solid)',
-          border: '1px solid var(--ios-separator)',
-          boxShadow: 'var(--ios-shadow-sheet)',
-        }}
-        onClick={e => e.stopPropagation()}
-        onKeyDown={handleKeyDown}
-      >
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="cmd-backdrop"
+          variants={backdropVariants}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fixed inset-0 z-[75] bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[6vh] sm:pt-[12vh] px-3"
+          onClick={onClose}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Command palette"
+        >
+          <motion.div
+            key="cmd-panel"
+            variants={dialogDesktopVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="w-full max-w-lg rounded-[22px] overflow-hidden will-change-transform"
+            style={{
+              backgroundColor: 'var(--ios-surface-solid)',
+              border: '1px solid var(--ios-separator)',
+              boxShadow: 'var(--ios-shadow-sheet)',
+            }}
+            onClick={e => e.stopPropagation()}
+            onKeyDown={handleKeyDown}
+          >
         <div
           className="flex items-center gap-2.5 px-4 py-3 border-b"
           style={{ borderColor: 'var(--ios-separator)' }}
@@ -305,6 +317,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             className="flex-1 bg-transparent text-sm focus:outline-none"
             style={{ color: 'var(--ios-label)' }}
           />
+          <button
+            type="button"
+            onClick={onClose}
+            className="sm:hidden text-xs font-semibold px-2 py-1.5 min-h-[36px] shrink-0"
+            style={{ color: 'var(--ios-blue)' }}
+          >
+            Cancel
+          </button>
           <kbd
             className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono"
             style={{ backgroundColor: 'var(--ios-fill)', color: 'var(--ios-tertiary-label)' }}
@@ -317,7 +337,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           id="command-palette-list"
           role="listbox"
           aria-label="Command palette results"
-          className="max-h-[52vh] overflow-y-auto py-1.5"
+          className="max-h-[60dvh] sm:max-h-[52vh] overflow-y-auto py-1.5"
         >
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
@@ -348,13 +368,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                       item.onSelect();
                       onClose();
                     }}
-                    className="w-full px-4 py-2 min-h-[40px] flex items-center justify-between gap-3 text-left text-[13px] transition-colors"
+                    className="w-full px-4 py-2 min-h-[40px] flex items-center justify-between gap-3 text-left text-[13px] transition-all duration-150 animate-stagger-item active:scale-[0.99]"
                     style={{
                       backgroundColor: active ? 'var(--ios-blue-tint)' : 'transparent',
                       color: active ? 'var(--ios-blue)' : 'var(--ios-label)',
+                      ['--stagger-i' as string]: Math.min(idx, 10),
                     }}
                   >
-                    <span className="flex items-center gap-2.5 min-w-0">
+                    <span className={`flex items-center gap-2.5 min-w-0 transition-transform duration-150 ${active ? 'translate-x-0.5' : ''}`}>
                       <span className="shrink-0 opacity-75">{item.icon}</span>
                       <span className="truncate font-medium">{item.label}</span>
                     </span>
@@ -372,7 +393,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             })
           )}
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

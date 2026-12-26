@@ -1,12 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useTransform } from 'framer-motion';
 import { Collection, Post } from '../../types';
 import { InstagramImage } from './InstagramImage';
 import { HighlightedText } from './HighlightedText';
-import { MarkdownNote } from './MarkdownNote';
+import { MarkdownNote, MarkdownNoteEditor } from './MarkdownNote';
 import { localDb } from '../../storage/indexedDbStore';
 import { formatPostAsMarkdown } from '../../utils/exportLibrary';
 import { getPostDisplayUrl, isPostCarousel, isPostVideo, isSafeHttpUrl } from '../../utils/instagram';
 import { getFriendlyMediaStatusLabel } from '../../utils/mediaStatus';
+import { useEdgeSwipeDismiss } from '../../hooks/useEdgeSwipeDismiss';
+import {
+  SPRING_BOUNCE,
+  SPRING_SNAPPY,
+  SPRING_SOFT,
+  backdropVariants,
+  drawerSlideOverVariants,
+} from '../../utils/motion';
 import {
   Bookmark,
   Check,
@@ -16,7 +25,9 @@ import {
   Download,
   ExternalLink,
   Heart,
+  Image as ImageIcon,
   Maximize2,
+  Pencil,
   Pin,
   Play,
   Plus,
@@ -50,6 +61,10 @@ interface PostInspectorDrawerProps {
   relatedPosts?: Post[];
   onSelectRelatedPost?: (post: Post) => void;
   onNotify?: (message: string) => void;
+  widthPx?: number;
+  onResizeWidth?: (width: number) => void;
+  allTags?: string[];
+  allCreators?: string[];
 }
 
 export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
@@ -69,22 +84,77 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
   relatedPosts = [],
   onSelectRelatedPost,
   onNotify,
+  widthPx = 390,
+  onResizeWidth,
+  allTags = [],
+  allCreators = [],
 }) => {
   const [activeSlide, setActiveSlide] = useState(0);
   const [editingNote, setEditingNote] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
   const [showColPicker, setShowColPicker] = useState(false);
   const [tagInput, setTagInput] = useState('');
+  const [editingCreator, setEditingCreator] = useState(false);
+  const [creatorDraft, setCreatorDraft] = useState('');
+  const [localWidth, setLocalWidth] = useState(widthPx);
+  const [isResizing, setIsResizing] = useState(false);
   const [cachedVideoUrl, setCachedVideoUrl] = useState<string | null>(null);
+  const [heartPopKey, setHeartPopKey] = useState(0);
+  const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const noteInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
+    setLocalWidth(widthPx);
+  }, [widthPx]);
+
+  const swipe = useEdgeSwipeDismiss({
+    onClose,
+    disabled: editingNote,
+    allowFullSurfaceRight: true,
+    thresholdPx: 92,
+  });
+  const dragBackdropOpacity = useTransform(swipe.x, (vx: number) => {
+    const safeX = Number.isFinite(vx) ? vx : 0;
+    return Math.min(1, Math.max(0, 1 - Math.max(0, safeX) / 340));
+  });
+  const dragPanelOpacity = useTransform(swipe.x, (vx: number) => {
+    const safeX = Number.isFinite(vx) ? vx : 0;
+    const progress = Math.min(1, Math.max(0, safeX) / 420);
+    return Math.min(1, Math.max(0.72, 1 - progress * 0.28));
+  });
+
+  useEffect(() => {
+    swipe.x.set(0);
     setActiveSlide(0);
     setEditingNote(false);
     setShowColPicker(false);
     setNotesDraft(post?.notes || '');
     setTagInput('');
+    setEditingCreator(false);
+    setCreatorDraft((post?.creatorUsername || '').replace(/^@/, ''));
   }, [post?.id]);
+
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onResizeWidth) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = localWidth;
+    setIsResizing(true);
+    let latestW = startW;
+    const onMove = (ev: PointerEvent) => {
+      latestW = Math.max(320, Math.min(620, Math.round(startW + (startX - ev.clientX))));
+      setLocalWidth(latestW);
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      onResizeWidth(latestW);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   useEffect(() => {
     let active = true;
@@ -167,13 +237,11 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
     return [];
   }, [post]);
 
-  if (!post) return null;
-
-  const isCarousel = isPostCarousel(post) && slides.length > 1;
+  const isCarousel = post ? isPostCarousel(post) && slides.length > 1 : false;
   const safeSlide = Math.min(activeSlide, Math.max(0, slides.length - 1));
   const currentSlide = slides[safeSlide];
-  const isVideo = isPostVideo(post);
-  const creatorHandle = (post.creatorUsername || 'instagram').replace(/^@/, '');
+  const isVideo = post ? isPostVideo(post) : false;
+  const creatorHandle = (post?.creatorUsername || 'instagram').replace(/^@/, '');
   const creatorInitial = creatorHandle.slice(0, 1).toUpperCase();
 
   const handleToggleCollection = (colId: string) => {
@@ -216,6 +284,78 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
     }
   };
 
+  const handleCopyCaptionAndLink = async () => {
+    const parts = [post.caption?.trim(), post.postUrl].filter(Boolean).join('\n\n');
+    try {
+      await navigator.clipboard.writeText(parts);
+      onNotify?.('Copied caption + link');
+    } catch {
+      onNotify?.('Could not copy to clipboard');
+    }
+  };
+
+  const handleCopyImage = async () => {
+    try {
+      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+        onNotify?.('Image clipboard is not supported in this browser');
+        return;
+      }
+      const entry = await localDb.getMediaBlob(currentSlide?.cacheKey || post.id);
+      let blob: Blob | null = entry && entry.mediaKind !== 'video' ? entry.blob : null;
+      if (!blob && currentSlide?.url) {
+        const res = await fetch(`/api/proxy-image?url=${encodeURIComponent(currentSlide.url)}`);
+        if (res.ok) blob = await res.blob();
+      }
+      if (!blob) {
+        onNotify?.('No image available to copy');
+        return;
+      }
+      let pngBlob: Blob = blob;
+      if (blob.type !== 'image/png') {
+        const bm = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bm.width;
+        canvas.height = bm.height;
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(bm, 0, 0);
+        bm.close?.();
+        pngBlob = await new Promise<Blob>((resolve, reject) =>
+          canvas.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png')
+        );
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      onNotify?.('Copied image to clipboard');
+    } catch {
+      onNotify?.('Could not copy image to clipboard');
+    }
+  };
+
+  const tagSuggestions = useMemo(() => {
+    const q = tagInput.replace(/^#+/, '').trim().toLowerCase();
+    if (!q || !allTags.length) return [];
+    return allTags
+      .filter(t => t.toLowerCase().includes(q) && !post?.tags.includes(t))
+      .slice(0, 6);
+  }, [tagInput, allTags, post?.tags]);
+
+  const creatorSuggestions = useMemo(() => {
+    const q = creatorDraft.replace(/^@/, '').trim().toLowerCase();
+    if (!editingCreator || !allCreators.length) return [];
+    return allCreators
+      .filter(c => !q || c.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [creatorDraft, editingCreator, allCreators]);
+
+  const saveCreatorHandle = (val?: string) => {
+    if (!post) return;
+    const cleaned = (val ?? creatorDraft).replace(/^@/, '').trim();
+    if (cleaned && cleaned !== post.creatorUsername) {
+      onUpdatePost({ ...post, creatorUsername: cleaned });
+      onNotify?.(`Creator updated to @${cleaned}`);
+    }
+    setEditingCreator(false);
+  };
+
   const handleTogglePin = async () => {
     const next = !post.pinnedMedia;
     await localDb.setMediaPinned(post.id, next);
@@ -246,59 +386,179 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
     }
   };
 
-  const savedDateLabel = post.originalTimestamp
-    ? new Date(post.originalTimestamp < 1e12 ? post.originalTimestamp * 1000 : post.originalTimestamp).toLocaleDateString(
-        undefined,
-        { month: 'short', day: 'numeric', year: 'numeric' }
-      )
-    : new Date(post.importedAt || post.createdAt).toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
+  const savedDateLabel = post
+    ? post.originalTimestamp
+      ? new Date(post.originalTimestamp < 1e12 ? post.originalTimestamp * 1000 : post.originalTimestamp).toLocaleDateString(
+          undefined,
+          { month: 'short', day: 'numeric', year: 'numeric' }
+        )
+      : new Date(post.importedAt || post.createdAt).toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        })
+    : '';
 
   return (
-    <aside
-      aria-label="Post inspector"
-      className="hidden lg:flex flex-col fixed top-0 right-0 bottom-0 z-30 w-[390px] xl:w-[420px] ios-glass animate-inspector-in"
-      style={{
-        borderTop: 'none',
-        borderRight: 'none',
-        borderBottom: 'none',
-        borderLeft: '1px solid var(--ios-separator)',
-      }}
-    >
+    <AnimatePresence>
+      {post && (
+        <React.Fragment key="post-inspector-layer">
+          {/* Mobile / tablet backdrop scrim synced with drag offset */}
+          <motion.div
+            key="inspector-backdrop"
+            variants={backdropVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            onClick={onClose}
+            aria-hidden="true"
+            className="lg:hidden fixed inset-0 z-30"
+          >
+            <motion.div
+              aria-hidden="true"
+              style={{ opacity: dragBackdropOpacity }}
+              className="w-full h-full bg-black/45 backdrop-blur-[3px] pointer-events-none"
+            />
+          </motion.div>
+
+          <motion.aside
+            key="inspector-drawer"
+            aria-label="Post inspector"
+            variants={drawerSlideOverVariants}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            {...swipe.handlers}
+            style={{ width: typeof window !== 'undefined' && window.innerWidth >= 1024 ? `${localWidth}px` : undefined }}
+            className={`flex flex-col fixed top-0 right-0 bottom-0 z-40 lg:z-30 w-full max-w-[420px] lg:max-w-[620px] touch-pan-y ${isResizing ? 'select-none' : ''}`}
+          >
+            {onResizeWidth && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize inspector panel"
+                onPointerDown={startResize}
+                className="hidden lg:block absolute left-0 top-0 bottom-0 w-2 -translate-x-1/2 z-50 cursor-col-resize group"
+              >
+                <div
+                  className={`mx-auto h-full w-[2px] transition-colors ${
+                    isResizing ? 'bg-[var(--ios-blue)]' : 'bg-transparent group-hover:bg-[var(--ios-blue)]/60'
+                  }`}
+                />
+              </div>
+            )}
+            <motion.div
+              style={{
+                x: swipe.x,
+                opacity: dragPanelOpacity,
+                borderTop: 'none',
+                borderRight: 'none',
+                borderBottom: 'none',
+                borderLeft: '1px solid var(--ios-separator)',
+                boxShadow: 'var(--ios-shadow-sheet)',
+              }}
+              className="relative flex flex-col w-full h-full ios-glass will-change-transform"
+            >
+            {/* Subtle left-edge swipe indicator pill on touch devices */}
+            <div
+              aria-hidden="true"
+              className="lg:hidden absolute left-1.5 top-1/2 -translate-y-1/2 w-1 h-12 rounded-full pointer-events-none opacity-45"
+              style={{ backgroundColor: 'var(--ios-separator-strong)' }}
+            />
       {/* Inspector Header */}
       <div
-        className="h-[54px] px-4 flex items-center justify-between gap-2 shrink-0 border-b"
+        className="h-[54px] pt-safe px-4 flex items-center justify-between gap-2 shrink-0 border-b"
         style={{ borderColor: 'var(--ios-separator)' }}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={() => onSelectCreator?.(creatorHandle)}
-            className="flex items-center gap-2 min-w-0 text-left hover:opacity-80 transition-opacity"
-          >
-            <span className="ig-avatar-ring w-7 h-7 shrink-0">
-              <span className="ig-avatar-inner text-[11px] font-bold">{creatorInitial}</span>
-            </span>
-            <span className="min-w-0">
-              <span
-                className="block text-[13px] font-semibold truncate"
-                style={{ color: 'var(--ios-label)' }}
-              >
-                @{creatorHandle}
-              </span>
-              {postPositionLabel && (
-                <span
-                  className="block text-[11px] font-mono tabular-nums"
-                  style={{ color: 'var(--ios-tertiary-label)' }}
+        <div className="relative flex items-center gap-2 min-w-0 flex-1">
+          {editingCreator ? (
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                saveCreatorHandle();
+              }}
+              className="relative flex items-center gap-1 flex-1 min-w-0"
+            >
+              <span className="text-[12px]" style={{ color: 'var(--ios-tertiary-label)' }}>@</span>
+              <input
+                type="text"
+                autoFocus
+                value={creatorDraft}
+                onChange={e => setCreatorDraft(e.target.value)}
+                onBlur={() => window.setTimeout(() => saveCreatorHandle(), 120)}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') {
+                    setCreatorDraft(creatorHandle);
+                    setEditingCreator(false);
+                  }
+                }}
+                aria-label="Edit creator username"
+                className="ios-input flex-1 min-w-0 rounded-[8px] px-2 py-1 text-[12.5px] font-medium"
+              />
+              {creatorSuggestions.length > 0 && (
+                <div
+                  className="absolute left-0 right-0 top-full mt-1 rounded-[10px] border py-1 z-50 ios-glass max-h-40 overflow-y-auto"
+                  style={{ borderColor: 'var(--ios-separator)', boxShadow: 'var(--ios-shadow-sheet)' }}
                 >
-                  {postPositionLabel}
-                </span>
+                  {creatorSuggestions.map(name => (
+                    <button
+                      key={name}
+                      type="button"
+                      onMouseDown={e => {
+                        e.preventDefault();
+                        saveCreatorHandle(name);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-[12px] hover:bg-[var(--ios-fill)] truncate"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      @{name}
+                    </button>
+                  ))}
+                </div>
               )}
-            </span>
-          </button>
+            </form>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => onSelectCreator?.(creatorHandle)}
+                className="flex items-center gap-2 min-w-0 text-left hover:opacity-80 transition-opacity"
+              >
+                <span className="ig-avatar-ring w-7 h-7 shrink-0">
+                  <span className="ig-avatar-inner text-[11px] font-bold">{creatorInitial}</span>
+                </span>
+                <span className="min-w-0">
+                  <span
+                    className="block text-[13px] font-semibold truncate"
+                    style={{ color: 'var(--ios-label)' }}
+                  >
+                    @{creatorHandle}
+                  </span>
+                  {postPositionLabel && (
+                    <span
+                      className="block text-[11px] font-mono tabular-nums"
+                      style={{ color: 'var(--ios-tertiary-label)' }}
+                    >
+                      {postPositionLabel}
+                    </span>
+                  )}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatorDraft(creatorHandle);
+                  setEditingCreator(true);
+                }}
+                aria-label="Edit creator username"
+                title="Edit creator"
+                className="w-6 h-6 rounded-[6px] flex items-center justify-center opacity-50 hover:opacity-100 hover:bg-[var(--ios-fill)] shrink-0"
+                style={{ color: 'var(--ios-secondary-label)' }}
+              >
+                <Pencil className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
@@ -364,28 +624,35 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
               className="w-full h-full object-contain bg-black"
             />
           ) : currentSlide ? (
-            <div
-              role="button"
-              tabIndex={0}
-              aria-label="Expand image in full-screen viewer"
-              className="w-full h-full focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
-              onClick={onExpandLightbox}
-              onKeyDown={e => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onExpandLightbox();
-                }
-              }}
-            >
-              <InstagramImage
-                src={currentSlide.url}
-                alt={post.caption || `Post by @${creatorHandle}`}
-                postId={currentSlide.cacheKey}
-                shortcode={post.shortcode}
-                mediaStatus={post.mediaStatus}
-                className="w-full h-full object-cover"
-              />
-            </div>
+            <AnimatePresence mode="popLayout" initial={false} custom={slideDir}>
+              <motion.div
+                key={currentSlide.cacheKey}
+                role="button"
+                tabIndex={0}
+                aria-label="Expand image in full-screen viewer"
+                initial={{ opacity: 0, x: slideDir * 24 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: slideDir * -24 }}
+                transition={SPRING_SOFT}
+                className="w-full h-full focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
+                onClick={onExpandLightbox}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onExpandLightbox();
+                  }
+                }}
+              >
+                <InstagramImage
+                  src={currentSlide.url}
+                  alt={post.caption || `Post by @${creatorHandle}`}
+                  postId={currentSlide.cacheKey}
+                  shortcode={post.shortcode}
+                  mediaStatus={post.mediaStatus}
+                  className="w-full h-full object-cover"
+                />
+              </motion.div>
+            </AnimatePresence>
           ) : (
             <div className="w-full h-full flex flex-col items-center justify-center text-white/60 gap-2 text-xs">
               {isVideo && <Play className="w-6 h-6" />}
@@ -395,28 +662,36 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
 
           {isCarousel && (
             <>
-              <button
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.88 }}
+                whileHover={{ scale: 1.08 }}
+                transition={SPRING_SNAPPY}
                 aria-label="Previous slide"
                 onClick={e => {
                   e.stopPropagation();
+                  setSlideDir(-1);
                   setActiveSlide(s => (s - 1 + slides.length) % slides.length);
                 }}
                 className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
               >
                 <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
+              </motion.button>
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.88 }}
+                whileHover={{ scale: 1.08 }}
+                transition={SPRING_SNAPPY}
                 aria-label="Next slide"
                 onClick={e => {
                   e.stopPropagation();
+                  setSlideDir(1);
                   setActiveSlide(s => (s + 1) % slides.length);
                 }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
               >
                 <ChevronRight className="w-4 h-4" />
-              </button>
+              </motion.button>
               <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-sm text-white text-[11px] font-mono tabular-nums">
                 {safeSlide + 1} / {slides.length}
               </div>
@@ -426,7 +701,7 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
 
         {/* Filmstrip Thumbnails */}
         {isCarousel && (
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <div data-swipe-ignore="true" className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             {slides.map((s, idx) => (
               <button
                 key={s.cacheKey}
@@ -456,16 +731,33 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
           style={{ borderColor: 'var(--ios-separator)' }}
         >
           <div className="flex items-center gap-1">
-            <button
+            <motion.button
               type="button"
-              onClick={() => onUpdatePost({ ...post, isFavorite: !post.isFavorite })}
+              whileTap={{ scale: 0.85 }}
+              whileHover={{ scale: 1.08 }}
+              transition={SPRING_SNAPPY}
+              onClick={() => {
+                if (!post.isFavorite) setHeartPopKey(k => k + 1);
+                onUpdatePost({ ...post, isFavorite: !post.isFavorite });
+              }}
               aria-label={post.isFavorite ? 'Remove favorite' : 'Favorite post'}
               title="Favorite (F)"
-              className="w-9 h-9 rounded-[10px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
+              className="relative w-9 h-9 rounded-[10px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
               style={{ color: post.isFavorite ? 'var(--ios-red)' : 'var(--ios-label)' }}
             >
-              <Heart className={`w-[18px] h-[18px] ${post.isFavorite ? 'fill-current' : ''}`} />
-            </button>
+              {heartPopKey > 0 && post.isFavorite && (
+                <span key={`ring-${heartPopKey}`} aria-hidden="true" className="heart-burst-ring" />
+              )}
+              <motion.span
+                key={`heart-${heartPopKey}`}
+                initial={heartPopKey > 0 && post.isFavorite ? { scale: 0.65 } : false}
+                animate={{ scale: 1 }}
+                transition={SPRING_BOUNCE}
+                className="inline-flex"
+              >
+                <Heart className={`w-[18px] h-[18px] ${post.isFavorite ? 'fill-current' : ''}`} />
+              </motion.span>
+            </motion.button>
             <button
               type="button"
               onClick={() => void handleTogglePin()}
@@ -478,13 +770,35 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void handleCopyMarkdown()}
-              aria-label="Copy as Markdown"
-              title="Copy Markdown"
+              onClick={() => void handleCopyCaptionAndLink()}
+              aria-label="Copy caption and link"
+              title="Copy caption + link"
               className="w-9 h-9 rounded-[10px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
               style={{ color: 'var(--ios-label)' }}
             >
               <Copy className="w-[16px] h-[16px]" />
+            </button>
+            {!isVideo && (
+              <button
+                type="button"
+                onClick={() => void handleCopyImage()}
+                aria-label="Copy image"
+                title="Copy image"
+                className="w-9 h-9 rounded-[10px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
+                style={{ color: 'var(--ios-label)' }}
+              >
+                <ImageIcon className="w-[16px] h-[16px]" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCopyMarkdown()}
+              aria-label="Copy as Markdown"
+              title="Copy Markdown"
+              className="px-2 h-9 rounded-[10px] flex items-center justify-center text-[10.5px] font-mono font-semibold hover:bg-[var(--ios-fill)] transition-colors"
+              style={{ color: 'var(--ios-secondary-label)' }}
+            >
+              MD
             </button>
             <button
               type="button"
@@ -655,7 +969,7 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
               ))}
             </div>
           )}
-          <form onSubmit={handleAddTag} className="flex items-center gap-1.5">
+          <form onSubmit={handleAddTag} className="relative flex items-center gap-1.5">
             <input
               type="text"
               aria-label="New tag name"
@@ -671,6 +985,30 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
+            {tagSuggestions.length > 0 && (
+              <div
+                className="absolute left-0 right-10 top-full mt-1 rounded-[10px] border py-1 z-30 ios-glass max-h-36 overflow-y-auto"
+                style={{ borderColor: 'var(--ios-separator)', boxShadow: 'var(--ios-shadow-sheet)' }}
+              >
+                {tagSuggestions.map(s => (
+                  <button
+                    key={s}
+                    type="button"
+                    onMouseDown={e => {
+                      e.preventDefault();
+                      if (!post.tags.includes(s)) {
+                        onUpdatePost({ ...post, tags: [...post.tags, s] });
+                      }
+                      setTagInput('');
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12px] hover:bg-[var(--ios-fill)] truncate"
+                    style={{ color: 'var(--ios-blue)' }}
+                  >
+                    #{s}
+                  </button>
+                ))}
+              </div>
+            )}
           </form>
         </div>
 
@@ -695,40 +1033,16 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
             )}
           </div>
           {editingNote ? (
-            <div className="space-y-2">
-              <textarea
-                ref={noteInputRef}
-                value={notesDraft}
-                onChange={e => setNotesDraft(e.target.value)}
-                onBlur={handleSaveNote}
-                rows={4}
-                placeholder="Supports **bold**, `code`, - bullets, and - [ ] tasks…"
-                className="ios-input w-full rounded-[10px] p-2.5 text-[13px] resize-y focus:outline-none"
-              />
-              <div className="flex justify-end gap-1.5">
-                <button
-                  type="button"
-                  onMouseDown={e => {
-                    e.preventDefault();
-                    setNotesDraft(post.notes || '');
-                    setEditingNote(false);
-                  }}
-                  className="ios-btn-secondary px-3 py-1.5 rounded-[8px] text-[12px] font-medium"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={e => {
-                    e.preventDefault();
-                    handleSaveNote();
-                  }}
-                  className="ios-btn-primary px-3 py-1.5 rounded-[8px] text-[12px] font-semibold"
-                >
-                  Save
-                </button>
-              </div>
-            </div>
+            <MarkdownNoteEditor
+              inputRef={noteInputRef}
+              value={notesDraft}
+              onChange={setNotesDraft}
+              onSave={handleSaveNote}
+              onCancel={() => {
+                setNotesDraft(post.notes || '');
+                setEditingNote(false);
+              }}
+            />
           ) : post.notes ? (
             <div
               role="button"
@@ -793,6 +1107,19 @@ export const PostInspectorDrawer: React.FC<PostInspectorDrawerProps> = ({
           </div>
         )}
       </div>
-    </aside>
+      <div
+        className="hidden lg:flex items-center justify-center gap-3 px-4 py-2 border-t text-[10.5px] font-mono shrink-0"
+        style={{ borderColor: 'var(--ios-separator)', color: 'var(--ios-tertiary-label)' }}
+      >
+        <span>J/K nav</span>
+        <span>F fav</span>
+        <span>E note</span>
+        <span>Esc close</span>
+      </div>
+            </motion.div>
+          </motion.aside>
+        </React.Fragment>
+      )}
+    </AnimatePresence>
   );
 };

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { MotionConfig } from 'framer-motion';
 import {
   Post,
   Collection,
@@ -9,15 +10,25 @@ import {
   SmartCollection,
   SmartCollectionRules,
   CreatorMeta,
+  AutoTagRule,
 } from './types';
 import { WorkspaceShell, IosTheme } from './components/layout/WorkspaceShell';
 import { ViewTransition } from './components/layout/ViewTransition';
 import { DashboardView } from './features/dashboard/DashboardView';
 import { CreatorsView } from './features/creators/CreatorsView';
 import { CollectionsView } from './features/collections/CollectionsView';
-import { InsightsView } from './features/insights/InsightsView';
-import { ImportView } from './features/import/ImportView';
-import { StorageView } from './features/storage/StorageView';
+const ReelsFeedView = React.lazy(() =>
+  import('./features/reels/ReelsFeedView').then(m => ({ default: m.ReelsFeedView }))
+);
+const InsightsView = React.lazy(() =>
+  import('./features/insights/InsightsView').then(m => ({ default: m.InsightsView }))
+);
+const ImportView = React.lazy(() =>
+  import('./features/import/ImportView').then(m => ({ default: m.ImportView }))
+);
+const StorageView = React.lazy(() =>
+  import('./features/storage/StorageView').then(m => ({ default: m.StorageView }))
+);
 import { PostViewerModal } from './components/ui/PostViewerModal';
 import { PostInspectorDrawer } from './components/ui/PostInspectorDrawer';
 import { TriageDeckModal, DeckMode } from './components/ui/TriageDeckModal';
@@ -25,22 +36,38 @@ import { DEFAULT_STORAGE_SETTINGS, localDb } from './storage/indexedDbStore';
 import { bulkImporter, ImportProgressSnapshot } from './import/bulkImporter';
 import { mediaPipeline, MediaQueueSnapshot, MediaCompletionEvent } from './media/mediaPipeline';
 import { BookmarkSearchIndex } from './search/searchIndex';
-import { canonicalizeInstagramUrl, extractHashtags, extractInstagramUrlsFromText, isSafeHttpUrl } from './utils/instagram';
+import { canonicalizeInstagramUrl, extractHashtags, extractInstagramUrlsFromText, extractShortcode, isSafeHttpUrl } from './utils/instagram';
 import { fetchWithTimeout } from './utils/mediaStatus';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { ToastHost, ToastMessage } from './components/ui/ToastHost';
 import { CommandPaletteModal } from './components/ui/CommandPaletteModal';
 import { ShortcutsModal } from './components/ui/ShortcutsModal';
 import { TagManagerSheet } from './components/ui/TagManagerSheet';
+import { ExportLibrarySheet } from './components/ui/ExportLibrarySheet';
+import { AutoRulesSheet } from './components/ui/AutoRulesSheet';
+import { GoogleDriveSyncCard } from './components/ui/GoogleDriveSyncCard';
+import {
+  InstagramAccountCard,
+  ImportedInstagramApiMediaItem,
+} from './components/ui/InstagramAccountCard';
+import { BackupDiffModal, ConflictResolution } from './components/ui/BackupDiffModal';
 import {
   BackupRestorePreview,
+  buildExportLabel,
   computeBackupRestorePreview,
+  ExportFilterOptions,
+  ExportFormat,
+  exportCollectionLookbookHtml,
   exportPostsAsCsv,
   exportPostsAsHtmlGallery,
   exportPostsAsJson,
   exportPostsAsMarkdownZip,
+  isUnfilteredExport,
   parseBackupJson,
 } from './utils/exportLibrary';
+import { applyAutoRulesToLibrary, applyAutoRulesToPost } from './utils/autoRules';
+import { runWorkerDuplicateScan } from './search/workerClient';
+import { isPostVideo } from './utils/instagram';
 import { getUnsortedPosts, getWeeklyResurfacePosts } from './utils/smartCollections';
 import { findDuplicatePosts, mergeDuplicateGroup } from './utils/libraryTools';
 import { Link as LinkIcon, Layers, RefreshCw, AlertCircle, CheckCircle2, Bookmark } from 'lucide-react';
@@ -56,17 +83,19 @@ function getViewTransitionMeta(mode: ViewMode): { key: string; order: number } {
       return { key: 'creators', order: 2 };
     case 'collections':
       return { key: 'collections', order: 3 };
+    case 'reels':
+      return { key: 'reels', order: 4 };
     case 'insights':
-      return { key: 'insights', order: 4 };
+      return { key: 'insights', order: 5 };
     case 'import':
     case 'history':
-      return { key: 'settings-import', order: 5 };
+      return { key: 'settings-import', order: 6 };
     case 'media-queue':
-      return { key: 'settings-queue', order: 6 };
+      return { key: 'settings-queue', order: 7 };
     case 'storage':
-      return { key: 'settings-storage', order: 7 };
+      return { key: 'settings-storage', order: 8 };
     case 'settings':
-      return { key: 'settings-general', order: 8 };
+      return { key: 'settings-general', order: 9 };
     default:
       return { key: mode, order: 0 };
   }
@@ -78,6 +107,7 @@ const VIEW_TO_HASH: Record<ViewMode, string> = {
   offline: 'offline',
   creators: 'creators',
   collections: 'collections',
+  reels: 'reels',
   insights: 'insights',
   import: 'import',
   history: 'history',
@@ -103,6 +133,8 @@ function getDocumentTitleForView(mode: ViewMode): string {
       return 'Creators — Instasorter';
     case 'collections':
       return 'Collections — Instasorter';
+    case 'reels':
+      return 'Reels — Instasorter';
     case 'insights':
       return 'Insights — Instasorter';
     case 'import':
@@ -139,7 +171,17 @@ export function App() {
   const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [creatorProfiles, setCreatorProfiles] = useState<Record<string, CreatorMeta>>({});
   const [deckMode, setDeckMode] = useState<DeckMode | null>(null);
+  const [exportSheetFormat, setExportSheetFormat] = useState<ExportFormat | null>(null);
   const [isDbReady, setIsDbReady] = useState(false);
+  const [isFullLibraryLoaded, setIsFullLibraryLoaded] = useState(false);
+  const [reelsContext, setReelsContext] = useState<{ postIds: string[]; label: string } | null>(null);
+  const [safetySnapshotMeta, setSafetySnapshotMeta] = useState<{
+    createdAt: number;
+    reason: string;
+    postCount: number;
+    byteSize: number;
+  } | null>(null);
+  const driveReminderShownRef = useRef(false);
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
   const [inspectedPost, setInspectedPost] = useState<Post | null>(null);
   const [viewerPostIds, setViewerPostIds] = useState<string[]>([]);
@@ -177,15 +219,26 @@ export function App() {
   );
 
   const searchIndexRef = useRef<BookmarkSearchIndex>(new BookmarkSearchIndex());
+  const postsRef = useRef<Post[]>(posts);
+  postsRef.current = posts;
   const pendingCompletionsRef = useRef<Map<string, MediaCompletionEvent>>(new Map());
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollByViewRef = useRef<Record<string, number>>({});
+  const attachCoverInputRef = useRef<HTMLInputElement | null>(null);
+  const attachCoverPostIdRef = useRef<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTagManager, setShowTagManager] = useState(false);
   const [externalTagFilter, setExternalTagFilter] = useState<string | null>(null);
+  const [autoRules, setAutoRules] = useState<AutoTagRule[]>([]);
+  const [showAutoRules, setShowAutoRules] = useState(false);
+  const [diffPreview, setDiffPreview] = useState<{
+    preview: BackupRestorePreview;
+    sourceLabel: string;
+  } | null>(null);
+  const [duplicateGroupCount, setDuplicateGroupCount] = useState(0);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -234,9 +287,19 @@ export function App() {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.documentElement.classList.toggle('reduce-motion', Boolean(storageSettings.reducedMotion));
-    document.documentElement.classList.toggle('density-compact', storageSettings.density === 'compact');
-  }, [storageSettings.reducedMotion, storageSettings.density]);
+    const root = document.documentElement;
+    root.classList.toggle('reduce-motion', Boolean(storageSettings.reducedMotion));
+    root.classList.toggle('density-compact', storageSettings.density === 'compact');
+    root.dataset.reducedMotion = storageSettings.reducedMotion ? 'true' : 'false';
+    root.dataset.density = storageSettings.density === 'compact' ? 'compact' : 'comfortable';
+    root.dataset.accent = storageSettings.accentColor || 'blue';
+    root.dataset.darkSurface = storageSettings.darkSurface || 'oled';
+  }, [
+    storageSettings.reducedMotion,
+    storageSettings.density,
+    storageSettings.accentColor,
+    storageSettings.darkSurface,
+  ]);
 
   // Warn before closing tab during active bulk import
   const isImportActive = importProgress?.status === 'parsing' || importProgress?.status === 'importing';
@@ -303,32 +366,76 @@ export function App() {
     setIncompleteCheckpoints(cps);
   };
 
-  const reloadFromIndexedDb = async () => {
-    const [loadedPosts, loadedCollections, loadedSettings, loadedSmart, loadedCreators] = await Promise.all([
+  const reloadFromIndexedDb = async (): Promise<Post[]> => {
+    const [
+      loadedPosts,
+      loadedCollections,
+      loadedSettings,
+      loadedSmart,
+      loadedCreators,
+      loadedRules,
+      snapshotMeta,
+    ] = await Promise.all([
       localDb.getAllBookmarks(),
       localDb.getAllCollections(),
       localDb.getSettings(),
       localDb.getSmartCollections(),
       localDb.getCreatorProfiles(),
+      localDb.getAutoRules(),
+      localDb.getSafetySnapshotMeta(),
     ]);
     setPosts(loadedPosts);
     setCollections(loadedCollections);
     setStorageSettings(loadedSettings);
     setSmartCollections(loadedSmart);
     setCreatorProfiles(loadedCreators);
+    setAutoRules(loadedRules);
+    setSafetySnapshotMeta(snapshotMeta);
     await refreshHistoryAndCheckpoints();
+    return loadedPosts;
   };
 
   useEffect(() => {
     let mounted = true;
     (async () => {
+      // Fast first paint: hydrate the most recent 150 bookmarks before full library scan
+      try {
+        const [recent, quickSettings, quickCollections] = await Promise.all([
+          localDb.getRecentBookmarks(150),
+          localDb.getSettings(),
+          localDb.getAllCollections(),
+        ]);
+        if (!mounted) return;
+        if (recent.length > 0) {
+          setPosts(recent);
+          setCollections(quickCollections);
+          setStorageSettings(quickSettings);
+          setIsDbReady(true);
+        }
+      } catch {
+        // Fall through to full hydration
+      }
+
       await localDb.migrateLegacyLocalStorage([], []);
-      await localDb.removeSeededSampleData();
-      await localDb.cleanupPlaceholderMedia();
+      // Run one-time legacy data cleanups only once instead of scanning 20k+ bookmarks on every launch
+      const [sampleCleaned, placeholderCleaned] = await Promise.all([
+        localDb.getSettingFlag('sample_data_cleaned_v1'),
+        localDb.getSettingFlag('placeholder_media_cleaned_v1'),
+      ]);
+      if (!sampleCleaned) {
+        await localDb.removeSeededSampleData();
+        await localDb.setSettingFlag('sample_data_cleaned_v1', true);
+      }
+      if (!placeholderCleaned) {
+        await localDb.cleanupPlaceholderMedia();
+        await localDb.setSettingFlag('placeholder_media_cleaned_v1', true);
+      }
       if (!mounted) return;
-      await reloadFromIndexedDb();
-      await mediaPipeline.init();
+      const loadedPosts = await reloadFromIndexedDb();
+      // Pass already-loaded bookmarks to avoid a redundant full-table IndexedDB read
+      await mediaPipeline.init(loadedPosts);
       if (!mounted) return;
+      setIsFullLibraryLoaded(true);
       setIsDbReady(true);
     })();
     return () => {
@@ -345,6 +452,15 @@ export function App() {
     lastCollectionsRef.current = collections;
     searchIndexRef.current.rebuild(posts, collections);
   }, [posts, collections]);
+
+  const postsByIdMap = useMemo(() => {
+    const map = new Map<string, Post>();
+    for (let i = 0; i < posts.length; i++) {
+      const p = posts[i];
+      map.set(p.id, p);
+    }
+    return map;
+  }, [posts]);
 
   useEffect(() => {
     const applyMediaCompletionToPost = (p: Post, event: MediaCompletionEvent): Post => {
@@ -392,8 +508,18 @@ export function App() {
           ? incomingSlides
           : p.additionalSlides;
 
+      const nextCanonicalUrl = event.resolvedCanonicalUrl || p.canonicalUrl;
+      const nextPostUrl = event.resolvedCanonicalUrl || p.postUrl;
+      const nextShortcode =
+        event.resolvedCanonicalUrl && event.resolvedCanonicalUrl !== p.postUrl
+          ? extractShortcode(event.resolvedCanonicalUrl) || p.shortcode
+          : p.shortcode;
+
       return {
         ...p,
+        shortcode: nextShortcode,
+        canonicalUrl: nextCanonicalUrl,
+        postUrl: nextPostUrl,
         mediaStatus: event.mediaStatus,
         thumbnailStatus: event.thumbnailStatus,
         mediaSizeBytes: event.byteSize ?? p.mediaSizeBytes,
@@ -406,6 +532,7 @@ export function App() {
         failedSlideIndices: event.failedSlideIndices ?? p.failedSlideIndices,
         expectedCarouselSlides: event.expectedCarouselSlides ?? p.expectedCarouselSlides,
         contentHash: event.contentHash ?? p.contentHash,
+        isPartialMetadata: event.isPartialMetadata ?? p.isPartialMetadata,
         fetchDiagnostic: event.fetchDiagnostic ?? p.fetchDiagnostic,
         mediaError: event.error,
         mediaType:
@@ -420,6 +547,8 @@ export function App() {
         creatorUsername: event.authorName || p.creatorUsername,
         creatorFullName: event.authorFullName ?? p.creatorFullName,
         originalTimestamp: event.takenAt ?? p.originalTimestamp,
+        mediaUrl: event.mediaUrl || p.mediaUrl,
+        thumbnailUrl: event.thumbnailUrl || p.thumbnailUrl,
       };
     };
 
@@ -475,27 +604,33 @@ export function App() {
     };
   }, []);
 
-  const offlineReadyCount = useMemo(() => {
-    return posts.filter(
-      p => p.mediaStatus === 'cached' || Boolean(p.shortcode && p.thumbnailUrl?.startsWith('/thumbnails/'))
-    ).length;
-  }, [posts]);
+  const indexStats = searchIndexRef.current.getStats();
+  const offlineReadyCount = indexStats.offlineReady;
 
-  const handleToggleFavorite = useCallback(async (id: string) => {
-    let target: Post | undefined;
-    setPosts(prev =>
-      prev.map(p => {
-        if (p.id !== id) return p;
-        target = { ...p, isFavorite: !p.isFavorite };
-        return target;
-      })
-    );
-    if (target) await localDb.putBookmark(target);
-  }, []);
+  const handleToggleFavorite = useCallback(
+    async (id: string) => {
+      const snapshot = postsRef.current.find(p => p.id === id);
+      if (!snapshot) return;
+      const nextFav = !snapshot.isFavorite;
+      const updated = { ...snapshot, isFavorite: nextFav };
+      setPosts(prev => prev.map(p => (p.id === id ? updated : p)));
+      await localDb.putBookmark(updated);
+      if (!nextFav) {
+        pushToast({
+          message: 'Removed from favorites',
+          onUndo: () => {
+            void localDb.putBookmark(snapshot);
+            setPosts(prev => prev.map(p => (p.id === id ? snapshot : p)));
+          },
+        });
+      }
+    },
+    [pushToast]
+  );
 
   const handleDeletePost = useCallback(
     async (id: string) => {
-      const snapshot = posts.find(p => p.id === id);
+      const snapshot = postsRef.current.find(p => p.id === id);
       mediaPipeline.cancelJob(id);
       setPosts(prev => prev.filter(p => p.id !== id));
       setSelectedPost(curr => (curr?.id === id ? null : curr));
@@ -511,22 +646,34 @@ export function App() {
         });
       }
     },
-    [posts, pushToast]
+    [pushToast]
   );
 
-  const handleUpdateCollections = useCallback(async (postId: string, collectionIds: string[]) => {
-    let target: Post | undefined;
-    setPosts(prev =>
-      prev.map(p => {
-        if (p.id !== postId) return p;
-        target = { ...p, collectionIds };
-        return target;
-      })
-    );
-    setSelectedPost(curr => (curr?.id === postId && target ? target : curr));
-    setInspectedPost(curr => (curr?.id === postId && target ? target : curr));
-    if (target) await localDb.putBookmark(target);
-  }, []);
+  const handleUpdateCollections = useCallback(
+    async (postId: string, collectionIds: string[]) => {
+      const snapshot = postsRef.current.find(p => p.id === postId);
+      if (!snapshot) return;
+      const target = { ...snapshot, collectionIds };
+      const removedFromCollection =
+        (snapshot.collectionIds?.length || 0) > collectionIds.length;
+      setPosts(prev => prev.map(p => (p.id === postId ? target : p)));
+      setSelectedPost(curr => (curr?.id === postId ? target : curr));
+      setInspectedPost(curr => (curr?.id === postId ? target : curr));
+      await localDb.putBookmark(target);
+      if (removedFromCollection) {
+        pushToast({
+          message: 'Removed from collection',
+          onUndo: () => {
+            void localDb.putBookmark(snapshot);
+            setPosts(prev => prev.map(p => (p.id === postId ? snapshot : p)));
+            setSelectedPost(curr => (curr?.id === postId ? snapshot : curr));
+            setInspectedPost(curr => (curr?.id === postId ? snapshot : curr));
+          },
+        });
+      }
+    },
+    [pushToast]
+  );
 
   const handleUpdatePost = useCallback(async (updated: Post) => {
     setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
@@ -566,6 +713,62 @@ export function App() {
       requeuedCount: res.requeuedCount,
     };
   };
+
+  const handleAttachManualMedia = useCallback(
+    async (postId: string, file: File) => {
+      const mimeType = file.type || (file.name.toLowerCase().endsWith('.mp4') ? 'video/mp4' : 'image/jpeg');
+      const isVideo = mimeType.startsWith('video/');
+      const now = Date.now();
+      await localDb.putMediaBlob(
+        {
+          postId,
+          blob: file,
+          mimeType,
+          mediaKind: isVideo ? 'video' : 'image',
+          byteSize: file.size,
+          lastAccessedAt: now,
+          createdAt: now,
+          pinned: true,
+        },
+        storageSettings.maxCacheBytes,
+        storageSettings.preferredMediaBackend
+      );
+
+      const db = await localDb.getDb();
+      const existing = (await db.get('bookmarks', postId)) || postsRef.current.find(p => p.id === postId);
+      const manualDiag = {
+        strategy: 'manual',
+        statusType: 'ok' as const,
+        reasonCode: 'ok' as const,
+        fetchedAt: now,
+      };
+      if (existing) {
+        const updated: Post = {
+          ...existing,
+          mediaStatus: 'cached',
+          thumbnailStatus: 'loaded',
+          cachedMimeType: mimeType,
+          hasVideoCache: isVideo,
+          mediaSizeBytes: file.size,
+          mediaError: undefined,
+          isPartialMetadata: false,
+          fetchDiagnostic: manualDiag,
+          ...(isVideo ? { mediaType: 'video' as const, isReel: true } : {}),
+        };
+        await localDb.putBookmark(updated);
+        setPosts(prev => prev.map(p => (p.id === postId ? updated : p)));
+        setSelectedPost(curr => (curr?.id === postId ? updated : curr));
+        setInspectedPost(curr => (curr?.id === postId ? updated : curr));
+      }
+
+      mediaPipeline.notifyCustomCoverSaved(postId, file.size, mimeType);
+      pushToast({
+        message: isVideo ? 'Video attached to post' : 'Cover image attached to post',
+        tone: 'success',
+      });
+    },
+    [pushToast, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
+  );
 
   const resetAddUrlModal = () => {
     setShowAddUrlModal(false);
@@ -676,7 +879,7 @@ export function App() {
           ]
         : [];
 
-      created.push({
+      const basePost: Post = {
         id: `bm_${idKey}_${now}_${idx}`,
         instagramPostId: idKey,
         canonicalUrl,
@@ -700,7 +903,8 @@ export function App() {
         bookmarkStatus: 'imported',
         mediaStatus: 'pending',
         thumbnailStatus: 'queued',
-      });
+      };
+      created.push(applyAutoRulesToPost(basePost, autoRules).updated);
     });
 
     if (created.length === 0) return;
@@ -962,7 +1166,7 @@ export function App() {
     );
     if (updatedPosts.length > 0) {
       await localDb.bulkPutBookmarks(updatedPosts);
-      await Promise.all(postIds.map(id => localDb.setMediaPinned(id, true)));
+      await localDb.bulkSetMediaPinned(postIds, true);
       pushToast({ message: `Pinned ${updatedPosts.length} offline previews`, tone: 'success' });
     }
   };
@@ -1026,7 +1230,7 @@ export function App() {
     if (inspectedPost && idSet.has(inspectedPost.id)) {
       setInspectedPost(null);
     }
-    await Promise.all(postIds.map(id => localDb.deleteBookmark(id)));
+    await localDb.bulkDeleteBookmarks(postIds);
     if (removed.length > 0) {
       pushToast({
         message: `Deleted ${removed.length} ${removed.length === 1 ? 'post' : 'posts'}`,
@@ -1039,6 +1243,10 @@ export function App() {
   };
 
   const openPostViewer = useCallback((post: Post, contextPosts?: Post[], highlightQuery = '') => {
+    mediaPipeline.prioritizeVisiblePosts([post.id]);
+    if (post.isPartialMetadata) {
+      mediaPipeline.requestMetadataUpgrade(post.id);
+    }
     const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 1024;
     if (isDesktop) {
       setInspectedPost(post);
@@ -1057,7 +1265,7 @@ export function App() {
     viewerIndex > 0
       ? () => {
           const prevId = viewerPostIds[viewerIndex - 1];
-          const found = posts.find(p => p.id === prevId);
+          const found = postsByIdMap.get(prevId);
           if (!found) return;
           if (selectedPost) setSelectedPost(found);
           else setInspectedPost(found);
@@ -1067,15 +1275,75 @@ export function App() {
     viewerIndex >= 0 && viewerIndex < viewerPostIds.length - 1
       ? () => {
           const nextId = viewerPostIds[viewerIndex + 1];
-          const found = posts.find(p => p.id === nextId);
+          const found = postsByIdMap.get(nextId);
           if (!found) return;
           if (selectedPost) setSelectedPost(found);
           else setInspectedPost(found);
         }
       : undefined;
+  const prevPostPreview =
+    viewerIndex > 0 ? postsByIdMap.get(viewerPostIds[viewerIndex - 1]) || null : null;
+  const nextPostPreview =
+    viewerIndex >= 0 && viewerIndex < viewerPostIds.length - 1
+      ? postsByIdMap.get(viewerPostIds[viewerIndex + 1]) || null
+      : null;
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of posts) {
+      if (p.tags) {
+        for (const t of p.tags) {
+          const clean = t.trim();
+          if (clean) set.add(clean);
+        }
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [posts]);
+
+  const allCreators = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of posts) {
+      const name = p.creatorUsername?.trim();
+      if (name) set.add(name);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [posts]);
+
+  const handleRequestAttachCover = useCallback((postId: string) => {
+    attachCoverPostIdRef.current = postId;
+    attachCoverInputRef.current?.click();
+  }, []);
+
+  const downloadProgressPct = useMemo(() => {
+    const queuedTotal = mediaSnapshot.total;
+    if (queuedTotal <= 0) return posts.length > 0 ? Math.round((offlineReadyCount / posts.length) * 100) : 0;
+    const completed = mediaSnapshot.cached + mediaSnapshot.failed + mediaSnapshot.notAvailable + mediaSnapshot.cancelled;
+    return Math.max(0, Math.min(100, Math.round((completed / queuedTotal) * 100)));
+  }, [mediaSnapshot, offlineReadyCount, posts.length]);
+
+  const downloadEtaLabel = useMemo(() => {
+    const secs = mediaSnapshot.etaSeconds;
+    if (secs === null || secs <= 0) return undefined;
+    if (secs < 60) return `~${Math.round(secs)}s left`;
+    const mins = Math.round(secs / 60);
+    if (mins < 60) return `~${mins}m left`;
+    return `~${(secs / 3600).toFixed(1)}h left`;
+  }, [mediaSnapshot.etaSeconds]);
+
+  const downloadSpeedLabel = useMemo(() => {
+    const rate = mediaSnapshot.itemsPerMinute;
+    if (rate === null || rate <= 0) return undefined;
+    return `${rate >= 10 ? Math.round(rate) : rate.toFixed(1)} / min`;
+  }, [mediaSnapshot.itemsPerMinute]);
+
+  const handleToggleDownloadPause = useCallback(() => {
+    if (mediaSnapshot.isPaused) mediaPipeline.resume();
+    else mediaPipeline.pause();
+  }, [mediaSnapshot.isPaused]);
 
   const handleDeleteCollection = async (id: string) => {
-    await localDb.deleteCollection(id);
+    await localDb.deleteCollection(id, { skipBookmarkScan: true });
     setCollections(prev => prev.filter(c => c.id !== id));
     const updatedPosts: Post[] = [];
     setPosts(prev =>
@@ -1100,13 +1368,52 @@ export function App() {
     mediaPipeline.updateSettings(saved);
   };
 
-  const handleExportBackup = () => {
-    exportPostsAsJson(posts, collections, 'backup', {
-      smartCollections,
-      creatorProfiles,
-    });
-    void handleUpdateSettings({ lastBackupAt: Date.now() });
-    pushToast({ message: 'Library backup exported (JSON)', tone: 'success' });
+  const handleConfirmFilteredExport = (
+    format: ExportFormat,
+    options: ExportFilterOptions,
+    matchedPosts: Post[]
+  ) => {
+    const unfiltered = isUnfilteredExport(options);
+    const label = buildExportLabel(options, format === 'json' ? 'backup' : format === 'markdown-zip' ? 'obsidian_vault' : format === 'html' ? 'gallery' : 'library');
+    if (format === 'json') {
+      exportPostsAsJson(
+        matchedPosts,
+        collections,
+        label,
+        unfiltered
+          ? {
+              smartCollections,
+              creatorProfiles,
+              autoRules,
+            }
+          : undefined
+      );
+      if (unfiltered) {
+        void handleUpdateSettings({ lastBackupAt: Date.now() });
+      }
+      pushToast({
+        message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (JSON)`,
+        tone: 'success',
+      });
+    } else if (format === 'csv') {
+      exportPostsAsCsv(matchedPosts, collections, label);
+      pushToast({
+        message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (CSV)`,
+        tone: 'success',
+      });
+    } else if (format === 'markdown-zip') {
+      exportPostsAsMarkdownZip(matchedPosts, collections, label);
+      pushToast({
+        message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (Markdown ZIP)`,
+        tone: 'success',
+      });
+    } else {
+      exportPostsAsHtmlGallery(matchedPosts, collections, label);
+      pushToast({
+        message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (HTML gallery)`,
+        tone: 'success',
+      });
+    }
   };
 
   const handlePreviewBackupRestore = (rawJson: string): BackupRestorePreview | null => {
@@ -1115,12 +1422,33 @@ export function App() {
     return computeBackupRestorePreview(parsed, posts, collections);
   };
 
+  const saveSafetySnapshotNow = async (reason: string) => {
+    if (posts.length === 0) return;
+    const payload = JSON.stringify({
+      version: 2,
+      exportedAt: Date.now(),
+      posts,
+      collections,
+      smartCollections,
+      creatorProfiles,
+      autoRules,
+    });
+    await localDb.saveSafetySnapshot(reason, payload, posts.length);
+    const meta = await localDb.getSafetySnapshotMeta();
+    setSafetySnapshotMeta(meta);
+  };
+
   const handleRestoreBackup = async (
     preview: BackupRestorePreview,
-    mode: 'merge' | 'replace'
+    mode: 'merge' | 'replace',
+    resolutions: Record<string, ConflictResolution> = {},
+    options?: { skipSnapshot?: boolean }
   ) => {
     const { payload } = preview;
     if (mode === 'replace') {
+      if (!options?.skipSnapshot) {
+        await saveSafetySnapshotNow('replacing library');
+      }
       await mediaPipeline.cancelPending();
       await localDb.deleteAllData();
       if (payload.collections.length > 0) {
@@ -1131,6 +1459,7 @@ export function App() {
       }
       await localDb.saveSmartCollections(payload.smartCollections || []);
       await localDb.saveCreatorProfiles(payload.creatorProfiles || {});
+      await localDb.saveAutoRules(payload.autoRules || []);
       await reloadFromIndexedDb();
       pushToast({
         message: `Restored ${payload.posts.length} posts (${payload.collections.length} collections)`,
@@ -1139,7 +1468,7 @@ export function App() {
       return;
     }
 
-    // Merge mode: add missing posts, collections, smart collections, and creator notes
+    // Merge mode: add missing posts and apply per-item conflict resolutions
     const existingKeys = new Set<string>();
     for (const p of posts) {
       existingKeys.add(p.id);
@@ -1158,13 +1487,48 @@ export function App() {
       }
       return !isDup;
     });
+
+    const resolvedUpdates: Post[] = [];
+    for (const conflict of preview.conflicts || []) {
+      const choice = resolutions[conflict.postId] || 'merge';
+      if (choice === 'local') continue;
+      if (choice === 'incoming') {
+        resolvedUpdates.push({ ...conflict.localPost, ...conflict.incomingPost, id: conflict.localPost.id });
+      } else {
+        // Smart merge: union tags & collections, keep favorite if either, combine distinct notes
+        const mergedTags = Array.from(
+          new Set([...(conflict.localPost.tags || []), ...(conflict.incomingPost.tags || [])])
+        );
+        const mergedCols = Array.from(
+          new Set([
+            ...(conflict.localPost.collectionIds || []),
+            ...(conflict.incomingPost.collectionIds || []),
+          ])
+        );
+        const localNote = (conflict.localPost.notes || '').trim();
+        const incNote = (conflict.incomingPost.notes || '').trim();
+        const mergedNotes =
+          localNote && incNote && localNote !== incNote
+            ? `${localNote}\n\n---\n${incNote}`
+            : localNote || incNote || undefined;
+        resolvedUpdates.push({
+          ...conflict.localPost,
+          tags: mergedTags,
+          collectionIds: mergedCols,
+          isFavorite: Boolean(conflict.localPost.isFavorite || conflict.incomingPost.isFavorite),
+          notes: mergedNotes,
+        });
+      }
+    }
+
     const existingColIds = new Set(collections.map(c => c.id));
     const newCols = payload.collections.filter(c => !existingColIds.has(c.id));
     if (newCols.length > 0) {
       await localDb.bulkPutCollections(newCols);
     }
-    if (newPosts.length > 0) {
-      await localDb.bulkPutBookmarks(newPosts);
+    const toWritePosts = [...newPosts, ...resolvedUpdates];
+    if (toWritePosts.length > 0) {
+      await localDb.bulkPutBookmarks(toWritePosts);
     }
     if (payload.smartCollections && payload.smartCollections.length > 0) {
       const existingScIds = new Set(smartCollections.map(s => s.id));
@@ -1181,20 +1545,141 @@ export function App() {
       };
       await localDb.saveCreatorProfiles(mergedCreators);
     }
+    if (payload.autoRules && payload.autoRules.length > 0) {
+      const existingRuleIds = new Set(autoRules.map(r => r.id));
+      const mergedRules = [
+        ...autoRules,
+        ...payload.autoRules.filter(r => !existingRuleIds.has(r.id)),
+      ];
+      await localDb.saveAutoRules(mergedRules);
+    }
     await reloadFromIndexedDb();
     pushToast({
-      message: `Merged ${newPosts.length} new posts and ${newCols.length} collections`,
+      message: `Merged ${newPosts.length} new, ${resolvedUpdates.length} updated, ${newCols.length} collections`,
       tone: 'success',
     });
   };
 
-  const duplicateGroups = useMemo(() => findDuplicatePosts(posts), [posts]);
+  const handleSaveAutoRules = async (next: AutoTagRule[]) => {
+    await localDb.saveAutoRules(next);
+    setAutoRules(next);
+  };
+
+  const handleRunAutoRulesNow = async (rulesToRun: AutoTagRule[]): Promise<number> => {
+    const { updatedPosts, modifiedCount } = applyAutoRulesToLibrary(posts, rulesToRun);
+    if (modifiedCount > 0) {
+      const changedOnly = updatedPosts.filter((p, idx) => p !== posts[idx]);
+      await localDb.bulkPutBookmarks(changedOnly);
+      setPosts(updatedPosts);
+      pushToast({
+        message: `Updated ${modifiedCount} ${modifiedCount === 1 ? 'post' : 'posts'} with auto-rules`,
+        tone: 'success',
+      });
+    }
+    return modifiedCount;
+  };
+
+  const handleMergeCollection = async (sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    const updatedPosts: Post[] = [];
+    setPosts(prev =>
+      prev.map(p => {
+        if (!p.collectionIds?.includes(sourceId)) return p;
+        const nextCols = Array.from(
+          new Set([...p.collectionIds.filter(c => c !== sourceId), targetId])
+        );
+        const next = { ...p, collectionIds: nextCols };
+        updatedPosts.push(next);
+        return next;
+      })
+    );
+    if (updatedPosts.length > 0) {
+      await localDb.bulkPutBookmarks(updatedPosts);
+    }
+    await localDb.deleteCollection(sourceId, { skipBookmarkScan: true });
+    setCollections(prev => prev.filter(c => c.id !== sourceId));
+    pushToast({
+      message: `Merged ${updatedPosts.length} posts into collection`,
+      tone: 'success',
+    });
+  };
+
+  const handleSplitReelsCollection = async (collectionId: string) => {
+    const sourceCol = collections.find(c => c.id === collectionId);
+    if (!sourceCol) return;
+    const reelsInCol = posts.filter(
+      p => p.collectionIds?.includes(collectionId) && (isPostVideo(p) || p.isReel)
+    );
+    if (reelsInCol.length === 0) {
+      pushToast({ message: 'No Reels found in this collection' });
+      return;
+    }
+    const newCol = await handleAddCollection(
+      `${sourceCol.name} — Reels`,
+      `Reels pulled from ${sourceCol.name}`,
+      reelsInCol.map(p => p.id)
+    );
+    pushToast({
+      message: `Created "${newCol.name}" with ${reelsInCol.length} Reels`,
+      tone: 'success',
+    });
+  };
+
+  const handleConvertToSmartCollection = async (collection: Collection) => {
+    const colPosts = posts.filter(p => p.collectionIds?.includes(collection.id));
+    const topTagCounts = new Map<string, number>();
+    for (const p of colPosts) {
+      for (const t of p.tags || []) {
+        if (t === 'imported') continue;
+        topTagCounts.set(t, (topTagCounts.get(t) || 0) + 1);
+      }
+    }
+    const bestTag = Array.from(topTagCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+    const allReels = colPosts.length > 0 && colPosts.every(p => isPostVideo(p) || p.isReel);
+    const rules: SmartCollectionRules = allReels
+      ? { reelsOnly: true, tag: bestTag }
+      : bestTag
+      ? { tag: bestTag }
+      : { query: collection.name.toLowerCase() };
+    await handleSaveSmartCollection(`${collection.name} (Smart)`, rules);
+  };
+
+  const handleExportLookbook = async (collection: Collection, collectionPosts: Post[]) => {
+    await exportCollectionLookbookHtml(collection, collectionPosts, async postId => {
+      const entry = await localDb.getMediaBlob(postId);
+      return entry?.blob || null;
+    });
+    pushToast({
+      message: `Exported offline lookbook for "${collection.name}"`,
+      tone: 'success',
+    });
+  };
+
+  const isSettingsFamilyView =
+    viewMode === 'storage' ||
+    viewMode === 'settings' ||
+    viewMode === 'import' ||
+    viewMode === 'history' ||
+    viewMode === 'media-queue';
+
+  // Off-main-thread Web Worker duplicate scan when inside Settings/Storage tools
+  useEffect(() => {
+    if (!isSettingsFamilyView) return;
+    let cancelled = false;
+    void runWorkerDuplicateScan(posts).then(groups => {
+      if (!cancelled) setDuplicateGroupCount(groups.length);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSettingsFamilyView, posts]);
 
   const handleMergeAllDuplicates = async (): Promise<number> => {
+    const activeGroups = await runWorkerDuplicateScan(posts).catch(() => findDuplicatePosts(posts));
     let removedCount = 0;
     const toKeep: Post[] = [];
     const toRemoveIds = new Set<string>();
-    for (const group of duplicateGroups) {
+    for (const group of activeGroups) {
       const { kept, removeIds } = mergeDuplicateGroup(group.posts);
       toKeep.push(kept);
       for (const id of removeIds) {
@@ -1203,8 +1688,9 @@ export function App() {
       }
     }
     if (toKeep.length === 0) return 0;
+    await saveSafetySnapshotNow('merging duplicates');
     await localDb.bulkPutBookmarks(toKeep);
-    await Promise.all(Array.from(toRemoveIds).map(id => localDb.deleteBookmark(id)));
+    await localDb.bulkDeleteBookmarks(Array.from(toRemoveIds));
     setPosts(prev => {
       const keptMap = new Map(toKeep.map(p => [p.id, p]));
       return prev
@@ -1212,6 +1698,15 @@ export function App() {
         .map(p => keptMap.get(p.id) || p);
     });
     return removedCount;
+  };
+
+  const handleRestoreSafetySnapshot = async () => {
+    const raw = await localDb.getSafetySnapshotJson();
+    if (!raw) throw new Error('Safety snapshot not found');
+    const parsed = parseBackupJson(raw);
+    if (!parsed) throw new Error('Safety snapshot could not be parsed');
+    const preview = computeBackupRestorePreview(parsed, posts, collections);
+    await handleRestoreBackup(preview, 'replace', {}, { skipSnapshot: true });
   };
 
   const handleRunIntegrityCheck = async () => {
@@ -1242,39 +1737,39 @@ export function App() {
     };
   };
 
-  const unsortedPosts = useMemo(() => getUnsortedPosts(posts), [posts]);
-  const resurfacePosts = useMemo(() => getWeeklyResurfacePosts(posts), [posts]);
+  // Compute full triage/resurface arrays only when the deck modal is actually open
+  const unsortedPosts = useMemo(
+    () => (deckMode === 'triage' ? getUnsortedPosts(posts) : []),
+    [deckMode, posts]
+  );
+  const resurfacePosts = useMemo(
+    () => (deckMode === 'resurface' ? getWeeklyResurfacePosts(posts) : []),
+    [deckMode, posts]
+  );
 
   const handleOpenRediscover = useCallback(() => {
-    if (posts.length === 0) return;
-    if (resurfacePosts.length > 0) {
+    const currentPosts = postsRef.current;
+    if (currentPosts.length === 0) return;
+    const resurfaced = getWeeklyResurfacePosts(currentPosts);
+    if (resurfaced.length > 0) {
       setDeckMode('resurface');
       void handleUpdateSettings({ lastResurfacedAt: Date.now() });
       return;
     }
-    const pool = posts.filter(p => p.mediaStatus === 'cached');
-    const source = pool.length > 0 ? pool : posts;
+    const pool = currentPosts.filter(p => p.mediaStatus === 'cached');
+    const source = pool.length > 0 ? pool : currentPosts;
     const pick = source[Math.floor(Math.random() * source.length)];
     if (pick) openPostViewer(pick, source);
-  }, [posts, resurfacePosts, openPostViewer]);
+  }, [openPostViewer]);
 
   const relatedViewerPosts = useMemo(() => {
     if (!activeFocusPost) return [];
-    const author = activeFocusPost.creatorUsername;
-    const tagSet = new Set((activeFocusPost.tags || []).map(t => t.toLowerCase()));
-    return posts
-      .filter(p => p.id !== activeFocusPost.id)
-      .filter(
-        p =>
-          (author && p.creatorUsername === author) ||
-          (p.tags || []).some(t => tagSet.has(t.toLowerCase()))
-      )
-      .slice(0, 6);
+    return searchIndexRef.current.getRelatedPosts(activeFocusPost, 6);
   }, [activeFocusPost, posts]);
 
   // Handle PWA Share Target query params (?url=... or ?text=...)
   useEffect(() => {
-    if (!isDbReady || typeof window === 'undefined') return;
+    if (!isFullLibraryLoaded || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const shared = params.get('url') || params.get('text') || '';
     if (!shared) return;
@@ -1284,13 +1779,53 @@ export function App() {
       pushToast({ message: `Saving ${extracted.length} shared link(s)`, tone: 'success' });
       window.history.replaceState({}, '', window.location.pathname);
     }
-  }, [isDbReady]);
+  }, [isFullLibraryLoaded]);
+
+  // Subtle one-time-per-session reminder if autoSyncDrive is enabled and last sync is >24h old
+  useEffect(() => {
+    if (!isFullLibraryLoaded || driveReminderShownRef.current) return;
+    if (!storageSettings.autoSyncDrive || posts.length === 0) return;
+    const lastSync = storageSettings.lastDriveSyncAt || 0;
+    if (Date.now() - lastSync > 24 * 60 * 60 * 1000) {
+      driveReminderShownRef.current = true;
+      pushToast({
+        message: 'Google Drive sync is over 24h old — open Settings → Storage & Backup to sync.',
+        tone: 'default',
+        durationMs: 5500,
+      });
+    }
+  }, [isFullLibraryLoaded, storageSettings.autoSyncDrive, storageSettings.lastDriveSyncAt, posts.length, pushToast]);
+
+  const handleOpenReelsFeed = useCallback(
+    (contextPosts: Post[], label: string) => {
+      const ids = contextPosts.filter(p => isPostVideo(p) || p.isReel).map(p => p.id);
+      if (ids.length === 0) {
+        pushToast({ message: 'No Reels or videos in this view' });
+        return;
+      }
+      mediaPipeline.prioritizeVisiblePosts(ids.slice(0, 6));
+      setReelsContext({ postIds: ids, label });
+      setViewMode('reels');
+    },
+    [pushToast]
+  );
+
+  const reelsPosts = useMemo(() => {
+    if (!reelsContext) return posts;
+    const scoped: Post[] = [];
+    for (const id of reelsContext.postIds) {
+      const found = postsByIdMap.get(id);
+      if (found) scoped.push(found);
+    }
+    return scoped.length > 0 ? scoped : posts;
+  }, [reelsContext, posts, postsByIdMap]);
 
   const switchView = (nextMode: ViewMode) => {
     if (typeof window !== 'undefined') {
       scrollByViewRef.current[viewMode] = window.scrollY;
     }
     if (nextMode !== 'creators') setSelectedCreatorFilter(null);
+    if (nextMode !== 'reels') setReelsContext(null);
     setViewMode(nextMode);
     if (typeof window !== 'undefined') {
       const targetY = scrollByViewRef.current[nextMode] || 0;
@@ -1299,6 +1834,7 @@ export function App() {
   };
 
   return (
+    <MotionConfig reducedMotion={storageSettings.reducedMotion ? 'always' : 'user'}>
     <ErrorBoundary>
     <WorkspaceShell
       viewMode={viewMode}
@@ -1309,6 +1845,13 @@ export function App() {
       totalBookmarks={posts.length}
       offlineReadyCount={offlineReadyCount}
       activeQueueCount={mediaSnapshot.pending + mediaSnapshot.downloading}
+      downloadProgressPct={downloadProgressPct}
+      downloadPaused={mediaSnapshot.isPaused}
+      downloadEtaLabel={downloadEtaLabel}
+      downloadSpeedLabel={downloadSpeedLabel}
+      onToggleDownloadPause={handleToggleDownloadPause}
+      unsortedCount={indexStats.unsorted}
+      onOpenTriage={() => setDeckMode('triage')}
       onQuickAddUrl={() => setShowAddUrlModal(true)}
       onQuickImportArchive={() => setViewMode('import')}
       collections={collections}
@@ -1318,6 +1861,22 @@ export function App() {
         setViewMode('collections');
       }}
     >
+      <input
+        ref={attachCoverInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={e => {
+          const file = e.target.files?.[0];
+          const postId = attachCoverPostIdRef.current;
+          e.target.value = '';
+          attachCoverPostIdRef.current = null;
+          if (!file || !postId) return;
+          void handleAttachManualMedia(postId, file).then(() => {
+            pushToast({ message: 'Cover image attached', tone: 'success' });
+          });
+        }}
+      />
       {!isDbReady ? (
         <div className="py-24 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
           Opening your library…
@@ -1364,7 +1923,7 @@ export function App() {
               onConsumeExternalTag={() => setExternalTagFilter(null)}
               defaultLayout={storageSettings.defaultLayout || 'grid'}
               inspectedPostId={inspectedPost?.id ?? null}
-              unsortedCount={unsortedPosts.length}
+              unsortedCount={indexStats.unsorted}
               onOpenTriage={() => setDeckMode('triage')}
               onOpenResurface={() => {
                 setDeckMode('resurface');
@@ -1373,10 +1932,18 @@ export function App() {
               onSaveSmartCollection={(name, rules) => void handleSaveSmartCollection(name, rules)}
               onOpenBulkImporter={() => setViewMode('import')}
               onOpenMediaQueue={() => setViewMode('media-queue')}
+              onOpenReelsFeed={handleOpenReelsFeed}
               onQuickAddUrl={() => {
                 setAddUrlTab('single');
                 setShowAddUrlModal(true);
               }}
+              gridColumnsDesktop={storageSettings.gridColumnsDesktop ?? 4}
+              gridColumnsMobile={storageSettings.gridColumnsMobile ?? 3}
+              gridStyle={storageSettings.gridStyle ?? 'square'}
+              hoverVideoPreview={storageSettings.hoverVideoPreview ?? true}
+              onUpdateSettings={patch => void handleUpdateSettings(patch)}
+              onAttachCover={handleRequestAttachCover}
+              onNotify={message => pushToast({ message, tone: 'success' })}
             />
           )}
 
@@ -1403,6 +1970,7 @@ export function App() {
               inspectedPostId={inspectedPost?.id ?? null}
               creatorProfiles={creatorProfiles}
               onUpdateCreatorProfile={(username, patch) => void handleUpdateCreatorProfile(username, patch)}
+              onOpenReelsFeed={handleOpenReelsFeed}
             />
           )}
 
@@ -1415,6 +1983,10 @@ export function App() {
               onUpdateCollection={handleUpdateCollection}
               onReorderCollections={handleReorderCollections}
               onDeleteCollection={handleDeleteCollection}
+              onMergeCollection={handleMergeCollection}
+              onSplitReelsCollection={handleSplitReelsCollection}
+              onConvertToSmartCollection={handleConvertToSmartCollection}
+              onExportLookbook={handleExportLookbook}
               smartCollections={smartCollections}
               onDeleteSmartCollection={id => void handleDeleteSmartCollection(id)}
               onToggleFavorite={handleToggleFavorite}
@@ -1430,37 +2002,73 @@ export function App() {
               initialActiveCollectionId={pendingCollectionId}
               onConsumeInitialCollectionId={() => setPendingCollectionId(null)}
               inspectedPostId={inspectedPost?.id ?? null}
+              onOpenReelsFeed={handleOpenReelsFeed}
             />
           )}
 
+          {viewMode === 'reels' && (
+            <React.Suspense
+              fallback={
+                <div className="py-24 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
+                  Opening Reels player…
+                </div>
+              }
+            >
+              <ReelsFeedView
+                posts={reelsPosts}
+                collections={collections}
+                settings={storageSettings}
+                contextLabel={reelsContext?.label}
+                onClearContext={() => setReelsContext(null)}
+                onUpdateSettings={next => void handleUpdateSettings(next)}
+                onUpdatePost={updated => void handleUpdatePost(updated)}
+                onClose={() => switchView('dashboard')}
+                onNotify={(message, tone) => pushToast({ message, tone: tone || 'default' })}
+              />
+            </React.Suspense>
+          )}
+
           {viewMode === 'insights' && (
-            <InsightsView
-              posts={posts}
-              collections={collections}
-              settings={storageSettings}
-              theme={theme}
-              onSelectCreator={username => {
-                setSelectedCreatorFilter(username);
-                switchView('creators');
-              }}
-              onSelectCollection={collectionId => {
-                setPendingCollectionId(collectionId);
-                switchView('collections');
-              }}
-              onSelectTag={tag => {
-                setExternalTagFilter(tag);
-                switchView('dashboard');
-              }}
-              onOpenOffline={() => switchView('offline')}
-              onOpenLibrary={() => switchView('dashboard')}
-              onOpenStorage={() => switchView('storage')}
-              onQuickAddUrl={() => {
-                setAddUrlTab('single');
-                setShowAddUrlModal(true);
-              }}
-              onOpenImport={() => switchView('import')}
-              onExportFeedback={msg => pushToast({ message: msg, tone: 'success' })}
-            />
+            <React.Suspense
+              fallback={
+                <div className="py-24 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
+                  Loading insights…
+                </div>
+              }
+            >
+              <InsightsView
+                posts={posts}
+                collections={collections}
+                settings={storageSettings}
+                theme={theme}
+                onSelectCreator={username => {
+                  setSelectedCreatorFilter(username);
+                  switchView('creators');
+                }}
+                onSelectCollection={collectionId => {
+                  setPendingCollectionId(collectionId);
+                  switchView('collections');
+                }}
+                onSelectTag={tag => {
+                  setExternalTagFilter(tag);
+                  switchView('dashboard');
+                }}
+                onOpenOffline={() => switchView('offline')}
+                onOpenLibrary={() => switchView('dashboard')}
+                onOpenStorage={() => switchView('storage')}
+                onQuickAddUrl={() => {
+                  setAddUrlTab('single');
+                  setShowAddUrlModal(true);
+                }}
+                onOpenImport={() => switchView('import')}
+                onOpenTriage={() => setDeckMode('triage')}
+                onDrillDownLabel={label => {
+                  switchView('dashboard');
+                  pushToast({ message: `Showing library — activity period: ${label}` });
+                }}
+                onExportFeedback={msg => pushToast({ message: msg, tone: 'success' })}
+              />
+            </React.Suspense>
           )}
 
           {(viewMode === 'import' ||
@@ -1468,73 +2076,226 @@ export function App() {
             viewMode === 'storage' ||
             viewMode === 'settings' ||
             viewMode === 'media-queue') && (
-            <StorageView
-              settings={storageSettings}
-              mediaSnapshot={mediaSnapshot}
-              theme={theme}
-              onChangeTheme={setTheme}
-              onUpdateSettings={next => void handleUpdateSettings(next)}
-              onCacheCleared={() => void reloadFromIndexedDb()}
-              onDeleteAllData={async () => {
-                await mediaPipeline.cancelPending();
-                await localDb.deleteAllData();
-                await reloadFromIndexedDb();
-              }}
-              onExportBackup={handleExportBackup}
-              onExportCsv={() => {
-                exportPostsAsCsv(posts, collections, 'library');
-                pushToast({ message: 'Library exported as CSV', tone: 'success' });
-              }}
-              onExportMarkdownZip={() => {
-                exportPostsAsMarkdownZip(posts, collections, 'obsidian_vault');
-                pushToast({ message: 'Exported Markdown vault ZIP', tone: 'success' });
-              }}
-              onExportHtmlGallery={() => {
-                exportPostsAsHtmlGallery(posts, collections, 'gallery');
-                pushToast({ message: 'Exported HTML archive gallery', tone: 'success' });
-              }}
-              duplicateGroupCount={duplicateGroups.length}
-              onMergeAllDuplicates={handleMergeAllDuplicates}
-              onRunIntegrityCheck={handleRunIntegrityCheck}
-              onPreviewBackupRestore={handlePreviewBackupRestore}
-              onRestoreBackup={handleRestoreBackup}
-              importViewNode={
-                <ImportView
-                  importProgress={importProgress}
-                  mediaSnapshot={mediaSnapshot}
-                  incompleteCheckpoints={incompleteCheckpoints}
-                  historyEntries={importHistory}
-                  onRefreshHistory={() => void refreshHistoryAndCheckpoints()}
-                  onImportCompleted={({ posts: newPosts, collections: newCols, jobs }) => {
-                    if (newCols.length > 0) {
-                      setCollections(prev => {
-                        const ids = new Set(prev.map(c => c.id));
-                        return [...prev, ...newCols.filter(c => !ids.has(c.id))];
-                      });
-                    }
-                    if (newPosts.length > 0) {
-                      setPosts(prev => [...newPosts, ...prev]);
-                    }
-                    if (jobs.length > 0) {
-                      void mediaPipeline.enqueueJobs(jobs);
-                    }
-                  }}
-                  onAddSingleOrBatchUrls={urls => void handleAddUrls(urls)}
-                  onCheckpointChanged={() => void refreshHistoryAndCheckpoints()}
-                  onNavigateToLibrary={() => setViewMode('dashboard')}
-                  onNavigateToMediaQueue={() => setViewMode('media-queue')}
-                />
+            <React.Suspense
+              fallback={
+                <div className="py-24 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
+                  Loading settings…
+                </div>
               }
-              initialTab={
-                viewMode === 'import' || viewMode === 'history'
-                  ? 'import'
-                  : viewMode === 'media-queue'
-                  ? 'downloads'
-                  : viewMode === 'storage'
-                  ? 'storage'
-                  : 'general'
-              }
-            />
+            >
+              <StorageView
+                settings={storageSettings}
+                mediaSnapshot={mediaSnapshot}
+                posts={posts}
+                onAttachManualMedia={handleAttachManualMedia}
+                theme={theme}
+                onChangeTheme={setTheme}
+                onUpdateSettings={next => void handleUpdateSettings(next)}
+                onCacheCleared={() => void reloadFromIndexedDb()}
+                onDeleteAllData={async () => {
+                  await saveSafetySnapshotNow('resetting library');
+                  await mediaPipeline.cancelPending();
+                  await localDb.deleteAllData();
+                  await reloadFromIndexedDb();
+                }}
+                onExportBackup={() => setExportSheetFormat('json')}
+                onExportCsv={() => setExportSheetFormat('csv')}
+                onExportMarkdownZip={() => setExportSheetFormat('markdown-zip')}
+                onExportHtmlGallery={() => setExportSheetFormat('html')}
+                duplicateGroupCount={duplicateGroupCount}
+                onMergeAllDuplicates={handleMergeAllDuplicates}
+                onRunIntegrityCheck={handleRunIntegrityCheck}
+                onPreviewBackupRestore={handlePreviewBackupRestore}
+                onRestoreBackup={handleRestoreBackup}
+                onOpenDiffModal={(preview, sourceLabel) =>
+                  setDiffPreview({ preview, sourceLabel })
+                }
+                onOpenAutoRules={() => setShowAutoRules(true)}
+                autoRulesCount={autoRules.filter(r => r.enabled).length}
+                safetySnapshotMeta={safetySnapshotMeta}
+                onRestoreSafetySnapshot={handleRestoreSafetySnapshot}
+                instagramAccountNode={
+                  <InstagramAccountCard
+                    onImportItems={async (items: ImportedInstagramApiMediaItem[], defaultUsername: string) => {
+                      const now = Date.now();
+                      const existingByCanonical = new Map<string, Post>();
+                      const existingByShortcode = new Map<string, Post>();
+                      for (const p of posts) {
+                        if (p.canonicalUrl) existingByCanonical.set(p.canonicalUrl, p);
+                        if (p.shortcode) existingByShortcode.set(p.shortcode, p);
+                      }
+
+                      const toCreate: Post[] = [];
+                      const toUpdate: Post[] = [];
+
+                      for (const item of items) {
+                        const canon = canonicalizeInstagramUrl(item.permalink);
+                        if (!canon.canonicalUrl) continue;
+                        const existing =
+                          existingByCanonical.get(canon.canonicalUrl) ||
+                          (canon.shortcode ? existingByShortcode.get(canon.shortcode) : undefined);
+
+                        const refs: Post['mediaRefs'] = [];
+                        if (item.mediaUrl && isSafeHttpUrl(item.mediaUrl)) {
+                          refs.push({
+                            url: item.mediaUrl,
+                            type: item.mediaType === 'video' ? 'video' : 'image',
+                          });
+                        }
+                        if (item.thumbnailUrl && isSafeHttpUrl(item.thumbnailUrl) && item.thumbnailUrl !== item.mediaUrl) {
+                          refs.push({ url: item.thumbnailUrl, type: 'image' });
+                        }
+
+                        if (existing) {
+                          const updated: Post = {
+                            ...existing,
+                            mediaType: item.mediaType,
+                            isReel: existing.isReel || item.mediaType === 'video' || canon.isReel,
+                            mediaUrl: item.mediaUrl || existing.mediaUrl,
+                            thumbnailUrl: item.thumbnailUrl || existing.thumbnailUrl,
+                            additionalSlides: item.slides || existing.additionalSlides,
+                            caption: existing.caption || item.caption,
+                            creatorUsername:
+                              existing.creatorUsername === 'instagram_user' && item.username
+                                ? item.username
+                                : existing.creatorUsername,
+                            mediaRefs: refs.length > 0 ? refs : existing.mediaRefs,
+                            mediaStatus: refs.length > 0 ? 'pending' : existing.mediaStatus,
+                          };
+                          toUpdate.push(updated);
+                        } else {
+                          const id = `bm_${canon.shortcode || item.id || crypto.randomUUID().slice(0, 8)}`;
+                          const tags = extractHashtags(item.caption);
+                          const created: Post = {
+                            id,
+                            instagramPostId: canon.shortcode || item.id,
+                            canonicalUrl: canon.canonicalUrl,
+                            postUrl: item.permalink,
+                            shortcode: canon.shortcode || '',
+                            mediaType: item.mediaType,
+                            isReel: item.mediaType === 'video' || canon.isReel,
+                            creatorUsername: item.username || defaultUsername || 'instagram_user',
+                            caption: item.caption,
+                            tags,
+                            collectionIds: [],
+                            mediaRefs: refs,
+                            thumbnailUrl: item.thumbnailUrl,
+                            mediaUrl: item.mediaUrl,
+                            additionalSlides: item.slides,
+                            originalTimestamp: item.timestampMs,
+                            createdAt: item.timestampMs || now,
+                            importedAt: now,
+                            lastAccessedAt: now,
+                            bookmarkStatus: 'imported',
+                            mediaStatus: refs.length > 0 ? 'pending' : 'not_available',
+                          };
+                          const ruled =
+                            autoRules.length > 0 ? applyAutoRulesToPost(created, autoRules).updated : created;
+                          toCreate.push(ruled);
+                        }
+                      }
+
+                      if (toCreate.length > 0 || toUpdate.length > 0) {
+                        const allChanged = [...toCreate, ...toUpdate];
+                        await localDb.bulkPutBookmarks(allChanged);
+                        const updatedMap = new Map(toUpdate.map(p => [p.id, p]));
+                        setPosts(prev => {
+                          const merged = updatedMap.size > 0 ? prev.map(p => updatedMap.get(p.id) || p) : prev;
+                          return toCreate.length > 0 ? [...toCreate, ...merged] : merged;
+                        });
+                        for (const p of allChanged) {
+                          if (p.mediaType === 'video' && p.mediaUrl) {
+                            mediaPipeline.cacheVideoNow(p);
+                          } else {
+                            mediaPipeline.enqueuePost(p, 1, true);
+                          }
+                        }
+                      }
+
+                      return { added: toCreate.length, updated: toUpdate.length };
+                    }}
+                    onNotify={(message, tone) =>
+                      pushToast({ message, tone: tone || 'default' })
+                    }
+                  />
+                }
+                driveSyncNode={
+                  <GoogleDriveSyncCard
+                    posts={posts}
+                    collections={collections}
+                    smartCollections={smartCollections}
+                    creatorProfiles={creatorProfiles}
+                    autoRules={autoRules}
+                    settings={storageSettings}
+                    onUpdateSettings={next => void handleUpdateSettings(next)}
+                    onPreviewRestore={handlePreviewBackupRestore}
+                    onOpenDiffModal={(preview, sourceLabel) =>
+                      setDiffPreview({ preview, sourceLabel })
+                    }
+                    onNotify={(message, tone) =>
+                      pushToast({ message, tone: tone || 'default' })
+                    }
+                  />
+                }
+                importViewNode={
+                  <React.Suspense
+                    fallback={
+                      <div className="py-12 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
+                        Loading importer…
+                      </div>
+                    }
+                  >
+                    <ImportView
+                      importProgress={importProgress}
+                      mediaSnapshot={mediaSnapshot}
+                      incompleteCheckpoints={incompleteCheckpoints}
+                      historyEntries={importHistory}
+                      onRefreshHistory={() => void refreshHistoryAndCheckpoints()}
+                      onImportCompleted={({ posts: newPosts, updatedPosts, collections: newCols, jobs }) => {
+                        if (newCols.length > 0) {
+                          setCollections(prev => {
+                            const ids = new Set(prev.map(c => c.id));
+                            return [...prev, ...newCols.filter(c => !ids.has(c.id))];
+                          });
+                        }
+                        if (newPosts.length > 0 || (updatedPosts && updatedPosts.length > 0)) {
+                          const ruledNew =
+                            autoRules.length > 0
+                              ? newPosts.map(p => applyAutoRulesToPost(p, autoRules).updated)
+                              : newPosts;
+                          const updatedMap = new Map((updatedPosts || []).map(p => [p.id, p]));
+                          setPosts(prev => {
+                            const mergedPrev = updatedMap.size > 0
+                              ? prev.map(p => updatedMap.get(p.id) || p)
+                              : prev;
+                            return ruledNew.length > 0 ? [...ruledNew, ...mergedPrev] : mergedPrev;
+                          });
+                          if (autoRules.length > 0 && ruledNew.length > 0) {
+                            void localDb.bulkPutBookmarks(ruledNew);
+                          }
+                        }
+                        if (jobs.length > 0) {
+                          void mediaPipeline.enqueueJobs(jobs);
+                        }
+                      }}
+                      onAddSingleOrBatchUrls={urls => void handleAddUrls(urls)}
+                      onCheckpointChanged={() => void refreshHistoryAndCheckpoints()}
+                      onNavigateToLibrary={() => setViewMode('dashboard')}
+                      onNavigateToMediaQueue={() => setViewMode('media-queue')}
+                    />
+                  </React.Suspense>
+                }
+                initialTab={
+                  viewMode === 'import' || viewMode === 'history'
+                    ? 'import'
+                    : viewMode === 'media-queue'
+                    ? 'downloads'
+                    : viewMode === 'storage'
+                    ? 'storage'
+                    : 'general'
+                }
+              />
+            </React.Suspense>
           )}
         </ViewTransition>
       )}
@@ -1542,7 +2303,7 @@ export function App() {
       {/* Global Add URL iOS Sheet Modal */}
       {showAddUrlModal && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-black/50 backdrop-blur-sm animate-backdrop-in"
+          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center sm:p-4 bg-black/50 backdrop-blur-sm animate-backdrop-in"
           onClick={resetAddUrlModal}
           role="dialog"
           aria-modal="true"
@@ -1550,7 +2311,7 @@ export function App() {
           data-testid="save-post-dialog"
         >
           <div
-            className="w-full max-w-md rounded-t-[30px] sm:rounded-[28px] p-5 sm:p-6 pb-[calc(24px+env(safe-area-inset-bottom,0px))] space-y-5 max-h-[90vh] overflow-y-auto animate-sheet-in"
+            className="w-full max-w-md rounded-t-[30px] sm:rounded-[28px] p-5 sm:p-6 pb-[calc(24px+env(safe-area-inset-bottom,0px))] space-y-5 max-h-[90dvh] overflow-y-auto animate-sheet-in"
             style={{
               backgroundColor: 'var(--ios-bg)',
               border: '1px solid var(--ios-separator)',
@@ -1751,6 +2512,10 @@ export function App() {
         relatedPosts={relatedViewerPosts}
         onSelectRelatedPost={rp => openPostViewer(rp, relatedViewerPosts)}
         onNotify={message => pushToast({ message, tone: 'success' })}
+        widthPx={storageSettings.inspectorWidthPx ?? 390}
+        onResizeWidth={width => void handleUpdateSettings({ inspectorWidthPx: width })}
+        allTags={allTags}
+        allCreators={allCreators}
       />
 
       <PostViewerModal
@@ -1774,6 +2539,10 @@ export function App() {
         relatedPosts={relatedViewerPosts}
         onSelectRelatedPost={rp => openPostViewer(rp, relatedViewerPosts)}
         onNotify={message => pushToast({ message, tone: 'success' })}
+        autoAdvanceVideos={Boolean(storageSettings.videoAutoAdvance)}
+        onVideoPrefsChange={prefs => void handleUpdateSettings(prefs)}
+        prevPostPreview={prevPostPreview}
+        nextPostPreview={nextPostPreview}
       />
 
       <CommandPaletteModal
@@ -1833,9 +2602,35 @@ export function App() {
         onNotify={message => pushToast({ message, tone: 'success' })}
       />
 
+      <ExportLibrarySheet
+        open={exportSheetFormat !== null}
+        initialFormat={exportSheetFormat || 'json'}
+        posts={posts}
+        collections={collections}
+        onClose={() => setExportSheetFormat(null)}
+        onConfirmExport={handleConfirmFilteredExport}
+      />
+
+      <AutoRulesSheet
+        open={showAutoRules}
+        rules={autoRules}
+        collections={collections}
+        onClose={() => setShowAutoRules(false)}
+        onSaveRules={handleSaveAutoRules}
+        onRunRulesNow={handleRunAutoRulesNow}
+      />
+
+      <BackupDiffModal
+        preview={diffPreview?.preview || null}
+        sourceLabel={diffPreview?.sourceLabel}
+        onClose={() => setDiffPreview(null)}
+        onApply={handleRestoreBackup}
+      />
+
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </WorkspaceShell>
     </ErrorBoundary>
+    </MotionConfig>
   );
 }
 

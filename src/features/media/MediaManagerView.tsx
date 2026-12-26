@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { MediaJob, StorageSettings } from '../../types';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { FetchReasonCode, MediaJob, Post, StorageSettings } from '../../types';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { formatBytes } from '../../utils/instagram';
 import { getFriendlyMediaError, getFriendlyMediaStatusLabel } from '../../utils/mediaStatus';
@@ -20,12 +20,44 @@ import {
   Zap,
   AlertTriangle,
   MoreHorizontal,
+  Film,
+  Heart,
+  Activity,
+  ExternalLink,
+  Upload,
 } from 'lucide-react';
+
+interface FetchHealthPayload {
+  circuitBreakerOpen: boolean;
+  cacheEntries: number;
+  strategyStats: Record<string, { ok: number; fail: number; shell: number; successRate: number | null }>;
+  endpointQueues?: { embed: number; oembed: number; other: number };
+  preferredFirstStrategy?: string;
+}
+
+const REASON_LABELS: Partial<Record<FetchReasonCode, string>> = {
+  rate_limited: 'Rate limited',
+  timeout: 'Timed out',
+  embed_blocked: 'Embed blocked',
+  age_restricted: 'Age-restricted',
+  deleted_404: 'Unavailable on web',
+  cdn_expired: 'Link expired',
+  proxy_failed: 'Proxy error',
+  oembed_partial: 'Partial info',
+  private_or_login: 'Private / login',
+  incomplete_carousel: 'Missing slides',
+  placeholder_suspected: 'Placeholder',
+  network: 'Network',
+  not_found: 'Unavailable',
+  challenge: 'Challenge',
+};
 
 interface MediaManagerViewProps {
   snapshot: MediaQueueSnapshot;
   settings: StorageSettings;
   onUpdateSettings: (next: Partial<StorageSettings>) => void;
+  posts?: Post[];
+  onAttachManualMedia?: (postId: string, file: File) => Promise<void>;
 }
 
 function formatEta(seconds: number | null): string {
@@ -57,16 +89,94 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   snapshot,
   settings,
   onUpdateSettings,
+  posts,
+  onAttachManualMedia,
 }) => {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [showActionsMenu, setShowActionsMenu] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [fetchHealth, setFetchHealth] = useState<FetchHealthPayload | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [attachTargetPostId, setAttachTargetPostId] = useState<string | null>(null);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadFetchHealth = useCallback(async () => {
+    setHealthLoading(true);
+    try {
+      const res = await fetch('/api/fetch-health');
+      if (res.ok) {
+        const data = (await res.json()) as FetchHealthPayload;
+        setFetchHealth(data);
+      }
+    } catch {
+      // ignore transient telemetry fetch errors
+    } finally {
+      setHealthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFetchHealth();
+  }, [loadFetchHealth]);
+
   const jobs: MediaJob[] = mediaPipeline.getJobsList();
 
+  const isNeedsInstagramJob = (j: MediaJob): boolean =>
+    j.status === 'not_available' ||
+    j.reasonCode === 'private_or_login' ||
+    j.reasonCode === 'age_restricted' ||
+    j.reasonCode === 'embed_blocked' ||
+    j.reasonCode === 'deleted_404';
+
+  const needsInstagramCount = useMemo(
+    () => jobs.filter(isNeedsInstagramJob).length,
+    [jobs]
+  );
+
+  const failedSlidePostCount = useMemo(
+    () => (posts || []).filter(p => p.failedSlideIndices && p.failedSlideIndices.length > 0).length,
+    [posts]
+  );
+
+  const thumbOnlyReelCount = useMemo(
+    () =>
+      (posts || []).filter(
+        p => (p.isReel || p.mediaType === 'video') && !p.hasVideoCache && p.mediaStatus !== 'not_available'
+      ).length,
+    [posts]
+  );
+
+  const reasonEntries = useMemo(() => {
+    const counts = snapshot.reasonCounts || {};
+    return (Object.entries(counts) as [FetchReasonCode, number][])
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1]);
+  }, [snapshot.reasonCounts]);
+
   const filteredJobs = jobs
-    .filter(j => (statusFilter === 'all' ? true : j.status === statusFilter))
+    .filter(j => {
+      if (statusFilter === 'all') return true;
+      if (statusFilter === 'needs_instagram') return isNeedsInstagramJob(j);
+      return j.status === statusFilter;
+    })
     .slice(0, 100);
+
+  const triggerManualAttach = (postId: string) => {
+    setAttachTargetPostId(postId);
+    attachInputRef.current?.click();
+  };
+
+  const handleManualFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const targetId = attachTargetPostId;
+    setAttachTargetPostId(null);
+    if (!file || !targetId || !onAttachManualMedia) return;
+    await onAttachManualMedia(targetId, file);
+    setActionNotice(`Attached ${file.type.startsWith('video/') ? 'video' : 'cover image'} to post.`);
+    setTimeout(() => setActionNotice(null), 4000);
+  };
 
   const runSmartRetry = async (label: string, fn: () => Promise<number>) => {
     setShowActionsMenu(false);
@@ -77,6 +187,15 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
         : `No posts needed ${label}.`
     );
     setTimeout(() => setActionNotice(null), 4000);
+  };
+
+  const runHealthAudit = async () => {
+    setShowActionsMenu(false);
+    const res = await mediaPipeline.auditLinkHealth();
+    setActionNotice(
+      `Health check: ${res.healthy} healthy · ${res.expiringSoon} expiring soon · ${res.rateLimited} rate-limited · ${res.transientFailed} retryable · ${res.unavailable} unavailable.`
+    );
+    setTimeout(() => setActionNotice(null), 7000);
   };
 
   const handleSpeedChange = (preset: 'gentle' | 'balanced' | 'fast') => {
@@ -129,6 +248,24 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           <span>Data Saver detected — fetching gently to conserve bandwidth.</span>
         </div>
       )}
+
+      {snapshot.followerTabActive && (
+        <div
+          className="ios-grouped px-4 py-3 text-xs flex items-center gap-2.5"
+          style={{ borderColor: 'var(--ios-blue)', color: 'var(--ios-secondary-label)' }}
+        >
+          <Activity className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-blue)' }} />
+          <span>Another browser tab is running background downloads to avoid duplicate requests.</span>
+        </div>
+      )}
+
+      <input
+        ref={attachInputRef}
+        type="file"
+        accept="image/*,video/*"
+        className="hidden"
+        onChange={e => void handleManualFilePicked(e)}
+      />
 
       {actionNotice && (
         <div
@@ -219,6 +356,20 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Re-check unavailable</span>
+                      </span>
+                      {snapshot.notAvailable > 0 && (
+                        <span className="font-mono tabular-nums opacity-65">{snapshot.notAvailable}</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void runSmartRetry('timed-out posts', () => mediaPipeline.retryByReason('timeout'))}
                       className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
@@ -247,6 +398,34 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => void runSmartRetry('failed slides', () => mediaPipeline.retryFailedSlides())}
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>Retry missing slides</span>
+                      </span>
+                      {failedSlidePostCount > 0 && (
+                        <span className="font-mono tabular-nums opacity-65">{failedSlidePostCount}</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void runSmartRetry('partial posts', () => mediaPipeline.upgradePartialPosts())}
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Upgrade partial posts</span>
+                      </span>
+                      {snapshot.partialCount > 0 && (
+                        <span className="font-mono tabular-nums opacity-65">{snapshot.partialCount}</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void runSmartRetry('expired links', () => mediaPipeline.refreshExpiredLinks())}
                       className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
@@ -271,6 +450,56 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       {snapshot.suspectedPlaceholderCount > 0 && (
                         <span className="font-mono tabular-nums opacity-65">{snapshot.suspectedPlaceholderCount}</span>
                       )}
+                    </button>
+
+                    <div className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
+                    <div
+                      className="px-3 py-1 text-[11px] font-semibold"
+                      style={{ color: 'var(--ios-tertiary-label)' }}
+                    >
+                      Reels &amp; Health
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void runSmartRetry('all Reels cached', () => mediaPipeline.cacheAllReelVideos())}
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      <span>Cache all Reels</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runSmartRetry('favorite Reels cached', () =>
+                          mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
+                        )
+                      }
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <Heart className="w-3.5 h-3.5" />
+                      <span>Cache favorite Reels</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runSmartRetry('expiring links', () => mediaPipeline.refreshExpiringLinks(4))
+                      }
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Refresh expiring links</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void runHealthAudit()}
+                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <Activity className="w-3.5 h-3.5" />
+                      <span>Audit link health</span>
                     </button>
 
                     <div className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
@@ -311,31 +540,171 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           className="grid grid-cols-4 gap-3 pt-4 border-t"
           style={{ borderColor: 'var(--ios-separator)' }}
         >
-          <div>
+          <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 0 }}>
             <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Queued</div>
             <div className="text-lg font-bold font-mono tabular-nums" style={{ color: 'var(--ios-orange)' }}>
               {snapshot.pending.toLocaleString()}
             </div>
           </div>
-          <div>
+          <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 1 }}>
             <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Fetching</div>
             <div className="text-lg font-bold font-mono tabular-nums" style={{ color: 'var(--ios-blue)' }}>
               {snapshot.downloading.toLocaleString()}
             </div>
           </div>
-          <div>
+          <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 2 }}>
             <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Saved</div>
             <div className="text-lg font-bold font-mono tabular-nums" style={{ color: 'var(--ios-green)' }}>
               {snapshot.cached.toLocaleString()}
             </div>
           </div>
-          <div>
+          <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 3 }}>
             <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Unavailable</div>
             <div className="text-lg font-bold font-mono tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
               {snapshot.notAvailable.toLocaleString()}
             </div>
           </div>
         </div>
+
+        {/* Quick Reel Cache & Link Health Strip */}
+        <div
+          className="flex flex-wrap items-center gap-2 pt-3 border-t"
+          style={{ borderColor: 'var(--ios-separator)' }}
+        >
+          <button
+            type="button"
+            onClick={() => void runSmartRetry('all Reels cached', () => mediaPipeline.cacheAllReelVideos())}
+            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+          >
+            <Film className="w-3.5 h-3.5" />
+            <span>Cache all Reels</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void runSmartRetry('favorite Reels cached', () =>
+                mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
+              )
+            }
+            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+          >
+            <Heart className="w-3.5 h-3.5" />
+            <span>Cache favorites</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void runSmartRetry('expiring links', () => mediaPipeline.refreshExpiringLinks(4))
+            }
+            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>Refresh expiring</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void runHealthAudit()}
+            className="ios-btn-tinted px-3 min-h-[34px] rounded-[9px] text-xs font-semibold flex items-center gap-1.5 ml-auto"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Audit health</span>
+          </button>
+        </div>
+
+        {/* Per-reason breakdown & one-click targeted retries */}
+        {reasonEntries.length > 0 && (
+          <div
+            className="pt-3 border-t space-y-2"
+            style={{ borderColor: 'var(--ios-separator)' }}
+          >
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ios-tertiary-label)' }}>
+              Breakdown by reason (click to retry)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {reasonEntries.map(([reason, count]) => (
+                <button
+                  key={reason}
+                  type="button"
+                  onClick={() =>
+                    void runSmartRetry(
+                      REASON_LABELS[reason] || reason,
+                      () =>
+                        reason === 'oembed_partial'
+                          ? mediaPipeline.upgradePartialPosts()
+                          : mediaPipeline.retryByReason(reason)
+                    )
+                  }
+                  className="px-2.5 min-h-[28px] rounded-[8px] text-[11px] font-medium flex items-center gap-1.5 transition-colors hover:opacity-85"
+                  style={{
+                    backgroundColor: 'var(--ios-fill)',
+                    color: 'var(--ios-label)',
+                  }}
+                >
+                  <span>{REASON_LABELS[reason] || reason}</span>
+                  <span className="font-mono tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
+                    {count}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Live Fetcher Strategy Health */}
+        {fetchHealth && (
+          <div
+            className="pt-3 border-t space-y-2"
+            style={{ borderColor: 'var(--ios-separator)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold" style={{ color: 'var(--ios-tertiary-label)' }}>
+                Live fetcher endpoints
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadFetchHealth()}
+                className="text-[11px] font-medium flex items-center gap-1 hover:opacity-80"
+                style={{ color: 'var(--ios-blue)' }}
+              >
+                <RefreshCw className={`w-3 h-3 ${healthLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+              {Object.entries(fetchHealth.strategyStats || {}).map(([name, stat]) => (
+                <div
+                  key={name}
+                  className="rounded-[8px] px-2.5 py-1.5 flex items-center justify-between gap-1"
+                  style={{ backgroundColor: 'var(--ios-fill)' }}
+                >
+                  <span className="truncate font-mono" style={{ color: 'var(--ios-secondary-label)' }}>
+                    {name}
+                  </span>
+                  <span
+                    className="font-mono tabular-nums font-semibold"
+                    style={{
+                      color:
+                        stat.successRate === null
+                          ? 'var(--ios-tertiary-label)'
+                          : stat.successRate >= 70
+                          ? 'var(--ios-green)'
+                          : stat.successRate >= 40
+                          ? 'var(--ios-orange)'
+                          : 'var(--ios-red)',
+                    }}
+                  >
+                    {stat.successRate === null ? '—' : `${stat.successRate}%`}
+                  </span>
+                </div>
+              ))}
+            </div>
+            {fetchHealth.endpointQueues && (
+              <div className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                Active lanes: embed {fetchHealth.endpointQueues.embed} · oembed {fetchHealth.endpointQueues.oembed} · other {fetchHealth.endpointQueues.other} · cached {fetchHealth.cacheEntries}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Single Copy of Download Rules (no duplicate switches across views) */}
@@ -369,15 +738,37 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
         />
         <IosListRow
           label="Videos & reels"
-          subtitle="Cache full MP4 files when not streaming first"
+          subtitle="Save full MP4 videos automatically when Instagram exposes them"
           trailing={
             <IosSwitch
-              checked={settings.downloadVideos}
-              onChange={next => onUpdateSettings({ downloadVideos: next })}
+              checked={Boolean(settings.downloadVideos && !settings.lazyVideoCaching)}
+              onChange={next =>
+                onUpdateSettings({
+                  downloadVideos: next,
+                  lazyVideoCaching: !next,
+                })
+              }
               ariaLabel="Videos & reels"
             />
           }
         />
+        {thumbOnlyReelCount > 0 && (
+          <IosListRow
+            label="Upgrade cached reels to MP4"
+            subtitle={`${thumbOnlyReelCount} reel${thumbOnlyReelCount === 1 ? '' : 's'} currently have a poster only`}
+            trailing={
+              <button
+                type="button"
+                onClick={() =>
+                  void runSmartRetry('reel videos', () => mediaPipeline.cacheAllReelVideos())
+                }
+                className="ios-btn-secondary px-3 min-h-[32px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+              >
+                Download MP4s
+              </button>
+            }
+          />
+        )}
         <IosListRow
           label="Older saved posts"
           subtitle="Fetch previews for older imported links"
@@ -397,6 +788,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           <IosSegmentedControl
             value={statusFilter}
             onChange={setStatusFilter}
+            compact
             ariaLabel="Preview queue status filter"
             options={[
               { id: 'all', label: 'All' },
@@ -404,10 +796,32 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
               { id: 'pending', label: 'Queued' },
               { id: 'cached', label: 'Saved' },
               { id: 'failed', label: 'Retry' },
+              { id: 'needs_instagram', label: needsInstagramCount > 0 ? `Needs IG (${needsInstagramCount})` : 'Needs IG' },
               { id: 'not_available', label: 'Unavailable' },
             ]}
           />
         </div>
+
+        {(statusFilter === 'not_available' || statusFilter === 'needs_instagram') && filteredJobs.length > 0 && (
+          <div
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-[12px] p-3 text-xs"
+            style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
+          >
+            <span style={{ color: 'var(--ios-secondary-label)' }}>
+              {statusFilter === 'needs_instagram'
+                ? 'Private, age-restricted, login-gated, embed-blocked, or web-unavailable posts. Open in Instagram to view or attach a local cover image/video directly.'
+                : 'Some public posts may have been temporarily blocked or embed-restricted. Re-check bypasses cached results.'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
+              className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap self-start sm:self-auto flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Re-check all</span>
+            </button>
+          </div>
+        )}
 
         {filteredJobs.length === 0 ? (
           <div className="text-center py-8 text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
@@ -415,7 +829,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           </div>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
-            {filteredJobs.map(job => {
+            {filteredJobs.map((job, idx) => {
               const isExpanded = expandedJobId === job.postId;
               const diag = job.diagnostic;
               const statusColor =
@@ -430,11 +844,15 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                   : 'var(--ios-secondary-label)';
 
               return (
-                <div key={job.postId} className="py-2.5 first:pt-1 last:pb-1 text-xs">
+                <div
+                  key={job.postId}
+                  className="py-2.5 first:pt-1 last:pb-1 text-xs animate-stagger-item"
+                  style={{ ['--stagger-i' as string]: Math.min(idx, 10) }}
+                >
                   <button
                     type="button"
                     onClick={() => setExpandedJobId(prev => (prev === job.postId ? null : job.postId))}
-                    className="w-full text-left flex items-center justify-between gap-2 min-h-[36px]"
+                    className="w-full text-left flex items-center justify-between gap-2 min-h-[36px] transition-opacity hover:opacity-85"
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex items-center gap-2 min-w-0">
@@ -506,6 +924,39 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       <div className="col-span-2 sm:col-span-3 break-all">
                         <span style={{ color: 'var(--ios-tertiary-label)' }}>Reason: </span>
                         {diag?.errorReason || job.lastError || 'OK'}
+                      </div>
+                      <div className="col-span-2 sm:col-span-3 pt-1.5 flex flex-wrap items-center gap-2 font-sans">
+                        {job.postUrl && (
+                          <a
+                            href={job.postUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ios-btn-secondary px-2.5 min-h-[30px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open on Instagram</span>
+                          </a>
+                        )}
+                        {onAttachManualMedia && (
+                          <button
+                            type="button"
+                            onClick={() => triggerManualAttach(job.postId)}
+                            className="ios-btn-tinted px-2.5 min-h-[30px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1.5"
+                          >
+                            <Upload className="w-3 h-3" />
+                            <span>Attach Cover / Video</span>
+                          </button>
+                        )}
+                        {(job.isPartialMetadata || job.reasonCode === 'oembed_partial') && (
+                          <button
+                            type="button"
+                            onClick={() => mediaPipeline.requestMetadataUpgrade(job.postId)}
+                            className="ios-btn-secondary px-2.5 min-h-[30px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1.5"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Upgrade full info</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}

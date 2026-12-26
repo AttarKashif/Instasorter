@@ -7,15 +7,32 @@ import { bulkImporter } from '../src/import/bulkImporter';
 import { extractSafeInstagramZip } from '../src/import/archiveValidator';
 import { parseExportText } from '../src/import/parsers';
 import { MediaRetrievalPipeline } from '../src/media/mediaPipeline';
-import { BookmarkSearchIndex } from '../src/search/searchIndex';
+import { BookmarkSearchIndex, parseSearchQueryOperators } from '../src/search/searchIndex';
+import { encodeSyncPayloadGzip, decodeSyncPayloadBytes } from '../src/sync/googleDriveSync';
+import {
+  filterPostsForExport,
+  buildExportLabel,
+  isUnfilteredExport,
+  computeBackupRestorePreview,
+} from '../src/utils/exportLibrary';
+import {
+  matchesAutoRule,
+  applyAutoRulesToPost,
+  applyAutoRulesToLibrary,
+} from '../src/utils/autoRules';
+import { findDuplicatePosts } from '../src/utils/libraryTools';
+import type { AutoTagRule } from '../src/types';
 import {
   isSafeHttpUrl,
   sanitizeText,
   decodeMetaMojibake,
   decodeHtmlEntities,
   canonicalizeInstagramUrl,
+  isInstagramPostUrl,
   extractShortcode,
+  getPostDisplayUrl,
   isPlaceholderInstagramMediaUrl,
+  isVideoMediaUrl,
 } from '../src/utils/instagram';
 import {
   extractCdnExpiryMs,
@@ -26,10 +43,16 @@ import {
   extractInstagramUrlsFromText,
   inspectMediaMagicBytes,
   isLoginOrChallengePath,
+  shortcodeToMediaId,
+  stripJsonSecurityPrefix,
+  isSoftRateLimitMessage,
+  decodeBasicHtmlEntities,
 } from '../shared/instagramConfig';
 import {
   extractJsonLdPost,
   parseEmbedHtml,
+  parseGraphQlPostPayload,
+  extractAnonTokensFromHtml,
   dedupeSlides,
   getCachedPost,
   setCachedPost,
@@ -37,11 +60,24 @@ import {
   isPolarisShellHtml,
   isEmbedBrokenHtml,
   isPlaceholderMediaUrl,
+  parseGeoblockPayload,
+  parseOEmbedPayload,
+  mergePostPayloads,
   validateAllowedUrl,
 } from '../server';
 import { getFriendlyMediaStatusLabel, getFriendlyMediaError } from '../src/utils/mediaStatus';
 import { extractHighlightTerms, splitHighlightedText, hasHiddenCaptionMatch } from '../src/utils/highlightText';
 import { MediaJob, Post } from '../src/types';
+import {
+  createOAuthState,
+  consumeOAuthState,
+  sanitizeInstagramAuthCode,
+  saveInstagramSession,
+  getInstagramSession,
+  deleteInstagramSession,
+  renderOAuthCallbackHtml,
+  isAllowedRequestOrigin,
+} from '../server/instagramOAuth';
 
 function makeSyntheticMetaJsonBytes(count: number, duplicateCount = 0): Uint8Array {
   const items: any[] = [];
@@ -320,8 +356,11 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       });
     }) as typeof fetch;
 
+    const pipeline = new MediaRetrievalPipeline({
+      rateLimitCooldownMs: 80,
+      retryBackoffMs: [80, 160, 320, 640],
+    });
     try {
-      const pipeline = new MediaRetrievalPipeline({ rateLimitCooldownMs: 80 });
       pipeline.updateSettings({ concurrencyLimit: 2, batchDelayMs: 10 });
 
       const jobs: MediaJob[] = posts.map(p => ({
@@ -339,7 +378,7 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       }));
 
       await pipeline.enqueueJobs(jobs);
-      await new Promise(resolve => setTimeout(resolve, 1800));
+      await new Promise(resolve => setTimeout(resolve, 1200));
 
       const snap = pipeline.getSnapshot();
       assert.ok(maxObservedInFlight <= 2);
@@ -347,6 +386,7 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       assert.equal(snap.notAvailable, 1);
       assert.equal(permAttempts, 1);
     } finally {
+      pipeline.pause();
       globalThis.fetch = originalFetch;
     }
   });
@@ -497,8 +537,11 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       return new Response('Not found', { status: 404 });
     }) as typeof fetch;
 
+    const pipeline = new MediaRetrievalPipeline({
+      rateLimitCooldownMs: 80,
+      retryBackoffMs: [80, 160, 320, 640],
+    });
     try {
-      const pipeline = new MediaRetrievalPipeline({ rateLimitCooldownMs: 80 });
       pipeline.updateSettings({ concurrencyLimit: 1, batchDelayMs: 10 });
 
       let emittedEvent: any = null;
@@ -507,7 +550,7 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       });
 
       pipeline.enqueuePost(post, 1);
-      await new Promise(resolve => setTimeout(resolve, 1600));
+      await new Promise(resolve => setTimeout(resolve, 900));
       unsub();
 
       assert.equal(fetchPostCalls, 2);
@@ -525,6 +568,7 @@ describe('InstaSorter Architecture & Scale Validation', () => {
       assert.ok(stored.tags.includes('architecture'));
       assert.ok(!stored.tags.includes('imported'));
     } finally {
+      pipeline.pause();
       globalThis.fetch = originalFetch;
     }
   });
@@ -1658,6 +1702,1167 @@ describe('InstaSorter Architecture & Scale Validation', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('converts Instagram shortcodes to 64-bit numeric media IDs and strips XSSI prefixes cleanly', () => {
+    assert.equal(shortcodeToMediaId('B'), '1');
+    assert.equal(shortcodeToMediaId('Cz_1aBc'), (() => {
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      let id = 0n;
+      for (const ch of 'Cz_1aBc') id = id * 64n + BigInt(alphabet.indexOf(ch));
+      return id.toString(10);
+    })());
+    assert.equal(shortcodeToMediaId(''), null);
+    assert.equal(shortcodeToMediaId('../etc/passwd'), null);
+
+    assert.equal(stripJsonSecurityPrefix('for (;;);{"data":{}}'), '{"data":{}}');
+    assert.equal(stripJsonSecurityPrefix('while(1); {"ok":true}'), '{"ok":true}');
+    assert.equal(isSoftRateLimitMessage('Please wait a few minutes before you try again.'), true);
+    assert.equal(isSoftRateLimitMessage('feedback_required'), true);
+    assert.equal(isSoftRateLimitMessage('Normal error'), false);
+    assert.equal(decodeBasicHtmlEntities('a\\u003Db\\u0026c\\u003Ctag\\u003E'), 'a=b&c<tag>');
+  });
+
+  it('parses GraphQL xdt_shortcode_media and web_info carousel payloads with for(;;); prefix and detects soft rate limits', () => {
+    const gqlResponse = `for (;;);${JSON.stringify({
+      data: {
+        xdt_shortcode_media: {
+          __typename: 'GraphSidecar',
+          dimensions: { width: 1080, height: 1350 },
+          owner: { username: 'design_archive', full_name: 'Design Archive' },
+          edge_media_to_caption: { edges: [{ node: { text: 'Brutalist grid study #architecture' } }] },
+          taken_at_timestamp: 1710000000,
+          edge_sidecar_to_children: {
+            edges: [
+              { node: { display_url: 'https://scontent.cdninstagram.com/gql_slide_1.jpg', dimensions: { width: 1080, height: 1350 } } },
+              { node: { display_url: 'https://scontent.cdninstagram.com/gql_slide_2.jpg', dimensions: { width: 1080, height: 1350 } } },
+            ],
+          },
+        },
+      },
+    })}`;
+    const parsedGql = parseGraphQlPostPayload(
+      gqlResponse,
+      'GQL123',
+      'https://www.instagram.com/p/GQL123/',
+      false,
+      'graphql'
+    );
+    assert.ok(parsedGql && parsedGql.success);
+    assert.equal(parsedGql.mediaType, 'carousel');
+    assert.equal(parsedGql.slides?.length, 2);
+    assert.equal(parsedGql.authorName, 'design_archive');
+    assert.equal(parsedGql.authorFullName, 'Design Archive');
+    assert.equal(parsedGql.width, 1080);
+    assert.equal(parsedGql.height, 1350);
+    assert.equal(parsedGql.sourceStrategy, 'graphql');
+
+    const webInfoResponse = JSON.stringify({
+      data: {
+        xdt_api__v1__media__shortcode__web_info: {
+          items: [
+            {
+              media_type: 2,
+              user: { username: 'motion_lab' },
+              caption: { text: 'Spring animation demo' },
+              image_versions2: { candidates: [{ url: 'https://scontent.cdninstagram.com/poster_1.jpg', width: 720, height: 1280 }] },
+              video_versions: [{ url: 'https://scontent.cdninstagram.com/reel_1.mp4', width: 720, height: 1280 }],
+            },
+          ],
+        },
+      },
+    });
+    const parsedInfo = parseGraphQlPostPayload(
+      webInfoResponse,
+      'WEBINFO1',
+      'https://www.instagram.com/reel/WEBINFO1/',
+      true,
+      'media-info'
+    );
+    assert.ok(parsedInfo && parsedInfo.success);
+    assert.equal(parsedInfo.mediaType, 'video');
+    assert.equal(parsedInfo.authorName, 'motion_lab');
+    assert.equal(parsedInfo.thumbnailUrl, 'https://scontent.cdninstagram.com/poster_1.jpg');
+    assert.equal(parsedInfo.mediaUrl, 'https://scontent.cdninstagram.com/reel_1.mp4');
+
+    const softRateLimit = parseGraphQlPostPayload(
+      'for (;;);{"message":"Please wait a few minutes before you try again.","status":"fail"}',
+      'RL123',
+      'https://www.instagram.com/p/RL123/',
+      false
+    );
+    assert.ok(softRateLimit && !softRateLimit.success);
+    assert.equal(softRateLimit.statusType, 'rate_limited');
+  });
+
+  it('extracts anonymous LSD/CSRF tokens from HTML and aliases cache entries by shortcode across /p/ and /reel/', () => {
+    const html = `<script>["LSD",[],{"token":"AVp12345_test"},323]; var c={"csrf_token":"csrfTokenExample99"};</script>`;
+    const tokens = extractAnonTokensFromHtml(html);
+    assert.equal(tokens.lsdToken, 'AVp12345_test');
+    assert.equal(tokens.csrfToken, 'csrfTokenExample99');
+
+    clearPostMetadataCache();
+    setCachedPost('https://www.instagram.com/p/ALIAS99/', {
+      success: true,
+      statusType: 'ok',
+      shortcode: 'ALIAS99',
+      canonicalUrl: 'https://www.instagram.com/p/ALIAS99/',
+      thumbnailUrl: 'https://scontent.cdninstagram.com/alias99.jpg',
+      mediaUrl: 'https://scontent.cdninstagram.com/alias99.jpg',
+      mediaType: 'image',
+    });
+    const reelHit = getCachedPost('https://www.instagram.com/reel/ALIAS99/', 'ALIAS99');
+    assert.ok(reelHit && reelHit.success);
+    assert.equal(reelHit.shortcode, 'ALIAS99');
+  });
+
+  it('preserves opaque /share/reel/ links, prefers poster thumbnails for Reels, and unblocks priority-3 Reel jobs', async () => {
+    const shareReel = canonicalizeInstagramUrl('https://www.instagram.com/share/reel/BAxyz123456/?utm_source=ig');
+    assert.equal(shareReel.canonicalUrl, 'https://www.instagram.com/share/reel/BAxyz123456/');
+    assert.equal(shareReel.isReel, true);
+
+    assert.equal(isVideoMediaUrl('https://scontent.cdninstagram.com/v/reel.mp4?oh=1'), true);
+    assert.equal(isVideoMediaUrl('https://scontent.cdninstagram.com/v/poster.jpg?oh=1'), false);
+
+    const now = Date.now();
+    const reelPost: Post = {
+      id: 'bm_REEL_FIX_1',
+      instagramPostId: 'REEL_FIX_1',
+      canonicalUrl: 'https://www.instagram.com/reel/REEL_FIX_1/',
+      postUrl: 'https://www.instagram.com/reel/REEL_FIX_1/',
+      shortcode: 'REEL_FIX_1',
+      mediaType: 'video',
+      isReel: true,
+      thumbnailUrl: 'https://scontent.cdninstagram.com/v/reel_poster.jpg?oh=1',
+      mediaUrl: 'https://scontent.cdninstagram.com/v/reel_video.mp4?oh=1',
+      creatorUsername: 'reel_creator',
+      caption: 'Reel test',
+      tags: [],
+      collectionIds: [],
+      mediaRefs: [],
+      createdAt: now,
+      importedAt: now,
+      lastAccessedAt: now,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'pending',
+    };
+    assert.equal(
+      getPostDisplayUrl(reelPost),
+      'https://scontent.cdninstagram.com/v/reel_poster.jpg?oh=1'
+    );
+
+    await localDb.putBookmark(reelPost);
+    await localDb.putMediaJob({
+      postId: reelPost.id,
+      shortcode: reelPost.shortcode,
+      postUrl: reelPost.postUrl,
+      candidateUrls: [],
+      mediaType: 'video',
+      priority: 3,
+      status: 'pending',
+      retryCount: 0,
+      nextRetryAt: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const pipeline = new MediaRetrievalPipeline();
+    pipeline.pause();
+    await pipeline.init([reelPost]);
+    const upgradedJob = (await localDb.getAllMediaJobs()).find(j => j.postId === reelPost.id);
+    assert.ok(upgradedJob);
+    assert.equal(upgradedJob.priority, 1);
+
+    const newReelPost: Post = {
+      ...reelPost,
+      id: 'bm_REEL_FIX_2',
+      instagramPostId: 'REEL_FIX_2',
+      shortcode: 'REEL_FIX_2',
+      canonicalUrl: 'https://www.instagram.com/reel/REEL_FIX_2/',
+      postUrl: 'https://www.instagram.com/reel/REEL_FIX_2/',
+    };
+    pipeline.enqueuePost(newReelPost);
+    await new Promise(r => setTimeout(r, 20));
+    const newJob = (await localDb.getAllMediaJobs()).find(j => j.postId === newReelPost.id);
+    assert.ok(newJob);
+    assert.equal(newJob.priority, 1);
+  });
+
+  it('parses Meta exported collections array (Name/Type/Privacy/Update time/dict) and merges collections onto existing posts', async () => {
+    const existingPost: Post = {
+      id: 'bm_COL_EXIST',
+      instagramPostId: 'COL_EXIST',
+      canonicalUrl: 'https://www.instagram.com/p/COL_EXIST/',
+      postUrl: 'https://www.instagram.com/p/COL_EXIST/',
+      shortcode: 'COL_EXIST',
+      mediaType: 'image',
+      creatorUsername: 'arch_daily',
+      caption: 'Already saved post',
+      tags: [],
+      collectionIds: [],
+      mediaRefs: [],
+      createdAt: 1759577272000,
+      importedAt: 1759577272000,
+      lastAccessedAt: 1759577272000,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'pending',
+    };
+    await localDb.putBookmark(existingPost);
+
+    const collectionExportJson = JSON.stringify([
+      {
+        timestamp: 1759577272,
+        media: [],
+        label_values: [
+          { label: 'Name', value: 'Saved Favorites' },
+          { label: 'Type', value: 'Default' },
+          { label: 'Privacy', value: 'Private' },
+          { label: 'Update time', timestamp_value: 1760038303 },
+          {
+            dict: [
+              {
+                dict: [
+                  { label: 'URL', value: 'https://www.instagram.com/p/COL_EXIST/' },
+                  { label: 'Post Owner', value: 'arch_daily' },
+                ],
+                title: '',
+              },
+              {
+                dict: [
+                  { label: 'URL', value: 'https://www.instagram.com/reel/COL_NEW1/' },
+                  { label: 'Post Owner', value: 'motion_lab' },
+                ],
+                title: '',
+              },
+            ],
+            title: '',
+          },
+        ],
+      },
+    ]);
+
+    const parsed = parseExportText(collectionExportJson, 'saved_collections.json');
+    assert.equal(parsed.errors.length, 0);
+    assert.equal(parsed.discoveredCollections.length, 1);
+    assert.equal(parsed.discoveredCollections[0].name, 'Saved Favorites');
+    assert.equal(parsed.discoveredCollections[0].createdAt, 1760038303 * 1000);
+    assert.equal(parsed.candidates.length, 2);
+    assert.deepEqual(parsed.candidates[0].collectionNames, ['Saved Favorites']);
+    assert.deepEqual(parsed.candidates[1].collectionNames, ['Saved Favorites']);
+
+    const res = await bulkImporter.importRawBytes(
+      'saved_collections.json',
+      strToU8(collectionExportJson)
+    );
+    assert.equal(res.createdCollections.length, 1);
+    const colId = res.createdCollections[0].id;
+    assert.equal(res.createdPosts.length, 1);
+    assert.deepEqual(res.createdPosts[0].collectionIds, [colId]);
+    assert.equal(res.updatedPosts.length, 1);
+    assert.equal(res.updatedPosts[0].id, 'bm_COL_EXIST');
+    assert.deepEqual(res.updatedPosts[0].collectionIds, [colId]);
+
+    const storedExisting = (await localDb.getAllBookmarks()).find(p => p.id === 'bm_COL_EXIST')!;
+    assert.deepEqual(storedExisting.collectionIds, [colId]);
+  });
+
+  it('filters exported posts accurately by media type, fetch status, workflow status, collection, and favorites', () => {
+    const base: Post = {
+      id: 'p1',
+      instagramPostId: 'P1',
+      canonicalUrl: 'https://www.instagram.com/p/P1/',
+      postUrl: 'https://www.instagram.com/p/P1/',
+      shortcode: 'P1',
+      mediaType: 'image',
+      creatorUsername: 'u1',
+      caption: '',
+      tags: [],
+      collectionIds: ['c1'],
+      mediaRefs: [],
+      createdAt: 1,
+      importedAt: 1,
+      lastAccessedAt: 1,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'cached',
+    };
+    const posts: Post[] = [
+      { ...base, id: 'img_cached', mediaType: 'image', mediaStatus: 'cached', isFavorite: true },
+      { ...base, id: 'reel_unavail', mediaType: 'video', isReel: true, mediaStatus: 'not_available', collectionIds: ['c2'] },
+      { ...base, id: 'car_pending', mediaType: 'carousel', mediaStatus: 'downloading', actionStatus: 'to_try' },
+      { ...base, id: 'reel_failed', mediaType: 'video', isReel: true, mediaStatus: 'failed' },
+    ];
+
+    assert.equal(
+      isUnfilteredExport({ mediaTypes: [], mediaStatuses: [] }),
+      true
+    );
+    assert.deepEqual(
+      filterPostsForExport(posts, { mediaTypes: ['video'], mediaStatuses: ['not_available'] }).map(p => p.id),
+      ['reel_unavail']
+    );
+    assert.deepEqual(
+      filterPostsForExport(posts, { mediaTypes: [], mediaStatuses: ['pending'] }).map(p => p.id),
+      ['car_pending']
+    );
+    assert.deepEqual(
+      filterPostsForExport(posts, { mediaTypes: [], mediaStatuses: [], favoritesOnly: true }).map(p => p.id),
+      ['img_cached']
+    );
+    assert.deepEqual(
+      filterPostsForExport(posts, { mediaTypes: [], mediaStatuses: [], collectionId: 'c2' }).map(p => p.id),
+      ['reel_unavail']
+    );
+    assert.equal(
+      buildExportLabel({ mediaTypes: ['video'], mediaStatuses: ['not_available'] }),
+      'reels_not_available'
+    );
+  });
+
+  it('self-heals misclassified unavailable jobs and treats proxy download failures on public posts as transient', async () => {
+    const now = Date.now();
+    const post: Post = {
+      id: 'bm_HEAL_1',
+      instagramPostId: 'HEAL_1',
+      canonicalUrl: 'https://www.instagram.com/p/HEAL_1/',
+      postUrl: 'https://www.instagram.com/p/HEAL_1/',
+      shortcode: 'HEAL_1',
+      mediaType: 'image',
+      creatorUsername: 'pub_user',
+      caption: '',
+      tags: [],
+      collectionIds: [],
+      mediaRefs: [],
+      createdAt: now,
+      importedAt: now,
+      lastAccessedAt: now,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'not_available',
+    };
+    await localDb.putBookmark(post);
+    await localDb.putMediaJob({
+      postId: post.id,
+      shortcode: post.shortcode,
+      postUrl: post.postUrl,
+      candidateUrls: [],
+      mediaType: 'image',
+      priority: 1,
+      status: 'not_available',
+      permanentFailure: true,
+      reasonCode: 'not_found',
+      diagnostic: {
+        statusType: 'ok',
+        reasonCode: 'ok',
+        elapsedMs: 120,
+        fetchedAt: now,
+      },
+      retryCount: 0,
+      nextRetryAt: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const pipeline = new MediaRetrievalPipeline();
+    pipeline.pause();
+    await pipeline.init([post]);
+    const healed = (await localDb.getAllMediaJobs()).find(j => j.postId === post.id);
+    assert.ok(healed);
+    assert.equal(healed.status, 'pending');
+    assert.equal(healed.permanentFailure, false);
+
+    // Also verify retryUnavailable() re-queues private_or_login jobs
+    healed.status = 'not_available';
+    healed.permanentFailure = true;
+    healed.reasonCode = 'private_or_login';
+    healed.diagnostic = {
+      statusType: 'private_or_login',
+      reasonCode: 'private_or_login',
+      elapsedMs: 120,
+      fetchedAt: now,
+    };
+    await localDb.putMediaJob(healed);
+    const pipeline2 = new MediaRetrievalPipeline();
+    pipeline2.pause();
+    await pipeline2.init([post]);
+    const requeued = await pipeline2.retryUnavailable();
+    assert.equal(requeued, 1);
+    pipeline2.pause();
+    const afterRetry = (await localDb.getAllMediaJobs()).find(j => j.postId === post.id);
+    assert.equal(afterRetry?.status, 'pending');
+  });
+
+  it('treats maxCacheBytes <= 0 as Unlimited and preserves all unpinned media blobs without eviction', async () => {
+    const now = Date.now();
+    const imgBlob = new Blob([new Uint8Array(600).fill(5)], { type: 'image/jpeg' });
+    const vidBlob = new Blob([new Uint8Array(1200).fill(6)], { type: 'video/mp4' });
+
+    await localDb.putMediaBlob(
+      {
+        postId: 'unlim_img',
+        blob: imgBlob,
+        mimeType: 'image/jpeg',
+        mediaKind: 'image',
+        byteSize: 600,
+        lastAccessedAt: now - 5000,
+        createdAt: now - 5000,
+        pinned: false,
+      },
+      0
+    );
+    await localDb.putMediaBlob(
+      {
+        postId: 'unlim_vid',
+        blob: vidBlob,
+        mimeType: 'video/mp4',
+        mediaKind: 'video',
+        byteSize: 1200,
+        lastAccessedAt: now,
+        createdAt: now,
+        pinned: false,
+      },
+      0
+    );
+
+    const resZero = await localDb.enforceCacheLimit(0);
+    assert.equal(resZero.evictedCount, 0);
+    assert.equal(resZero.evictedBytes, 0);
+
+    const resNeg = await localDb.enforceCacheLimit(-100);
+    assert.equal(resNeg.evictedCount, 0);
+
+    assert.notEqual(await localDb.getMediaBlob('unlim_img'), null);
+    assert.notEqual(await localDb.getMediaBlob('unlim_vid'), null);
+  });
+
+  it('autoRules matches creator/keywords and tags or files posts retroactively', () => {
+    const rule: AutoTagRule = {
+      id: 'r1',
+      name: 'Coffee spots',
+      enabled: true,
+      keywords: 'espresso, latte',
+      creatorMatch: '',
+      addTags: ['coffee', '#cafe'],
+      addCollectionId: 'col_coffee',
+    };
+    const disabledRule: AutoTagRule = {
+      id: 'r2',
+      name: 'Disabled',
+      enabled: false,
+      keywords: 'espresso',
+      addTags: ['skip'],
+    };
+    const post: Post = {
+      id: 'ar1',
+      instagramPostId: 'ar1',
+      canonicalUrl: 'https://www.instagram.com/p/AR1/',
+      postUrl: 'https://www.instagram.com/p/AR1/',
+      shortcode: 'AR1',
+      mediaType: 'image',
+      creatorUsername: 'barista_daily',
+      caption: 'Best morning espresso in town',
+      tags: ['morning'],
+      collectionIds: [],
+      createdAt: 1000,
+      importedAt: 1000,
+      lastAccessedAt: 1000,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'pending',
+      thumbnailStatus: 'queued',
+    };
+    const nonMatching: Post = { ...post, id: 'ar2', shortcode: 'AR2', caption: 'Hiking trail' };
+
+    assert.equal(matchesAutoRule(post, rule), true);
+    assert.equal(matchesAutoRule(post, disabledRule), false);
+    assert.equal(matchesAutoRule(nonMatching, rule), false);
+
+    const applied = applyAutoRulesToPost(post, [rule, disabledRule]);
+    assert.equal(applied.changed, true);
+    assert.ok(applied.updated.tags.includes('coffee'));
+    assert.ok(applied.updated.tags.includes('cafe'));
+    assert.ok(!applied.updated.tags.includes('skip'));
+    assert.ok(applied.updated.collectionIds.includes('col_coffee'));
+
+    const batch = applyAutoRulesToLibrary([post, nonMatching], [rule]);
+    assert.equal(batch.modifiedCount, 1);
+  });
+
+  it('findDuplicatePosts detects reposts sharing identical contentHash across distinct shortcodes', () => {
+    const p1: Post = {
+      id: 'dup_a',
+      instagramPostId: 'AAA111',
+      canonicalUrl: 'https://www.instagram.com/p/AAA111/',
+      postUrl: 'https://www.instagram.com/p/AAA111/',
+      shortcode: 'AAA111',
+      mediaType: 'image',
+      creatorUsername: 'creator1',
+      caption: 'Original',
+      tags: [],
+      collectionIds: [],
+      contentHash: 'sha256_same_media_hash',
+      createdAt: 1000,
+      importedAt: 1000,
+      lastAccessedAt: 1000,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'cached',
+      thumbnailStatus: 'loaded',
+    };
+    const p2: Post = {
+      ...p1,
+      id: 'dup_b',
+      instagramPostId: 'BBB222',
+      canonicalUrl: 'https://www.instagram.com/p/BBB222/',
+      postUrl: 'https://www.instagram.com/p/BBB222/',
+      shortcode: 'BBB222',
+      creatorUsername: 'reposter',
+    };
+    const unique: Post = {
+      ...p1,
+      id: 'uniq_c',
+      instagramPostId: 'CCC333',
+      canonicalUrl: 'https://www.instagram.com/p/CCC333/',
+      postUrl: 'https://www.instagram.com/p/CCC333/',
+      shortcode: 'CCC333',
+      contentHash: 'sha256_other_hash',
+    };
+    const groups = findDuplicatePosts([p1, p2, unique]);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].posts.length, 2);
+    assert.equal(groups[0].reason, 'content');
+  });
+
+  it('computeBackupRestorePreview detects note, tag, and favorite conflicts', () => {
+    const local: Post = {
+      id: 'cf1',
+      instagramPostId: 'CF1',
+      canonicalUrl: 'https://www.instagram.com/p/CF1/',
+      postUrl: 'https://www.instagram.com/p/CF1/',
+      shortcode: 'CF1',
+      mediaType: 'image',
+      creatorUsername: 'alice',
+      caption: 'Hello',
+      notes: 'Local note',
+      tags: ['local'],
+      collectionIds: [],
+      isFavorite: false,
+      createdAt: 1000,
+      importedAt: 1000,
+      lastAccessedAt: 1000,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'cached',
+      thumbnailStatus: 'loaded',
+    };
+    const incoming: Post = {
+      ...local,
+      notes: 'Cloud note',
+      tags: ['cloud'],
+      isFavorite: true,
+    };
+    const preview = computeBackupRestorePreview(
+      {
+        version: 2,
+        posts: [incoming],
+        collections: [],
+        autoRules: [{ id: 'r1', name: 'Rule', enabled: true, keywords: 'hi', addTags: ['t'] }],
+      },
+      [local],
+      []
+    );
+    assert.equal(preview.duplicatePostsCount, 1);
+    assert.equal(preview.conflicts.length, 1);
+    assert.equal(preview.conflicts[0].localNotes, 'Local note');
+    assert.equal(preview.conflicts[0].incomingNotes, 'Cloud note');
+    assert.equal(preview.autoRulesInFile, 1);
+  });
+
+  it('localDb persists autoRules and returns bounded recent bookmarks', async () => {
+    const rules: AutoTagRule[] = [
+      { id: 'save1', name: 'Design', enabled: true, keywords: 'ui', addTags: ['design'] },
+    ];
+    await localDb.saveAutoRules(rules);
+    const loadedRules = await localDb.getAutoRules();
+    assert.equal(loadedRules.length, 1);
+    assert.equal(loadedRules[0].name, 'Design');
+
+    const batch: Post[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `rec_${i}`,
+      instagramPostId: `REC${i}`,
+      canonicalUrl: `https://www.instagram.com/p/REC${i}/`,
+      postUrl: `https://www.instagram.com/p/REC${i}/`,
+      shortcode: `REC${i}`,
+      mediaType: 'image',
+      creatorUsername: 'tester',
+      caption: `Item ${i}`,
+      tags: [],
+      collectionIds: [],
+      createdAt: 1000 + i * 100,
+      importedAt: 1000 + i * 100,
+      lastAccessedAt: 1000 + i * 100,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'pending',
+      thumbnailStatus: 'queued',
+    }));
+    await localDb.bulkPutBookmarks(batch);
+    const recent = await localDb.getRecentBookmarks(2);
+    assert.equal(recent.length, 2);
+  });
+
+  it('parseSearchQueryOperators and searchIndex.query support structured operators', () => {
+    const parsed = parseSearchQueryOperators(
+      'type:reel is:fav has:notes @DesignStudio #minimal after:2025-01-01 before:2025-12-31 lighting tips'
+    );
+    assert.equal(parsed.mediaType, 'video');
+    assert.equal(parsed.favoritesOnly, true);
+    assert.equal(parsed.hasNotesOnly, true);
+    assert.equal(parsed.author, 'designstudio');
+    assert.equal(parsed.tag, 'minimal');
+    assert.equal(parsed.dateFrom, '2025-01-01');
+    assert.equal(parsed.dateTo, '2025-12-31');
+    assert.equal(parsed.freeText, 'lighting tips');
+
+    const posts: Post[] = [
+      {
+        id: 'op_1',
+        instagramPostId: 'OP1',
+        canonicalUrl: 'https://www.instagram.com/reel/OP1/',
+        postUrl: 'https://www.instagram.com/reel/OP1/',
+        shortcode: 'OP1',
+        mediaType: 'video',
+        isReel: true,
+        creatorUsername: 'designstudio',
+        caption: 'Warm lighting tips for desks',
+        notes: 'Try this setup',
+        tags: ['minimal'],
+        collectionIds: [],
+        isFavorite: true,
+        createdAt: Date.UTC(2025, 5, 15),
+        importedAt: Date.UTC(2025, 5, 15),
+        lastAccessedAt: Date.UTC(2025, 5, 15),
+        bookmarkStatus: 'imported',
+        mediaStatus: 'cached',
+        thumbnailStatus: 'loaded',
+      },
+      {
+        id: 'op_2',
+        instagramPostId: 'OP2',
+        canonicalUrl: 'https://www.instagram.com/p/OP2/',
+        postUrl: 'https://www.instagram.com/p/OP2/',
+        shortcode: 'OP2',
+        mediaType: 'image',
+        creatorUsername: 'otheruser',
+        caption: 'Unrelated photo',
+        tags: ['travel'],
+        collectionIds: ['col_1'],
+        isFavorite: false,
+        createdAt: Date.UTC(2024, 1, 10),
+        importedAt: Date.UTC(2024, 1, 10),
+        lastAccessedAt: Date.UTC(2024, 1, 10),
+        bookmarkStatus: 'imported',
+        mediaStatus: 'pending',
+        thumbnailStatus: 'queued',
+      },
+    ];
+    const index = new BookmarkSearchIndex();
+    index.rebuild(posts, []);
+    const matched = index.query({ query: 'type:reel is:fav has:notes @designstudio #minimal lighting' });
+    assert.deepEqual(matched.map(p => p.id), ['op_1']);
+
+    const uncollected = index.query({ query: 'is:uncollected is:offline' });
+    assert.deepEqual(uncollected.map(p => p.id), ['op_1']);
+  });
+
+  it('encodeSyncPayloadGzip compresses JSON and decodeSyncPayloadBytes handles gzip & legacy plain JSON', () => {
+    const sample = JSON.stringify({
+      version: 2,
+      posts: Array.from({ length: 40 }, (_, i) => ({
+        id: `sync_${i}`,
+        caption: 'Repeated caption payload for compression test',
+      })),
+    });
+    const rawBytes = strToU8(sample);
+    const gzBytes = encodeSyncPayloadGzip(sample);
+    // Verify gzip magic header bytes
+    assert.equal(gzBytes[0], 0x1f);
+    assert.equal(gzBytes[1], 0x8b);
+    assert.ok(gzBytes.byteLength < rawBytes.byteLength);
+    // Round-trip gzip
+    assert.equal(decodeSyncPayloadBytes(gzBytes), sample);
+    // Backward-compat legacy plain UTF-8 JSON
+    assert.equal(decodeSyncPayloadBytes(rawBytes), sample);
+  });
+
+  it('localDb safety snapshot survives deleteAllData and round-trips compressed JSON', async () => {
+    const snapshotJson = JSON.stringify({
+      version: 2,
+      posts: [{ id: 'snap_1', caption: 'Recoverable bookmark' }],
+      collections: [],
+    });
+    await localDb.saveSafetySnapshot('resetting library', snapshotJson, 1);
+    await localDb.deleteAllData();
+
+    const meta = await localDb.getSafetySnapshotMeta();
+    assert.ok(meta !== null);
+    assert.equal(meta.reason, 'resetting library');
+    assert.equal(meta.postCount, 1);
+    assert.ok(meta.byteSize > 0);
+
+    const restored = await localDb.getSafetySnapshotJson();
+    assert.equal(restored, snapshotJson);
+  });
+
+  it('parseOEmbedPayload extracts public metadata, detects deleted posts, and transient errors are not cached', async () => {
+    const okJson = JSON.stringify({
+      version: '1.0',
+      title: 'Studio study #lighting',
+      author_name: 'design_lab',
+      author_url: 'https://www.instagram.com/design_lab/',
+      thumbnail_url: 'https://scontent.cdninstagram.com/v/t51/oembed_test.jpg?oh=1&oe=2',
+      thumbnail_width: 640,
+      thumbnail_height: 800,
+    });
+    const parsedOk = parseOEmbedPayload(okJson, 'OE1', 'https://www.instagram.com/p/OE1/', false);
+    assert.ok(parsedOk);
+    assert.equal(parsedOk.success, true);
+    assert.equal(parsedOk.statusType, 'ok');
+    assert.equal(parsedOk.sourceStrategy, 'oembed');
+    assert.equal(parsedOk.authorName, 'design_lab');
+    assert.equal(parsedOk.width, 640);
+    assert.equal(parsedOk.height, 800);
+
+    const parsed404 = parseOEmbedPayload(
+      JSON.stringify({ message: 'No Media Match', status: 'fail' }),
+      'OE404',
+      'https://www.instagram.com/p/OE404/',
+      false
+    );
+    assert.equal(parsed404?.statusType, 'not_found');
+
+    const parsedRl = parseOEmbedPayload(
+      JSON.stringify({ message: 'Please wait a few minutes before you try again.', status: 'fail' }),
+      'OERL',
+      'https://www.instagram.com/p/OERL/',
+      false
+    );
+    assert.equal(parsedRl?.statusType, 'rate_limited');
+
+    // Transient results must never be persisted to the server metadata cache
+    clearPostMetadataCache();
+    setCachedPost('https://www.instagram.com/p/TRANS1/', {
+      success: false,
+      statusType: 'transient',
+      shortcode: 'TRANS1',
+      canonicalUrl: 'https://www.instagram.com/p/TRANS1/',
+      message: 'Timed out',
+    });
+    assert.equal(getCachedPost('https://www.instagram.com/p/TRANS1/', 'TRANS1'), null);
+
+    // Self-heal non-404 unavailable jobs while keeping confirmed 404 jobs as not_available
+    const now = Date.now();
+    await localDb.putMediaJob({
+      postId: 'heal_non404',
+      shortcode: 'HN1',
+      postUrl: 'https://www.instagram.com/p/HN1/',
+      candidateUrls: [],
+      mediaType: 'image',
+      priority: 1,
+      status: 'not_available',
+      permanentFailure: true,
+      reasonCode: 'private_or_login',
+      diagnostic: { statusType: 'private_or_login', reasonCode: 'private_or_login', httpStatus: 200, fetchedAt: now },
+      retryCount: 0,
+      nextRetryAt: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await localDb.putMediaJob({
+      postId: 'keep_404',
+      shortcode: 'K404',
+      postUrl: 'https://www.instagram.com/p/K404/',
+      candidateUrls: [],
+      mediaType: 'image',
+      priority: 1,
+      status: 'not_available',
+      permanentFailure: true,
+      reasonCode: 'not_found',
+      diagnostic: { statusType: 'not_found', reasonCode: 'not_found', httpStatus: 404, fetchedAt: now },
+      retryCount: 0,
+      nextRetryAt: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await localDb.setSettingFlag('self_heal_unavailable_v2', false);
+    const p = new MediaRetrievalPipeline();
+    p.pause();
+    await p.init();
+    const list = p.getJobsList();
+    assert.equal(list.find(j => j.postId === 'heal_non404')?.status, 'pending');
+    assert.equal(list.find(j => j.postId === 'keep_404')?.status, 'not_available');
+  });
+
+  it('evicts cached posts whose oe= CDN URL expires within the 120s safety buffer', () => {
+    clearPostMetadataCache();
+    const soonSec = Math.floor((Date.now() + 60_000) / 1000); // expires in 60s (< 120s buffer)
+    const freshSec = Math.floor((Date.now() + 3600_000) / 1000); // expires in 1h
+
+    setCachedPost('https://www.instagram.com/p/EXP_SOON/', {
+      success: true,
+      statusType: 'ok',
+      shortcode: 'EXP_SOON',
+      canonicalUrl: 'https://www.instagram.com/p/EXP_SOON/',
+      mediaUrl: `https://scontent.cdninstagram.com/v/t51/a.jpg?oe=${soonSec.toString(16)}`,
+      thumbnailUrl: `https://scontent.cdninstagram.com/v/t51/a.jpg?oe=${soonSec.toString(16)}`,
+    });
+    assert.equal(getCachedPost('https://www.instagram.com/p/EXP_SOON/', 'EXP_SOON'), null);
+
+    setCachedPost('https://www.instagram.com/p/EXP_FRESH/', {
+      success: true,
+      statusType: 'ok',
+      shortcode: 'EXP_FRESH',
+      canonicalUrl: 'https://www.instagram.com/p/EXP_FRESH/',
+      mediaUrl: `https://scontent.cdninstagram.com/v/t51/b.jpg?oe=${freshSec.toString(16)}`,
+      thumbnailUrl: `https://scontent.cdninstagram.com/v/t51/b.jpg?oe=${freshSec.toString(16)}`,
+    });
+    const hit = getCachedPost('https://www.instagram.com/p/EXP_FRESH/', 'EXP_FRESH');
+    assert.ok(hit);
+    assert.equal(hit.shortcode, 'EXP_FRESH');
+  });
+
+  it('tags oEmbed results as isPartialMetadata and clears the flag when merged with full embed data', () => {
+    const partial = parseOEmbedPayload(
+      JSON.stringify({
+        thumbnail_url: 'https://scontent.cdninstagram.com/v/t51/thumb.jpg',
+        thumbnail_width: 640,
+        thumbnail_height: 800,
+        author_name: 'studio_demo',
+        title: 'Short caption',
+        media_id: '12345_678',
+      }),
+      'PART1',
+      'https://www.instagram.com/p/PART1/',
+      false
+    );
+    assert.ok(partial);
+    assert.equal(partial.isPartialMetadata, true);
+
+    const merged = mergePostPayloads(partial, {
+      success: true,
+      statusType: 'ok',
+      shortcode: 'PART1',
+      canonicalUrl: 'https://www.instagram.com/p/PART1/',
+      resolvedCanonicalUrl: 'https://www.instagram.com/reel/PART1/',
+      mediaType: 'video',
+      mediaUrl: 'https://scontent.cdninstagram.com/v/t50/full.mp4',
+      thumbnailUrl: 'https://scontent.cdninstagram.com/v/t51/thumb.jpg',
+      caption: 'Full embed caption with #design',
+      sourceStrategy: 'embed',
+      isPartialMetadata: false,
+    });
+    assert.equal(merged.isPartialMetadata, false);
+    assert.equal(merged.resolvedCanonicalUrl, 'https://www.instagram.com/reel/PART1/');
+    assert.equal(merged.caption, 'Full embed caption with #design');
+  });
+
+  it('prioritizes visible posts, tracks reasonCounts/partialCount, upgrades partial posts, and retries failed slides only', async () => {
+    const now = Date.now();
+    const p = new MediaRetrievalPipeline();
+    p.pause();
+
+    await p.enqueueJobs([
+      {
+        postId: 'bg_old',
+        shortcode: 'BG1',
+        postUrl: 'https://www.instagram.com/p/BG1/',
+        candidateUrls: [],
+        mediaType: 'image',
+        priority: 2,
+        status: 'pending',
+        retryCount: 0,
+        nextRetryAt: 0,
+        createdAt: now - 5000,
+        updatedAt: now - 5000,
+      },
+      {
+        postId: 'vis_urgent',
+        shortcode: 'VU1',
+        postUrl: 'https://www.instagram.com/p/VU1/',
+        candidateUrls: [],
+        mediaType: 'image',
+        priority: 4,
+        status: 'pending',
+        retryCount: 0,
+        nextRetryAt: now + 60_000,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        postId: 'partial_job',
+        shortcode: 'PJ1',
+        postUrl: 'https://www.instagram.com/p/PJ1/',
+        candidateUrls: [],
+        mediaType: 'image',
+        priority: 1,
+        status: 'cached',
+        reasonCode: 'oembed_partial',
+        isPartialMetadata: true,
+        retryCount: 0,
+        nextRetryAt: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        postId: 'blocked_job',
+        shortcode: 'BL1',
+        postUrl: 'https://www.instagram.com/p/BL1/',
+        candidateUrls: [],
+        mediaType: 'image',
+        priority: 1,
+        status: 'not_available',
+        permanentFailure: true,
+        reasonCode: 'embed_blocked',
+        retryCount: 0,
+        nextRetryAt: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+
+    p.prioritizeVisiblePosts(['vis_urgent']);
+    const snapBefore = p.getSnapshot();
+    assert.equal(snapBefore.urgentCount, 1);
+    assert.equal(snapBefore.partialCount, 1);
+    assert.equal(snapBefore.reasonCounts.oembed_partial, 1);
+    assert.equal(snapBefore.reasonCounts.embed_blocked, 1);
+
+    const upgraded = await p.upgradePartialPosts();
+    assert.equal(upgraded, 1);
+    p.pause();
+    assert.equal(p.getJobsList().find(j => j.postId === 'partial_job')?.status, 'pending');
+
+    // Verify retryFailedSlides only fetches failed slide index 2, keeping slide 0 and 1 untouched
+    const carouselPost: Post = {
+      id: 'car_retry',
+      instagramPostId: 'CAR_R',
+      canonicalUrl: 'https://www.instagram.com/p/CAR_R/',
+      postUrl: 'https://www.instagram.com/p/CAR_R/',
+      shortcode: 'CAR_R',
+      mediaType: 'carousel',
+      creatorUsername: 'car_creator',
+      caption: '',
+      tags: [],
+      collectionIds: [],
+      mediaRefs: [],
+      additionalSlides: [
+        { url: 'https://scontent.cdninstagram.com/s0.jpg', type: 'image' },
+        { url: 'https://scontent.cdninstagram.com/s1.jpg', type: 'image' },
+        { url: 'https://scontent.cdninstagram.com/s2.jpg', type: 'image' },
+      ],
+      cachedSlideIndices: [0, 1],
+      failedSlideIndices: [2],
+      createdAt: now,
+      importedAt: now,
+      lastAccessedAt: now,
+      bookmarkStatus: 'imported',
+      mediaStatus: 'cached',
+    };
+    await localDb.putBookmark(carouselPost);
+
+    const requestedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any) => {
+      requestedUrls.push(String(input));
+      return new Response(new Uint8Array(256).fill(0xaa), {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const retried = await p.retryFailedSlides('car_retry');
+      assert.equal(retried, 1);
+      assert.equal(requestedUrls.length, 1);
+      assert.ok(requestedUrls[0].includes('s2.jpg'));
+      const after = (await localDb.getAllBookmarks()).find(b => b.id === 'car_retry')!;
+      assert.deepEqual(after.cachedSlideIndices, [0, 1, 2]);
+      assert.deepEqual(after.failedSlideIndices, []);
+    } finally {
+      p.pause();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('preserves real post URL and owner metadata when Owner/Brand partner dicts contain bio links', () => {
+    const sample = JSON.stringify([
+      {
+        timestamp: 1759577272,
+        media: [],
+        label_values: [
+          { label: 'URL', value: 'https://www.instagram.com/reel/DQ6pIHIjBJa/' },
+          { label: 'Caption', value: 'Evening choreography #dance' },
+          { label: 'Caption', value: 'Evening choreography #dance' },
+          {
+            title: 'Hashtags',
+            dict: [
+              { dict: [{ label: 'Name', value: 'outﬁtinspo' }], title: '' },
+              { dict: [{ label: 'Name', value: 'dance' }], title: '' },
+            ],
+          },
+          {
+            title: 'Owner',
+            dict: [
+              {
+                dict: [
+                  { label: 'URL', value: 'https://link.inpock.co.kr/damb' },
+                  { label: 'Name', value: 'Bianca' },
+                  { label: 'Username', value: 'biancaanthonyyy' },
+                ],
+                title: '',
+              },
+            ],
+          },
+          {
+            title: 'Brand partner',
+            dict: [
+              {
+                dict: [
+                  { label: 'URL', value: 'https://linkin.bio/lenskart' },
+                  { label: 'Name', value: 'LENSKART' },
+                  { label: 'Username', value: 'lenskart' },
+                ],
+                title: '',
+              },
+            ],
+          },
+        ],
+      },
+      {
+        timestamp: 1759577275,
+        media: [],
+        label_values: [
+          { label: 'URL', value: 'https://www.instagram.com/tv/Cf-nIwkgMiC/' },
+          {
+            title: 'Owner',
+            dict: [
+              {
+                dict: [
+                  { label: 'URL', value: 'https://www.instagram.com/berta___cosmo_?igsh=abc' },
+                  { label: 'Name', value: '' },
+                  { label: 'Username', value: 'calmed_co' },
+                ],
+                title: '',
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    const parsed = parseExportText(sample, 'saved_posts.json');
+    assert.equal(parsed.errors.length, 0);
+    assert.equal(parsed.candidates.length, 2);
+
+    const reel = parsed.candidates[0];
+    assert.equal(reel.canonicalUrl, 'https://www.instagram.com/reel/DQ6pIHIjBJa/');
+    assert.equal(reel.instagramPostId, 'DQ6pIHIjBJa');
+    assert.equal(reel.isReel, true);
+    assert.equal(reel.mediaType, 'video');
+    assert.equal(reel.creatorUsername, 'biancaanthonyyy');
+    assert.equal(reel.creatorFullName, 'Bianca');
+    assert.equal(reel.caption, 'Evening choreography #dance');
+    assert.ok(reel.tags.includes('outﬁtinspo'));
+    assert.ok(reel.tags.includes('dance'));
+
+    const tv = parsed.candidates[1];
+    assert.equal(tv.canonicalUrl, 'https://www.instagram.com/tv/Cf-nIwkgMiC/');
+    assert.equal(tv.instagramPostId, 'Cf-nIwkgMiC');
+    assert.equal(tv.mediaType, 'video');
+    assert.equal(tv.creatorUsername, 'calmed_co');
+  });
+
+  it('distinguishes Instagram post URLs from external bio links and profile/channel URLs', () => {
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/p/ABC123/'), true);
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/reel/ABC123/'), true);
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/tv/ABC123/'), true);
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/share/reel/ABC123/'), true);
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/berta___cosmo_?igsh=abc'), false);
+    assert.equal(isInstagramPostUrl('https://www.instagram.com/channel/AbaUN_I26bD3XohY/'), false);
+    assert.equal(isInstagramPostUrl('https://link.inpock.co.kr/damb'), false);
+
+    const bio = canonicalizeInstagramUrl('https://link.inpock.co.kr/damb');
+    assert.equal(bio.canonicalUrl, 'https://link.inpock.co.kr/damb/');
+    assert.equal(bio.shortcode, '');
+
+    const profile = canonicalizeInstagramUrl('https://www.instagram.com/berta___cosmo_?igsh=abc');
+    assert.equal(profile.canonicalUrl, 'https://www.instagram.com/berta___cosmo_/');
+    assert.equal(profile.shortcode, '');
+
+    const tv = canonicalizeInstagramUrl('https://www.instagram.com/tv/Cf-nIwkgMiC/');
+    assert.equal(tv.canonicalUrl, 'https://www.instagram.com/tv/Cf-nIwkgMiC/');
+    assert.equal(tv.shortcode, 'Cf-nIwkgMiC');
+  });
+
+  it('classifies Instagram geoblock_required responses as age_restricted and softens web 404 messaging', () => {
+    const geoblockJson = JSON.stringify({
+      message: 'geoblock_required',
+      description: 'This account has set limits on who can see their profile and content.',
+      gating_type: 'unappealable',
+      title: "People under 18 can't see this content",
+      media_igid: 3835442239099795400,
+    });
+
+    const parsed = parseGeoblockPayload(geoblockJson, 'DU6OmU6EnfI', 'https://www.instagram.com/p/DU6OmU6EnfI/');
+    assert.ok(parsed);
+    assert.equal(parsed.success, false);
+    assert.equal(parsed.statusType, 'private_or_login');
+    assert.equal(parsed.reasonCode, 'age_restricted');
+    assert.ok(parsed.message?.includes("People under 18 can't see this content"));
+    assert.ok(getFriendlyMediaError(parsed.message).toLowerCase().includes('age- or region-restricted'));
+
+    const viaOEmbed = parseOEmbedPayload(geoblockJson, 'DU6OmU6EnfI', 'https://www.instagram.com/p/DU6OmU6EnfI/', false);
+    assert.equal(viaOEmbed?.reasonCode, 'age_restricted');
+
+    const notFound = parseOEmbedPayload(
+      JSON.stringify({ status: 'fail', message: 'No Media Match' }),
+      'MISSING123',
+      'https://www.instagram.com/p/MISSING123/',
+      false
+    );
+    assert.equal(notFound?.statusType, 'not_found');
+    assert.ok(notFound?.message?.toLowerCase().includes('instagram app'));
+    assert.ok(getFriendlyMediaError(notFound?.message).toLowerCase().includes('instagram app'));
+  });
+
+  it('enforces single-use CSRF state+nonce, strips #_ from Meta codes, and manages Instagram OAuth sessions safely', () => {
+    const { state, nonce } = createOAuthState();
+    assert.equal(consumeOAuthState(state, 'wrong-nonce'), false);
+    // Consumed on first attempt (single-use)
+    assert.equal(consumeOAuthState(state, nonce), false);
+
+    const pair = createOAuthState();
+    assert.equal(consumeOAuthState(pair.state, pair.nonce), true);
+    assert.equal(consumeOAuthState(pair.state, pair.nonce), false);
+
+    assert.equal(sanitizeInstagramAuthCode('AQD123456#_'), 'AQD123456');
+
+    const prevAppUrl = process.env['APP_URL'];
+    process.env['APP_URL'] = 'https://example-app.run.app';
+    try {
+      assert.equal(isAllowedRequestOrigin('https://example-app.run.app'), true);
+      assert.equal(isAllowedRequestOrigin('https://evil.example.com'), false);
+      assert.equal(isAllowedRequestOrigin(undefined), false);
+    } finally {
+      if (prevAppUrl === undefined) delete process.env['APP_URL'];
+      else process.env['APP_URL'] = prevAppUrl;
+    }
+
+    const sid = 'test-ig-session';
+    saveInstagramSession(sid, 'secret_tok', { id: '42', username: 'creator_demo' }, 120_000);
+    const active = getInstagramSession(sid);
+    assert.equal(active?.user.username, 'creator_demo');
+    deleteInstagramSession(sid);
+    assert.equal(getInstagramSession(sid), null);
+
+    const html = renderOAuthCallbackHtml(false, '<script>alert(1)</script>');
+    assert.ok(!html.includes('<script>alert(1)</script>'));
+    assert.ok(html.includes('window.location.origin'));
   });
 });
 

@@ -152,12 +152,19 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
   };
 
   const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    setIsLoading(false);
-    setAllFailed(false);
     const img = e.currentTarget;
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
       onDimensions?.(img.naturalWidth, img.naturalHeight);
+    }
+    const reveal = () => {
+      setIsLoading(false);
+      setAllFailed(false);
+    };
+    if (typeof img.decode === 'function') {
+      img.decode().then(reveal).catch(reveal);
+    } else {
+      reveal();
     }
   };
 
@@ -181,7 +188,7 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
     >
       {isLoading && currentUrl && (
         <div
-          className="absolute inset-0 z-10 ios-shimmer"
+          className="absolute inset-0 z-10 ios-shimmer transition-opacity duration-300"
         />
       )}
 
@@ -193,8 +200,8 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
           decoding="async"
           className={
             naturalAspect
-              ? `w-full h-auto block object-contain transition-opacity duration-200 ${isLoading ? 'opacity-0' : 'opacity-100'}`
-              : `w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} transition-opacity duration-200 ${isLoading ? 'opacity-0' : 'opacity-100'}`
+              ? `w-full h-auto block object-contain transition-[opacity,filter] duration-300 ease-out ${isLoading ? 'opacity-0 blur-[6px]' : 'opacity-100 blur-0'}`
+              : `w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} transition-[opacity,filter] duration-300 ease-out ${isLoading ? 'opacity-0 blur-[6px]' : 'opacity-100 blur-0'}`
           }
           onLoad={handleLoad}
           onError={handleError}

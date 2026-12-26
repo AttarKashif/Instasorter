@@ -53,6 +53,7 @@ interface ImportViewProps {
   onRefreshHistory?: () => void;
   onImportCompleted: (result: {
     posts: Post[];
+    updatedPosts?: Post[];
     collections: Collection[];
     jobs: MediaJob[];
   }) => void;
@@ -96,6 +97,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
       const res = await bulkImporter.importFile(file);
       onImportCompleted({
         posts: res.createdPosts,
+        updatedPosts: res.updatedPosts,
         collections: res.createdCollections,
         jobs: res.createdJobs,
       });
@@ -112,6 +114,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
       const res = await bulkImporter.resumeCheckpoint(jobId);
       onImportCompleted({
         posts: res.createdPosts,
+        updatedPosts: res.updatedPosts,
         collections: res.createdCollections,
         jobs: res.createdJobs,
       });
@@ -363,23 +366,26 @@ export const ImportView: React.FC<ImportViewProps> = ({
     importProgress && (importProgress.status === 'parsing' || importProgress.status === 'importing');
 
   return (
-    <div className="space-y-5 w-full">
-      {/* Categorized Import Tabs */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <IosSegmentedControl<ImportTab>
-          value={activeTab}
-          onChange={tab => {
-            setActiveTab(tab);
-            if (tab === 'tools' && onRefreshHistory) onRefreshHistory();
-          }}
-          ariaLabel="Import method"
-          options={[
-            { id: 'upload', label: 'Upload Export' },
-            { id: 'paste', label: 'Paste Links' },
-            { id: 'tools', label: 'Tools & History' },
-          ]}
-        />
-        <span className="text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
+    <div className="space-y-4 w-full">
+      {/* Single-Row Categorized Import Tabs */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="overflow-x-auto no-scrollbar min-w-0">
+          <IosSegmentedControl<ImportTab>
+            value={activeTab}
+            onChange={tab => {
+              setActiveTab(tab);
+              if (tab === 'tools' && onRefreshHistory) onRefreshHistory();
+            }}
+            compact
+            ariaLabel="Import method"
+            options={[
+              { id: 'upload', label: 'Upload Export' },
+              { id: 'paste', label: 'Paste Links' },
+              { id: 'tools', label: 'Tools & History' },
+            ]}
+          />
+        </div>
+        <span className="hidden sm:inline text-xs whitespace-nowrap shrink-0" style={{ color: 'var(--ios-tertiary-label)' }}>
           Stored privately on this device
         </span>
       </div>
@@ -584,7 +590,11 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 </div>
                 <div className="ios-fill w-full h-1.5 rounded-full overflow-hidden">
                   <div
-                    className="h-full transition-all duration-150 rounded-full"
+                    className={`h-full transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] rounded-full ${
+                      importProgress.status !== 'completed' && importProgress.status !== 'paused'
+                        ? 'progress-sheen'
+                        : ''
+                    }`}
                     style={{ width: `${importProgress.percentComplete}%`, backgroundColor: 'var(--ios-blue)' }}
                   />
                 </div>

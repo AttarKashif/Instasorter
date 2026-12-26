@@ -105,7 +105,7 @@ export class BulkImportEngine {
   public async resumeCheckpoint(
     jobId: string,
     options: RunImportOptions = {}
-  ): Promise<{ job: ImportJob; createdPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
+  ): Promise<{ job: ImportJob; createdPosts: Post[]; updatedPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
     const existingJob = await localDb.getImportJob(jobId);
     if (!existingJob) {
       throw new Error('Import checkpoint not found.');
@@ -147,7 +147,7 @@ export class BulkImportEngine {
   public async importFile(
     file: File,
     options: RunImportOptions = {}
-  ): Promise<{ job: ImportJob; createdPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
+  ): Promise<{ job: ImportJob; createdPosts: Post[]; updatedPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
     const buffer = await file.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     return this.importRawBytes(file.name, bytes, options);
@@ -160,7 +160,7 @@ export class BulkImportEngine {
     fileName: string,
     bytes: Uint8Array,
     options: RunImportOptions = {}
-  ): Promise<{ job: ImportJob; createdPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
+  ): Promise<{ job: ImportJob; createdPosts: Post[]; updatedPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
     const now = Date.now();
     const jobId = options.existingImportId || `imp_${now}_${Math.random().toString(36).slice(2, 7)}`;
     const isZip = isZipBuffer(bytes) || fileName.toLowerCase().endsWith('.zip');
@@ -271,7 +271,7 @@ export class BulkImportEngine {
     discoveredCollections: Collection[],
     mediaFiles: Map<string, { path: string; bytes: Uint8Array; mimeType: string }>,
     options: RunImportOptions
-  ): Promise<{ job: ImportJob; createdPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
+  ): Promise<{ job: ImportJob; createdPosts: Post[]; updatedPosts: Post[]; createdCollections: Collection[]; createdJobs: MediaJob[] }> {
     const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     this.activeJobId = job.id;
     this.isPaused = false;
@@ -300,7 +300,21 @@ export class BulkImportEngine {
     }
 
     const { canonicalUrls, postIds } = await localDb.getBookmarkIdentitySet();
+    const hasCollectionAssignments = candidates.some(
+      c => c.collectionNames.length > 0 || c.collectionIds.length > 0
+    );
+    const existingByCanonical = new Map<string, Post>();
+    const existingByPostId = new Map<string, Post>();
+    if (hasCollectionAssignments) {
+      const existingBookmarks = await localDb.getAllBookmarks();
+      for (const bm of existingBookmarks) {
+        if (bm.canonicalUrl) existingByCanonical.set(bm.canonicalUrl, bm);
+        if (bm.instagramPostId) existingByPostId.set(bm.instagramPostId, bm);
+      }
+    }
+
     const createdPosts: Post[] = [];
+    const updatedPostsMap = new Map<string, Post>();
     const createdJobs: MediaJob[] = [];
 
     for (let i = job.cursorIndex; i < candidates.length; i += batchSize) {
@@ -315,7 +329,7 @@ export class BulkImportEngine {
         await this.recordHistory(job);
         this.emit(job);
         this.activeJobId = null;
-        return { job, createdPosts, createdCollections: newlyCreatedCollections, createdJobs };
+        return { job, createdPosts, updatedPosts: Array.from(updatedPostsMap.values()), createdCollections: newlyCreatedCollections, createdJobs };
       }
 
       if (this.isPaused) {
@@ -326,11 +340,12 @@ export class BulkImportEngine {
         await localDb.putImportJob(job);
         this.emit(job);
         this.activeJobId = null;
-        return { job, createdPosts, createdCollections: newlyCreatedCollections, createdJobs };
+        return { job, createdPosts, updatedPosts: Array.from(updatedPostsMap.values()), createdCollections: newlyCreatedCollections, createdJobs };
       }
 
       const slice = candidates.slice(i, i + batchSize);
       const batchPosts: Post[] = [];
+      const batchUpdatedPosts: Post[] = [];
       const batchJobs: MediaJob[] = [];
 
       for (let j = 0; j < slice.length; j++) {
@@ -345,14 +360,6 @@ export class BulkImportEngine {
                 reason: 'Missing canonical URL or Instagram post ID',
               });
             }
-            continue;
-          }
-
-          if (
-            canonicalUrls.has(candidate.canonicalUrl) ||
-            postIds.has(candidate.instagramPostId)
-          ) {
-            job.duplicateCount += 1;
             continue;
           }
 
@@ -373,6 +380,40 @@ export class BulkImportEngine {
               await localDb.putCollection(col);
             }
             resolvedColIds.add(col.id);
+          }
+
+          if (
+            canonicalUrls.has(candidate.canonicalUrl) ||
+            postIds.has(candidate.instagramPostId)
+          ) {
+            // Merge newly imported collection memberships onto the existing bookmark
+            if (resolvedColIds.size > 0) {
+              const existingPost =
+                existingByCanonical.get(candidate.canonicalUrl) ||
+                existingByPostId.get(candidate.instagramPostId);
+              if (existingPost) {
+                const currentIds = new Set<string>(existingPost.collectionIds || []);
+                let addedAny = false;
+                for (const cid of resolvedColIds) {
+                  if (!currentIds.has(cid)) {
+                    currentIds.add(cid);
+                    addedAny = true;
+                  }
+                }
+                if (addedAny) {
+                  const nextPost: Post = {
+                    ...existingPost,
+                    collectionIds: Array.from(currentIds),
+                  };
+                  if (nextPost.canonicalUrl) existingByCanonical.set(nextPost.canonicalUrl, nextPost);
+                  if (nextPost.instagramPostId) existingByPostId.set(nextPost.instagramPostId, nextPost);
+                  updatedPostsMap.set(nextPost.id, nextPost);
+                  batchUpdatedPosts.push(nextPost);
+                }
+              }
+            }
+            job.duplicateCount += 1;
+            continue;
           }
 
           // Check if ZIP export contained embedded media for this bookmark
@@ -429,12 +470,7 @@ export class BulkImportEngine {
           } else if (hasFetchableCandidate) {
             const nowTs = Date.now();
             const isRecent = post.lastAccessedAt > nowTs - 14 * 24 * 60 * 60 * 1000;
-            const priority =
-              post.mediaType === 'video'
-                ? 3
-                : isRecent
-                ? 1
-                : 2;
+            const priority = isRecent ? 1 : 2;
 
             batchJobs.push({
               postId: post.id,
@@ -470,6 +506,15 @@ export class BulkImportEngine {
 
       if (batchPosts.length > 0) {
         await localDb.bulkPutBookmarks(batchPosts, batchSize);
+        if (hasCollectionAssignments) {
+          for (const bp of batchPosts) {
+            if (bp.canonicalUrl) existingByCanonical.set(bp.canonicalUrl, bp);
+            if (bp.instagramPostId) existingByPostId.set(bp.instagramPostId, bp);
+          }
+        }
+      }
+      if (batchUpdatedPosts.length > 0) {
+        await localDb.bulkPutBookmarks(batchUpdatedPosts, batchSize);
       }
       if (batchJobs.length > 0) {
         await localDb.bulkPutMediaJobs(batchJobs, batchSize);
@@ -513,6 +558,7 @@ export class BulkImportEngine {
     return {
       job,
       createdPosts,
+      updatedPosts: Array.from(updatedPostsMap.values()),
       createdCollections: newlyCreatedCollections,
       createdJobs,
     };

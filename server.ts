@@ -1,10 +1,26 @@
 import express from 'express';
 import cors from 'cors';
+import cookieParser from 'cookie-parser';
+import crypto from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
 import net from 'net';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import {
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  deleteInstagramSession,
+  getInstagramRedirectUri,
+  getInstagramSession,
+  isAllowedRequestOrigin,
+  isInstagramOAuthConfigured,
+  renderOAuthCallbackHtml,
+  sanitizeInstagramAuthCode,
+  saveInstagramSession,
+} from './server/instagramOAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +29,8 @@ import {
   EMBED_UA_LABELS,
   EMBED_USER_AGENTS,
   FETCH_CONFIG,
+  IG_GRAPHQL_QUERIES,
+  IG_WEB_APP_ID,
   decodeBasicHtmlEntities,
   extractCdnExpiryMs,
   getMediaDedupeKey,
@@ -20,6 +38,9 @@ import {
   isCroppedInstagramUrl,
   isLoginOrChallengePath,
   isPlaceholderInstagramMediaUrl,
+  isSoftRateLimitMessage,
+  shortcodeToMediaId,
+  stripJsonSecurityPrefix,
 } from './shared/instagramConfig.ts';
 
 const ALLOWED_PROXY_HOST_SUFFIXES = [
@@ -91,6 +112,146 @@ const uaHealthStats = EMBED_UA_LABELS.map(label => ({
   lastShellAt: 0,
 }));
 
+// Adaptive strategy health tracker: promotes GraphQL when embed starts returning Polaris shells
+export type FetchStrategyId = 'embed' | 'oembed' | 'graphql' | 'media-info' | 'html-og';
+const strategyHealthStats: Record<FetchStrategyId, { ok: number; fail: number; shell: number; lastOkAt: number; lastFailAt: number; lastShellAt: number }> = {
+  embed: { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 },
+  oembed: { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 },
+  graphql: { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 },
+  'media-info': { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 },
+  'html-og': { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 },
+};
+
+const docIdHealthStats = IG_GRAPHQL_QUERIES.map(q => ({
+  id: q.id,
+  docId: q.docId,
+  ok: 0,
+  fail: 0,
+  lastOkAt: 0,
+  lastFailAt: 0,
+}));
+
+function recordStrategyOutcome(strategy: FetchStrategyId, outcome: 'ok' | 'fail' | 'shell'): void {
+  const s = strategyHealthStats[strategy];
+  if (!s) return;
+  const now = Date.now();
+  if (outcome === 'ok') {
+    s.ok += 1;
+    s.lastOkAt = now;
+  } else if (outcome === 'shell') {
+    s.shell += 1;
+    s.lastShellAt = now;
+  } else {
+    s.fail += 1;
+    s.lastFailAt = now;
+  }
+}
+
+function recordDocIdOutcome(queryId: string, ok: boolean): void {
+  const entry = docIdHealthStats.find(d => d.id === queryId);
+  if (!entry) return;
+  const now = Date.now();
+  if (ok) {
+    entry.ok += 1;
+    entry.lastOkAt = now;
+  } else {
+    entry.fail += 1;
+    entry.lastFailAt = now;
+  }
+}
+
+export function shouldPreferGraphQlFirst(): boolean {
+  const now = Date.now();
+  const embed = strategyHealthStats.embed;
+  const gql = strategyHealthStats.graphql;
+  const embedRecentlyShelled =
+    embed.shell >= 2 && embed.lastShellAt > embed.lastOkAt && now - embed.lastShellAt < 5 * 60 * 1000;
+  const gqlHealthy = gql.ok >= 1 && gql.lastOkAt >= gql.lastFailAt;
+  return embedRecentlyShelled && gqlHealthy;
+}
+
+export function getPreferredGraphQlOrder(): number[] {
+  const now = Date.now();
+  const indices = IG_GRAPHQL_QUERIES.map((_, i) => i);
+  indices.sort((a, b) => {
+    const sa = docIdHealthStats[a];
+    const sb = docIdHealthStats[b];
+    const aRecentFail = sa.lastFailAt > sa.lastOkAt && now - sa.lastFailAt < 5 * 60 * 1000 ? 1 : 0;
+    const bRecentFail = sb.lastFailAt > sb.lastOkAt && now - sb.lastFailAt < 5 * 60 * 1000 ? 1 : 0;
+    if (aRecentFail !== bRecentFail) return aRecentFail - bRecentFail;
+    const scoreA = sa.ok - sa.fail;
+    const scoreB = sb.ok - sb.fail;
+    if (scoreA !== scoreB && (sa.ok + sa.fail >= 2 || sb.ok + sb.fail >= 2)) {
+      return scoreB - scoreA;
+    }
+    return a - b;
+  });
+  return indices;
+}
+
+// Short-lived in-memory anonymous CSRF/LSD token context captured opportunistically from public responses.
+// Never persisted to disk, never logged, and never exposed in API responses.
+let anonSessionTokens: { csrfToken?: string; lsdToken?: string; updatedAt: number } = { updatedAt: 0 };
+
+function captureAnonTokensFromHeaders(headers?: Headers | null): void {
+  if (!headers) return;
+  try {
+    const setCookies: string[] =
+      typeof (headers as any).getSetCookie === 'function'
+        ? (headers as any).getSetCookie()
+        : headers.get('set-cookie')
+        ? [headers.get('set-cookie') as string]
+        : [];
+    for (const cookieStr of setCookies) {
+      const m = cookieStr.match(/(?:^|[,;\s])csrftoken=([A-Za-z0-9_-]{8,128})/i);
+      if (m?.[1]) {
+        anonSessionTokens = {
+          ...anonSessionTokens,
+          csrfToken: m[1],
+          updatedAt: Date.now(),
+        };
+        break;
+      }
+    }
+  } catch {
+    // Ignore non-standard header shapes in mocks
+  }
+}
+
+export function extractAnonTokensFromHtml(html: string): { csrfToken?: string; lsdToken?: string } {
+  if (!html) return {};
+  const result: { csrfToken?: string; lsdToken?: string } = {};
+  const lsdMatch =
+    html.match(/"LSD"\s*,\s*\[\]\s*,\s*\{"token"\s*:\s*"([A-Za-z0-9_-]{6,128})"/i) ||
+    html.match(/name=["']lsd["']\s+value=["']([A-Za-z0-9_-]{6,128})["']/i);
+  if (lsdMatch?.[1]) result.lsdToken = lsdMatch[1];
+
+  const csrfMatch = html.match(/"csrf_token"\s*:\s*"([A-Za-z0-9_-]{8,128})"/i);
+  if (csrfMatch?.[1]) result.csrfToken = csrfMatch[1];
+  return result;
+}
+
+function captureAnonTokensFromHtml(html: string): void {
+  const found = extractAnonTokensFromHtml(html);
+  if (found.csrfToken || found.lsdToken) {
+    anonSessionTokens = {
+      csrfToken: found.csrfToken || anonSessionTokens.csrfToken,
+      lsdToken: found.lsdToken || anonSessionTokens.lsdToken,
+      updatedAt: Date.now(),
+    };
+  }
+}
+
+function getActiveAnonTokens(): { csrfToken?: string; lsdToken?: string } {
+  if (!anonSessionTokens.updatedAt || Date.now() - anonSessionTokens.updatedAt > FETCH_CONFIG.ANON_TOKEN_TTL_MS) {
+    return {};
+  }
+  return {
+    csrfToken: anonSessionTokens.csrfToken,
+    lsdToken: anonSessionTokens.lsdToken,
+  };
+}
+
 function recordUaOutcome(uaIdx: number, outcome: 'ok' | 'shell' | 'fail'): void {
   const entry = uaHealthStats[uaIdx];
   if (!entry) return;
@@ -108,7 +269,7 @@ function recordUaOutcome(uaIdx: number, outcome: 'ok' | 'shell' | 'fail'): void 
 
 export function getPreferredUaOrder(): number[] {
   const now = Date.now();
-  const indices = [0, 1, 2];
+  const indices = EMBED_USER_AGENTS.map((_, i) => i);
   indices.sort((a, b) => {
     const sa = uaHealthStats[a];
     const sb = uaHealthStats[b];
@@ -126,10 +287,38 @@ export function getPreferredUaOrder(): number[] {
   return indices;
 }
 
-// Server-side per-origin pacing semaphore + circuit breaker
-let upstreamActiveCount = 0;
-let lastUpstreamRequestAt = 0;
-const upstreamWaiters: (() => void)[] = [];
+// Separate per-endpoint pacing semaphores so slow embed HTML never stalls fast oEmbed JSON lookups
+export type UpstreamEndpointKind = 'embed' | 'oembed' | 'other';
+interface EndpointSemaphoreState {
+  active: number;
+  lastRequestAt: number;
+  waiters: (() => void)[];
+  maxConcurrency: number;
+  minSpacingMs: number;
+}
+const endpointSemaphores: Record<UpstreamEndpointKind, EndpointSemaphoreState> = {
+  embed: {
+    active: 0,
+    lastRequestAt: 0,
+    waiters: [],
+    maxConcurrency: FETCH_CONFIG.EMBED_UPSTREAM_CONCURRENCY,
+    minSpacingMs: FETCH_CONFIG.UPSTREAM_MIN_SPACING_MS,
+  },
+  oembed: {
+    active: 0,
+    lastRequestAt: 0,
+    waiters: [],
+    maxConcurrency: FETCH_CONFIG.OEMBED_UPSTREAM_CONCURRENCY,
+    minSpacingMs: 80,
+  },
+  other: {
+    active: 0,
+    lastRequestAt: 0,
+    waiters: [],
+    maxConcurrency: FETCH_CONFIG.OTHER_UPSTREAM_CONCURRENCY,
+    minSpacingMs: 140,
+  },
+};
 let consecutiveFailureSignals = 0;
 let serverCircuitOpenUntil = 0;
 
@@ -142,8 +331,13 @@ function recordServerSignal(kind: 'ok' | 'rate_limit' | 'shell', retryAfterMs?: 
     consecutiveFailureSignals = 0;
     return;
   }
-  consecutiveFailureSignals += kind === 'rate_limit' ? 2 : 1;
-  if (kind === 'rate_limit' && retryAfterMs && retryAfterMs > 0) {
+  // Polaris shells happen routinely on unauthenticated embed requests — never trip the global
+  // rate-limit circuit breaker just from shells; only true HTTP 429 / soft rate limits count.
+  if (kind === 'shell') {
+    return;
+  }
+  consecutiveFailureSignals += 2;
+  if (retryAfterMs && retryAfterMs > 0) {
     serverCircuitOpenUntil = Math.max(serverCircuitOpenUntil, Date.now() + Math.min(retryAfterMs, 120_000));
     return;
   }
@@ -153,23 +347,25 @@ function recordServerSignal(kind: 'ok' | 'rate_limit' | 'shell', retryAfterMs?: 
   }
 }
 
-async function acquireUpstreamSlot(): Promise<void> {
-  while (upstreamActiveCount >= FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY) {
-    await new Promise<void>(resolve => upstreamWaiters.push(resolve));
+async function acquireUpstreamSlot(kind: UpstreamEndpointKind = 'other'): Promise<void> {
+  const sem = endpointSemaphores[kind] || endpointSemaphores.other;
+  while (sem.active >= sem.maxConcurrency) {
+    await new Promise<void>(resolve => sem.waiters.push(resolve));
   }
-  upstreamActiveCount += 1;
-  const elapsed = Date.now() - lastUpstreamRequestAt;
-  const jitter = Math.floor(Math.random() * 60);
-  const wait = Math.max(0, FETCH_CONFIG.UPSTREAM_MIN_SPACING_MS + jitter - elapsed);
+  sem.active += 1;
+  const elapsed = Date.now() - sem.lastRequestAt;
+  const jitter = Math.floor(Math.random() * 50);
+  const wait = Math.max(0, sem.minSpacingMs + jitter - elapsed);
   if (wait > 0) {
     await new Promise(resolve => setTimeout(resolve, wait));
   }
-  lastUpstreamRequestAt = Date.now();
+  sem.lastRequestAt = Date.now();
 }
 
-function releaseUpstreamSlot(): void {
-  upstreamActiveCount = Math.max(0, upstreamActiveCount - 1);
-  const next = upstreamWaiters.shift();
+function releaseUpstreamSlot(kind: UpstreamEndpointKind = 'other'): void {
+  const sem = endpointSemaphores[kind] || endpointSemaphores.other;
+  sem.active = Math.max(0, sem.active - 1);
+  const next = sem.waiters.shift();
   if (next) next();
 }
 
@@ -246,8 +442,18 @@ export function clearPostMetadataCache(): void {
   postMetadataCache.clear();
   inFlightPostFetches.clear();
   recentProxyImages.clear();
+  anonSessionTokens = { updatedAt: 0 };
   consecutiveFailureSignals = 0;
   serverCircuitOpenUntil = 0;
+  for (const key of Object.keys(strategyHealthStats) as FetchStrategyId[]) {
+    strategyHealthStats[key] = { ok: 0, fail: 0, shell: 0, lastOkAt: 0, lastFailAt: 0, lastShellAt: 0 };
+  }
+  for (const d of docIdHealthStats) {
+    d.ok = 0;
+    d.fail = 0;
+    d.lastOkAt = 0;
+    d.lastFailAt = 0;
+  }
 }
 
 export function decodeHtmlEntities(input: string): string {
@@ -490,13 +696,17 @@ export interface ServerFetchDiagnostic {
   oeExpiryMs?: number | null;
   errorReason?: string;
   fetchedAt: number;
+  isPartialMetadata?: boolean;
 }
 
 export interface ParsedPostPayload {
   success: boolean;
-  statusType: 'ok' | 'private_or_login' | 'not_found' | 'rate_limited';
+  statusType: 'ok' | 'private_or_login' | 'not_found' | 'rate_limited' | 'transient';
+  reasonCode?: string;
   shortcode: string;
   canonicalUrl: string;
+  resolvedCanonicalUrl?: string;
+  isPartialMetadata?: boolean;
   thumbnailUrl?: string;
   mediaUrl?: string;
   mediaType?: 'image' | 'video' | 'carousel';
@@ -512,7 +722,7 @@ export interface ParsedPostPayload {
   authorFullName?: string;
   authorUrl?: string;
   takenAt?: number;
-  sourceStrategy?: 'embed' | 'jsonld' | 'opengraph' | 'oembed';
+  sourceStrategy?: 'embed' | 'jsonld' | 'opengraph' | 'oembed' | 'graphql' | 'media-info';
   retryAfterMs?: number;
   diagnostic?: ServerFetchDiagnostic;
   message?: string;
@@ -756,6 +966,8 @@ function extractMediaFromObject(root: any): ExtractedStructuredData {
 
     const priorityKeys = [
       'gql_data',
+      'xdt_api__v1__media__shortcode__web_info',
+      'xdt_api__v1__media__info',
       'shortcode_media',
       'xdt_shortcode_media',
       'data',
@@ -764,6 +976,7 @@ function extractMediaFromObject(root: any): ExtractedStructuredData {
       'item',
       'context',
       'items',
+      'result',
     ];
     for (const key of priorityKeys) {
       const val = (obj as any)[key];
@@ -938,8 +1151,9 @@ function findStructuredDataInHtml(html: string): ExtractedStructuredData {
     }
   }
 
-  // 2. Check inline script blocks for gql_data / xdt_shortcode_media / shortcode_media / carousel_media
+  // 2. Check inline script blocks for xdt_api__v1__media__shortcode__web_info / gql_data / xdt_shortcode_media / shortcode_media
   const keyPatterns = [
+    /"xdt_api__v1__media__shortcode__web_info"\s*:\s*/gi,
     /"xdt_shortcode_media"\s*:\s*/gi,
     /"shortcode_media"\s*:\s*/gi,
     /"gql_data"\s*:\s*/gi,
@@ -1104,7 +1318,11 @@ export function mergePostPayloads(
     sourceStrategy:
       combinedSlides.length > 1 && (incoming.slides?.length || 0) > (base.slides?.length || 0)
         ? incoming.sourceStrategy
+        : base.isPartialMetadata && !incoming.isPartialMetadata
+        ? incoming.sourceStrategy
         : base.sourceStrategy,
+    isPartialMetadata: Boolean(base.isPartialMetadata && incoming.isPartialMetadata),
+    resolvedCanonicalUrl: incoming.resolvedCanonicalUrl || base.resolvedCanonicalUrl,
     diagnostic: incoming.diagnostic || base.diagnostic,
   };
 }
@@ -1193,7 +1411,7 @@ export function extractJsonLdPost(
           statusType: 'ok',
           shortcode,
           canonicalUrl,
-          thumbnailUrl: validThumb || validVideo,
+          thumbnailUrl: validThumb,
           mediaUrl: validVideo || validThumb,
           mediaType: isReel || validVideo ? 'video' : 'image',
           width,
@@ -1230,7 +1448,7 @@ export function parseEmbedHtml(
       statusType: 'not_found',
       shortcode,
       canonicalUrl,
-      message: 'Post is deleted or unavailable on Instagram.',
+      message: 'Unavailable on Instagram web — it may be deleted, archived, or only viewable in the Instagram app.',
     };
   }
 
@@ -1365,7 +1583,7 @@ export function parseEmbedHtml(
     statusType: 'ok',
     shortcode,
     canonicalUrl,
-    thumbnailUrl: safeThumb || safeMedia,
+    thumbnailUrl: safeThumb,
     mediaUrl: safeMedia || safeThumb,
     mediaType,
     width,
@@ -1383,18 +1601,157 @@ export function parseEmbedHtml(
   };
 }
 
-export function getCachedPost(canonicalUrl: string): ParsedPostPayload | null {
+function getShortcodeCacheKey(shortcode?: string): string | null {
+  const clean = (shortcode || '').trim();
+  return clean && /^[A-Za-z0-9_-]{4,20}$/.test(clean) ? `sc:${clean}` : null;
+}
+
+export function getCachedPost(canonicalUrl: string, shortcode?: string): ParsedPostPayload | null {
   loadDiskCacheOnce();
-  const entry = postMetadataCache.get(canonicalUrl);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    postMetadataCache.delete(canonicalUrl);
+  const keys = [canonicalUrl];
+  const scKey = getShortcodeCacheKey(shortcode);
+  if (scKey) keys.push(scKey);
+  const now = Date.now();
+  for (const key of keys) {
+    const entry = postMetadataCache.get(key);
+    if (!entry) continue;
+    if (now > entry.expiresAt) {
+      postMetadataCache.delete(key);
+      continue;
+    }
+    // Validate signed CDN expiry (oe=) so we never hand back a stale URL about to 403
+    if (entry.payload.success) {
+      const checkUrl = entry.payload.mediaUrl || entry.payload.thumbnailUrl || entry.payload.slides?.[0]?.url;
+      const expiryMs = extractCdnExpiryMs(checkUrl);
+      if (expiryMs !== null && expiryMs <= now + FETCH_CONFIG.OE_CACHE_EXPIRY_BUFFER_MS) {
+        postMetadataCache.delete(key);
+        continue;
+      }
+    }
+    return entry.payload;
+  }
+  return null;
+}
+
+export function parseGeoblockPayload(
+  rawJson: string,
+  shortcode: string,
+  canonicalUrl: string
+): ParsedPostPayload | null {
+  try {
+    const cleaned = stripJsonSecurityPrefix(rawJson);
+    const data = JSON.parse(cleaned) as Record<string, any>;
+    if (!data || typeof data !== 'object') return null;
+    const msg = typeof data.message === 'string' ? data.message : '';
+    const title = typeof data.title === 'string' ? decodeHtmlEntities(data.title).trim() : '';
+    const desc = typeof data.description === 'string' ? decodeHtmlEntities(data.description).trim() : '';
+    const isGeoblock =
+      msg === 'geoblock_required' ||
+      Boolean(data.gating_type) ||
+      /people under \d+ can'?t see this content/i.test(title) ||
+      /set limits on who can see their profile/i.test(desc);
+    if (!isGeoblock) return null;
+    return {
+      success: false,
+      statusType: 'private_or_login',
+      reasonCode: 'age_restricted',
+      shortcode,
+      canonicalUrl,
+      message: title
+        ? `Age- or region-restricted on Instagram (${title}). Open in the Instagram app while signed in to view, or attach a local cover.`
+        : 'Age- or region-restricted on Instagram. Open in the Instagram app while signed in to view, or attach a local cover.',
+      sourceStrategy: 'oembed',
+    };
+  } catch {
     return null;
   }
-  return entry.payload;
+}
+
+export function parseOEmbedPayload(
+  rawJson: string,
+  shortcode: string,
+  canonicalUrl: string,
+  isReel: boolean
+): ParsedPostPayload | null {
+  try {
+    const cleaned = stripJsonSecurityPrefix(rawJson);
+    const data = JSON.parse(cleaned) as Record<string, any>;
+    if (!data || typeof data !== 'object') return null;
+
+    const geoblock = parseGeoblockPayload(cleaned, shortcode, canonicalUrl);
+    if (geoblock) return geoblock;
+
+    if (data.status === 'fail') {
+      const msg = typeof data.message === 'string' ? data.message : '';
+      if (isSoftRateLimitMessage(msg)) {
+        return {
+          success: false,
+          statusType: 'rate_limited',
+          shortcode,
+          canonicalUrl,
+          message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+          sourceStrategy: 'oembed',
+        };
+      }
+      if (/no media match|not found/i.test(msg)) {
+        return {
+          success: false,
+          statusType: 'not_found',
+          shortcode,
+          canonicalUrl,
+          message: 'Unavailable on Instagram web — it may be deleted, archived, or only viewable in the Instagram app.',
+          sourceStrategy: 'oembed',
+        };
+      }
+      return null;
+    }
+
+    const rawThumb = typeof data.thumbnail_url === 'string' ? decodeHtmlEntities(data.thumbnail_url) : undefined;
+    const safeThumb = rawThumb && validateAllowedUrl(rawThumb, 'proxy') ? rawThumb : undefined;
+    if (!safeThumb) return null;
+
+    const width = normalizePositiveDim(data.thumbnail_width) ?? normalizePositiveDim(data.width);
+    const height = normalizePositiveDim(data.thumbnail_height) ?? normalizePositiveDim(data.height);
+    const authorName =
+      typeof data.author_name === 'string' && data.author_name.trim()
+        ? data.author_name.trim().replace(/^@/, '')
+        : undefined;
+    const authorUrl =
+      typeof data.author_url === 'string' && validateAllowedUrl(data.author_url, 'instagram')
+        ? data.author_url
+        : authorName
+        ? `https://www.instagram.com/${authorName}/`
+        : undefined;
+    const caption =
+      typeof data.title === 'string' && data.title.trim()
+        ? decodeHtmlEntities(data.title).trim()
+        : undefined;
+
+    return {
+      success: true,
+      statusType: 'ok',
+      shortcode,
+      canonicalUrl,
+      thumbnailUrl: safeThumb,
+      mediaUrl: safeThumb,
+      mediaType: isReel ? 'video' : 'image',
+      width,
+      height,
+      caption,
+      title: caption,
+      authorName,
+      authorUrl,
+      sourceStrategy: 'oembed',
+      isPartialMetadata: true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function setCachedPost(canonicalUrl: string, payload: ParsedPostPayload): void {
+  // Never cache unconfirmed transient failures so retries can immediately re-probe Instagram
+  if (payload.statusType === 'transient') return;
   loadDiskCacheOnce();
   const ttlMs = payload.success
     ? POST_CACHE_TTL_MS
@@ -1404,18 +1761,165 @@ export function setCachedPost(canonicalUrl: string, payload: ParsedPostPayload):
     ? NOT_FOUND_CACHE_TTL_MS
     : NEGATIVE_CACHE_TTL_MS;
 
-  if (postMetadataCache.has(canonicalUrl)) {
-    postMetadataCache.delete(canonicalUrl);
-  }
-  if (postMetadataCache.size >= POST_CACHE_MAX_ENTRIES) {
-    const oldestKey = postMetadataCache.keys().next().value;
-    if (oldestKey) postMetadataCache.delete(oldestKey);
-  }
-  postMetadataCache.set(canonicalUrl, {
-    expiresAt: Date.now() + ttlMs,
-    payload,
-  });
+  const expiresAt = Date.now() + ttlMs;
+  const writeKey = (key: string) => {
+    if (postMetadataCache.has(key)) {
+      postMetadataCache.delete(key);
+    }
+    if (postMetadataCache.size >= POST_CACHE_MAX_ENTRIES) {
+      const oldestKey = postMetadataCache.keys().next().value;
+      if (oldestKey) postMetadataCache.delete(oldestKey);
+    }
+    postMetadataCache.set(key, { expiresAt, payload });
+  };
+
+  writeKey(canonicalUrl);
+  const scKey = getShortcodeCacheKey(payload.shortcode);
+  if (scKey) writeKey(scKey);
   scheduleDiskCachePersist();
+}
+
+/**
+ * Reads a bounded text response safely so malformed or oversized upstream replies cannot spike memory.
+ */
+async function readTextWithCap(res: Response, maxBytes: number = FETCH_CONFIG.MAX_GRAPHQL_JSON_BYTES): Promise<string> {
+  if (!res.body || typeof (res.body as any).getReader !== 'function') {
+    const txt = await res.text();
+    return txt.length > maxBytes ? txt.slice(0, maxBytes) : txt;
+  }
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder('utf-8');
+  let out = '';
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      out += decoder.decode(value, { stream: true });
+      if (totalBytes >= maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        break;
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Parses Instagram persisted GraphQL or /api/v1/media/{id}/info/ JSON responses safely,
+ * stripping Meta's `for (;;);` anti-XSSI prefix and detecting HTTP 200 soft rate limits.
+ */
+export function parseGraphQlPostPayload(
+  rawText: string,
+  shortcode: string,
+  canonicalUrl: string,
+  isReel: boolean,
+  sourceStrategy: 'graphql' | 'media-info' = 'graphql'
+): ParsedPostPayload | null {
+  const cleaned = stripJsonSecurityPrefix(rawText);
+  if (!cleaned || (!cleaned.startsWith('{') && !cleaned.startsWith('['))) {
+    return null;
+  }
+  let json: any;
+  try {
+    json = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  if (!json || typeof json !== 'object') return null;
+
+  const messageStr =
+    typeof json.message === 'string'
+      ? json.message
+      : Array.isArray(json.errors) && typeof json.errors[0]?.message === 'string'
+      ? json.errors[0].message
+      : '';
+
+  if (json.spam === true || json.feedback_required === true || isSoftRateLimitMessage(messageStr)) {
+    return {
+      success: false,
+      statusType: 'rate_limited',
+      shortcode,
+      canonicalUrl,
+      retryAfterMs: FETCH_CONFIG.RATE_LIMIT_CACHE_TTL_MS,
+      message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+      sourceStrategy,
+    };
+  }
+
+  const structured = extractMediaFromObject(json);
+  const hasMedia = Boolean(structured.thumbnailUrl || structured.mediaUrl || structured.slides.length > 0);
+  if (!hasMedia) {
+    if (
+      json.require_login === true ||
+      messageStr === 'checkpoint_required' ||
+      messageStr === 'login_required'
+    ) {
+      return {
+        success: false,
+        statusType: 'private_or_login',
+        shortcode,
+        canonicalUrl,
+        message: 'Private or login-only on Instagram. Your bookmark is still saved.',
+        sourceStrategy,
+      };
+    }
+    return null;
+  }
+
+  const mediaType: ParsedPostPayload['mediaType'] =
+    structured.slides.length > 1 || structured.hasCarouselHint
+      ? 'carousel'
+      : isReel || structured.isVideo
+      ? 'video'
+      : 'image';
+
+  const safeThumb =
+    structured.thumbnailUrl && validateAllowedUrl(structured.thumbnailUrl, 'proxy')
+      ? structured.thumbnailUrl
+      : structured.slides[0]?.url;
+  const safeMedia =
+    structured.slides.length > 1
+      ? safeThumb || structured.slides[0]?.url
+      : structured.mediaUrl && validateAllowedUrl(structured.mediaUrl, 'proxy')
+      ? structured.mediaUrl
+      : safeThumb;
+
+  if (!safeThumb && !safeMedia) return null;
+
+  return {
+    success: true,
+    statusType: 'ok',
+    shortcode,
+    canonicalUrl,
+    thumbnailUrl: safeThumb || safeMedia,
+    mediaUrl: safeMedia || safeThumb,
+    mediaType,
+    width: structured.width,
+    height: structured.height,
+    videoDurationSec: structured.videoDurationSec,
+    slides: structured.slides.length > 1 ? structured.slides : undefined,
+    hasCarouselHint: structured.hasCarouselHint,
+    caption: structured.caption,
+    title: structured.caption,
+    authorName: structured.authorName,
+    authorFullName: structured.authorFullName,
+    authorUrl: structured.authorName ? `https://www.instagram.com/${structured.authorName}/` : undefined,
+    takenAt: structured.takenAt,
+    sourceStrategy,
+  };
 }
 
 /**
@@ -1435,15 +1939,16 @@ async function readHtmlWithEarlyExit(res: Response, maxBytes = 1_800_000): Promi
       if (done) break;
       totalBytes += value.byteLength;
       html += decoder.decode(value, { stream: true });
-      // Stop reading bloated JS shells once we already exceed 320 KB with zero embed markers
+      // Stop reading bloated JS shells once we already exceed 750 KB with zero embed/data markers
       if (
-        totalBytes > 320_000 &&
+        totalBytes > 750_000 &&
         !html.includes('contextJSON') &&
         !html.includes('gql_data') &&
         !html.includes('EmbeddedMedia') &&
         !html.includes('EmbedBrokenMedia') &&
         !html.includes('og:image') &&
         !html.includes('shortcode_media') &&
+        !html.includes('xdt_api__v1__media__shortcode__web_info') &&
         (html.includes('ScheduledServerJS') || html.includes('data-sjs') || html.includes('Polaris'))
       ) {
         try {
@@ -1476,12 +1981,15 @@ async function readHtmlWithEarlyExit(res: Response, maxBytes = 1_800_000): Promi
 async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promise<ParsedPostPayload> {
   const startedAt = Date.now();
   const initialInfo = extractShortcodeFromUrl(safeUrl.toString());
+  const initialScKey = getShortcodeCacheKey(initialInfo.shortcode);
 
   if (!skipCache) {
-    const cached = getCachedPost(initialInfo.canonicalUrl);
+    const cached = getCachedPost(initialInfo.canonicalUrl, initialInfo.shortcode);
     if (cached) return cached;
 
-    const existingFlight = inFlightPostFetches.get(initialInfo.canonicalUrl);
+    const existingFlight =
+      inFlightPostFetches.get(initialInfo.canonicalUrl) ||
+      (initialScKey ? inFlightPostFetches.get(initialScKey) : undefined);
     if (existingFlight) return existingFlight;
   }
 
@@ -1512,8 +2020,9 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
 
     // Resolve /share/p/... and /share/reel/... mobile share links first
     let { shortcode, isReel, canonicalUrl } = initialInfo;
+    let resolvedFromShare = false;
     if (isShareInstagramUrl(safeUrl.toString()) && timeLeft() > 1500) {
-      await acquireUpstreamSlot();
+      await acquireUpstreamSlot('other');
       try {
         const resolved = await resolveShareRedirectIfNeeded(safeUrl, Math.min(2500, timeLeft() - 1000));
         if (resolved.blocked) {
@@ -1534,11 +2043,14 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
           setCachedPost(initialInfo.canonicalUrl, blockedPayload);
           return blockedPayload;
         }
+        if (resolved.canonicalUrl && resolved.canonicalUrl !== initialInfo.canonicalUrl && !isShareInstagramUrl(resolved.canonicalUrl)) {
+          resolvedFromShare = true;
+        }
         shortcode = resolved.shortcode;
         isReel = resolved.isReel;
         canonicalUrl = resolved.canonicalUrl;
       } finally {
-        releaseUpstreamSlot();
+        releaseUpstreamSlot('other');
       }
       if (!skipCache) {
         const cachedResolved = getCachedPost(canonicalUrl);
@@ -1565,20 +2077,36 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
 
     const attachDiagnostic = (p: ParsedPostPayload, overrideReason?: string): ParsedPostPayload => {
       const targetUrl = p.mediaUrl || p.thumbnailUrl || p.slides?.[0]?.url;
+      const isPartial = Boolean(p.isPartialMetadata || (p.success && p.sourceStrategy === 'oembed'));
+      const effectiveReason =
+        overrideReason ||
+        p.reasonCode ||
+        (p.success
+          ? isPartial
+            ? 'oembed_partial'
+            : 'ok'
+          : p.statusType === 'not_found'
+          ? 'deleted_404'
+          : p.statusType === 'private_or_login' && sawBrokenEmbed
+          ? 'embed_blocked'
+          : p.statusType);
       return {
         ...p,
+        isPartialMetadata: isPartial,
+        resolvedCanonicalUrl: resolvedFromShare ? canonicalUrl : p.resolvedCanonicalUrl,
         diagnostic: {
           strategy: p.sourceStrategy || winningStrategy,
           uaLabel: winningUaLabel,
           httpStatus: lastHttpStatus,
           statusType: p.statusType,
-          reasonCode: overrideReason || (p.success ? 'ok' : p.statusType),
+          reasonCode: effectiveReason,
           elapsedMs: Date.now() - startedAt,
-          resolvedUrl: winningResolvedUrl,
+          resolvedUrl: canonicalUrl || winningResolvedUrl,
           slidesFound: p.slides?.length || (p.success ? 1 : 0),
           oeExpiryMs: extractCdnExpiryMs(targetUrl),
           errorReason: p.success ? undefined : p.message,
           fetchedAt: Date.now(),
+          isPartialMetadata: isPartial,
         },
       };
     };
@@ -1598,18 +2126,354 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
       }
     };
 
+    let sawConfirmedLoginRedirect = false;
+    let sawConfirmedNotFound = false;
+
     const isPayloadComplete = (payload: ParsedPostPayload | null): boolean => {
       if (!payload?.success) return false;
       const needsCarouselFallback =
         payload.mediaType === 'carousel' && (!payload.slides || payload.slides.length <= 1);
-      return Boolean(payload.caption) && Boolean(payload.thumbnailUrl) && !needsCarouselFallback;
+      const needsVideoFallback =
+        (isReel || payload.mediaType === 'video') &&
+        (!payload.mediaUrl ||
+          (!/\.(mp4|mov|webm|m4v)(\?|$)/i.test(payload.mediaUrl) &&
+            !/video_dashinit|xpv_progressive/i.test(payload.mediaUrl)));
+      // Do NOT require caption: captionless posts are common and requiring it triggered 7 extra redundant upstream calls per post!
+      return (
+        Boolean(payload.thumbnailUrl) &&
+        !needsCarouselFallback &&
+        !needsVideoFallback
+      );
     };
 
+    let sawAgeRestricted = false;
+    let ageRestrictedPayload: ParsedPostPayload | null = null;
+    let oembedAttempted = false;
+    let oembedCachedOutcome: 'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss' | null = null;
+    let oembedFlight: Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> | null = null;
+
+    // Helper: Live official public oEmbed endpoint (/api/v1/oembed/?url=...) — fast tiny JSON,
+    // works even when /embed/captioned/ returns a shell or is restricted, and exposes geoblock_required / 404.
+    const runOEmbedApi = async (): Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> => {
+      if (oembedCachedOutcome !== null) return oembedCachedOutcome;
+      if (oembedFlight) return oembedFlight;
+      if (!shortcode || sawRateLimit || timeLeft() < 800) return 'miss';
+      oembedAttempted = true;
+      oembedFlight = (async () => {
+        const targetUrl = `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(canonicalUrl)}`;
+        await acquireUpstreamSlot('oembed');
+      try {
+        const timeoutMs = Math.min(3500, Math.max(700, timeLeft() - 250));
+        const res = await fetchWithSafeRedirects(
+          new URL(targetUrl),
+          {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+            Accept: 'application/json,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          'instagram',
+          timeoutMs
+        );
+        lastHttpStatus = res.status;
+        if (res.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+          recordServerSignal('rate_limit', retryAfterMs);
+          recordStrategyOutcome('oembed', 'fail');
+          sawRateLimit = true;
+          recordResult(
+            {
+              success: false,
+              statusType: 'rate_limited',
+              shortcode,
+              canonicalUrl,
+              retryAfterMs,
+              message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+              sourceStrategy: 'oembed',
+            },
+            'oembed',
+            targetUrl
+          );
+          return 'rate_limited';
+        }
+        if (res.status === 400 || res.status === 403) {
+          const body = await readTextWithCap(res, 16_384);
+          const geoblock = parseGeoblockPayload(body, shortcode, canonicalUrl);
+          if (geoblock) {
+            sawAgeRestricted = true;
+            ageRestrictedPayload = geoblock;
+            winningStrategy = 'oembed';
+            winningUaLabel = 'oembed';
+            return 'age_restricted';
+          }
+          recordStrategyOutcome('oembed', 'fail');
+          return 'miss';
+        }
+        if (res.status === 404) {
+          const body = await readTextWithCap(res, 16_384);
+          if (/no media match/i.test(body)) {
+            sawConfirmedNotFound = true;
+            recordStrategyOutcome('oembed', 'fail');
+            return 'not_found';
+          }
+          recordStrategyOutcome('oembed', 'fail');
+          return 'miss';
+        }
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location') || '';
+          if (loc && isLoginOrChallengePath(new URL(loc, canonicalUrl).pathname)) {
+            sawConfirmedLoginRedirect = true;
+          }
+          recordStrategyOutcome('oembed', 'fail');
+          return 'miss';
+        }
+        if (!res.ok) {
+          recordStrategyOutcome('oembed', 'fail');
+          return 'miss';
+        }
+        const rawText = await readTextWithCap(res, 250_000);
+        const parsed = parseOEmbedPayload(rawText, shortcode, canonicalUrl, isReel);
+        if (parsed?.reasonCode === 'age_restricted') {
+          sawAgeRestricted = true;
+          ageRestrictedPayload = parsed;
+          winningStrategy = 'oembed';
+          winningUaLabel = 'oembed';
+          return 'age_restricted';
+        }
+        if (parsed?.statusType === 'rate_limited') {
+          recordServerSignal('rate_limit', parsed.retryAfterMs);
+          recordStrategyOutcome('oembed', 'fail');
+          sawRateLimit = true;
+          recordResult(parsed, 'oembed', targetUrl);
+          return 'rate_limited';
+        }
+        if (parsed?.statusType === 'not_found') {
+          sawConfirmedNotFound = true;
+          recordStrategyOutcome('oembed', 'fail');
+          return 'not_found';
+        }
+        if (parsed?.success) {
+          recordStrategyOutcome('oembed', 'ok');
+          recordServerSignal('ok');
+          recordResult(parsed, 'oembed', targetUrl);
+          return 'ok';
+        }
+        recordStrategyOutcome('oembed', 'fail');
+        return 'miss';
+      } catch {
+        recordStrategyOutcome('oembed', 'fail');
+        return 'miss';
+      } finally {
+        releaseUpstreamSlot('oembed');
+      }
+      })();
+      const outcome = await oembedFlight;
+      oembedCachedOutcome = outcome;
+      oembedFlight = null;
+      return outcome;
+    };
+
+    // Helper: Persisted anonymous GraphQL query strategy (fast tiny JSON payload, full carousels & Reels)
+    const runPersistedGraphQl = async (maxQueries = 2): Promise<boolean> => {
+      if (!shortcode || sawRateLimit || timeLeft() < 800) return false;
+      const queryOrder = getPreferredGraphQlOrder().slice(0, maxQueries);
+      const tokens = getActiveAnonTokens();
+
+      for (const qIdx of queryOrder) {
+        if (timeLeft() < 700 || sawRateLimit) break;
+        const spec = IG_GRAPHQL_QUERIES[qIdx];
+        if (!spec) continue;
+
+        const form = new URLSearchParams({
+          av: '0',
+          __d: 'www',
+          __user: '0',
+          __a: '1',
+          dpr: '2',
+          fb_api_caller_class: 'RelayModern',
+          fb_api_req_friendly_name: spec.friendlyName,
+          variables: JSON.stringify(spec.buildVariables(shortcode)),
+          server_timestamps: 'true',
+          doc_id: spec.docId,
+        });
+        if (tokens.lsdToken) form.set('lsd', tokens.lsdToken);
+
+        const headers: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+          Accept: '*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-IG-App-ID': IG_WEB_APP_ID,
+          'X-FB-Friendly-Name': spec.friendlyName,
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: 'https://www.instagram.com',
+          Referer: canonicalUrl,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+        };
+        if (tokens.csrfToken) {
+          headers['X-CSRFToken'] = tokens.csrfToken;
+          headers.Cookie = `csrftoken=${tokens.csrfToken}`;
+        }
+        if (tokens.lsdToken) {
+          headers['X-FB-LSD'] = tokens.lsdToken;
+        }
+
+        await acquireUpstreamSlot('other');
+        try {
+          const timeoutMs = Math.min(FETCH_CONFIG.GRAPHQL_TIMEOUT_MS, Math.max(600, timeLeft() - 250));
+          const res = await fetch('https://www.instagram.com/graphql/query', {
+            method: 'POST',
+            headers,
+            body: form.toString(),
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          lastHttpStatus = res.status;
+          captureAnonTokensFromHeaders(res.headers);
+
+          if (res.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+            recordServerSignal('rate_limit', retryAfterMs);
+            recordStrategyOutcome('graphql', 'fail');
+            recordDocIdOutcome(spec.id, false);
+            sawRateLimit = true;
+            recordResult(
+              {
+                success: false,
+                statusType: 'rate_limited',
+                shortcode,
+                canonicalUrl,
+                retryAfterMs,
+                message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+                sourceStrategy: 'graphql',
+              },
+              `graphql:${spec.id}`,
+              'https://www.instagram.com/graphql/query'
+            );
+            return false;
+          }
+
+          if (!res.ok) {
+            recordDocIdOutcome(spec.id, false);
+            recordStrategyOutcome('graphql', 'fail');
+            continue;
+          }
+
+          const rawText = await readTextWithCap(res, FETCH_CONFIG.MAX_GRAPHQL_JSON_BYTES);
+          const parsed = parseGraphQlPostPayload(rawText, shortcode, canonicalUrl, isReel, 'graphql');
+          if (parsed?.statusType === 'rate_limited') {
+            recordServerSignal('rate_limit', parsed.retryAfterMs);
+            recordDocIdOutcome(spec.id, false);
+            recordStrategyOutcome('graphql', 'fail');
+            sawRateLimit = true;
+            recordResult(parsed, `graphql:${spec.id}`, 'https://www.instagram.com/graphql/query');
+            return false;
+          }
+          if (parsed?.success) {
+            recordDocIdOutcome(spec.id, true);
+            recordStrategyOutcome('graphql', 'ok');
+            recordServerSignal('ok');
+            recordResult(parsed, `graphql:${spec.id}`, 'https://www.instagram.com/graphql/query');
+            return isPayloadComplete(bestPayload);
+          }
+          recordDocIdOutcome(spec.id, false);
+          recordStrategyOutcome('graphql', 'fail');
+        } catch {
+          recordDocIdOutcome(spec.id, false);
+          recordStrategyOutcome('graphql', 'fail');
+        } finally {
+          releaseUpstreamSlot('other');
+        }
+      }
+      return isPayloadComplete(bestPayload);
+    };
+
+    // Helper: /api/v1/media/{mediaId}/info/ fallback using deterministic shortcode -> BigInt media ID
+    const runMediaInfoApi = async (): Promise<boolean> => {
+      const mediaId = shortcodeToMediaId(shortcode);
+      if (!mediaId || sawRateLimit || timeLeft() < 900) return false;
+      const tokens = getActiveAnonTokens();
+      const targetUrl = `https://www.instagram.com/api/v1/media/${mediaId}/info/`;
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'X-IG-App-ID': IG_WEB_APP_ID,
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: canonicalUrl,
+      };
+      if (tokens.csrfToken) {
+        headers['X-CSRFToken'] = tokens.csrfToken;
+        headers.Cookie = `csrftoken=${tokens.csrfToken}`;
+      }
+
+      await acquireUpstreamSlot('other');
+      try {
+        const timeoutMs = Math.min(FETCH_CONFIG.MEDIA_INFO_TIMEOUT_MS, Math.max(600, timeLeft() - 250));
+        const res = await fetchWithSafeRedirects(new URL(targetUrl), headers, 'instagram', timeoutMs);
+        lastHttpStatus = res.status;
+        captureAnonTokensFromHeaders(res.headers);
+        if (res.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+          recordServerSignal('rate_limit', retryAfterMs);
+          recordStrategyOutcome('media-info', 'fail');
+          sawRateLimit = true;
+          return false;
+        }
+        if (!res.ok) {
+          recordStrategyOutcome('media-info', 'fail');
+          return false;
+        }
+        const rawText = await readTextWithCap(res, FETCH_CONFIG.MAX_GRAPHQL_JSON_BYTES);
+        const parsed = parseGraphQlPostPayload(rawText, shortcode, canonicalUrl, isReel, 'media-info');
+        if (parsed?.statusType === 'rate_limited') {
+          recordServerSignal('rate_limit', parsed.retryAfterMs);
+          recordStrategyOutcome('media-info', 'fail');
+          sawRateLimit = true;
+          return false;
+        }
+        if (parsed?.success) {
+          recordStrategyOutcome('media-info', 'ok');
+          recordServerSignal('ok');
+          recordResult(parsed, 'media-info', targetUrl);
+          return isPayloadComplete(bestPayload);
+        }
+        recordStrategyOutcome('media-info', 'fail');
+      } catch {
+        recordStrategyOutcome('media-info', 'fail');
+      } finally {
+        releaseUpstreamSlot('other');
+      }
+      return isPayloadComplete(bestPayload);
+    };
+
+    const cacheAndReturn = (payload: ParsedPostPayload): ParsedPostPayload => {
+      const finalPayload = attachDiagnostic(payload);
+      setCachedPost(canonicalUrl, finalPayload);
+      if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
+      return finalPayload;
+    };
+
+    // Adaptive routing: if embed has repeatedly returned Polaris shells while GraphQL succeeded, try GraphQL first
+    if (shortcode && shouldPreferGraphQlFirst() && timeLeft() > 1000) {
+      const gqlDone = await runPersistedGraphQl(2);
+      if (gqlDone && bestPayload?.success) {
+        return cacheAndReturn(bestPayload);
+      }
+    }
+
     // Strategy 1: Adaptive single-request fast path on /embed/captioned/
-    if (shortcode && timeLeft() > 700) {
+    if (shortcode && timeLeft() > 700 && !sawRateLimit) {
       const primaryCandidate = isReel
         ? `https://www.instagram.com/reel/${shortcode}/embed/captioned/`
         : `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
+      const alternateTypeCandidate = isReel
+        ? `https://www.instagram.com/p/${shortcode}/embed/captioned/`
+        : `https://www.instagram.com/reel/${shortcode}/embed/captioned/`;
       const secondaryCandidate = isReel
         ? `https://www.instagram.com/p/${shortcode}/embed/captioned/`
         : `https://www.instagram.com/p/${shortcode}/embed/`;
@@ -1627,7 +2491,7 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
         retryAfterMs?: number;
       }> => {
         const ua = EMBED_USER_AGENTS[uaIdx] || EMBED_USER_AGENTS[0];
-        await acquireUpstreamSlot();
+        await acquireUpstreamSlot('embed');
         try {
           const res = await fetchWithSafeRedirects(
             new URL(urlStr),
@@ -1636,9 +2500,11 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
             timeoutMs
           );
           lastHttpStatus = res.status;
+          captureAnonTokensFromHeaders(res.headers);
           if (res.status === 429) {
             const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
             recordServerSignal('rate_limit', retryAfterMs);
+            recordStrategyOutcome('embed', 'fail');
             return {
               payload: {
                 success: false,
@@ -1656,6 +2522,15 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
             };
           }
           if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get('location') || '';
+            try {
+              if (loc && isLoginOrChallengePath(new URL(loc, urlStr).pathname)) {
+                sawConfirmedLoginRedirect = true;
+              }
+            } catch {
+              // ignore
+            }
+            recordStrategyOutcome('embed', 'fail');
             return {
               payload: {
                 success: false,
@@ -1665,15 +2540,17 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
                 message: 'Private or login-only on Instagram. Your bookmark is still saved.',
               },
               shell: false,
-              broken: true,
+              broken: false,
               rateLimited: false,
               httpStatus: res.status,
             };
           }
           if (res.ok) {
             const html = await readHtmlWithEarlyExit(res);
+            captureAnonTokensFromHtml(html);
             if (isPolarisShellHtml(html)) {
               recordUaOutcome(uaIdx, 'shell');
+              recordStrategyOutcome('embed', 'shell');
               recordServerSignal('shell');
               return { payload: null, shell: true, broken: false, rateLimited: false, httpStatus: res.status };
             }
@@ -1681,54 +2558,96 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
             const payload = parseEmbedHtml(html, shortcode, canonicalUrl, isReel);
             if (payload?.success) {
               recordUaOutcome(uaIdx, 'ok');
+              recordStrategyOutcome('embed', 'ok');
               recordServerSignal('ok');
             } else {
               recordUaOutcome(uaIdx, 'fail');
+              recordStrategyOutcome('embed', 'fail');
             }
             return { payload, shell: false, broken, rateLimited: false, httpStatus: res.status };
           }
           recordUaOutcome(uaIdx, 'fail');
+          recordStrategyOutcome('embed', 'fail');
           return { payload: null, shell: false, broken: false, rateLimited: false, httpStatus: res.status };
         } finally {
-          releaseUpstreamSlot();
+          releaseUpstreamSlot('embed');
         }
       };
 
       const uaOrder = getPreferredUaOrder();
       const firstUaIdx = uaOrder[0];
 
+      // Hedged request racing: start /embed/captioned/ immediately; if it hasn't settled within
+      // OEMBED_HEDGE_DELAY_MS (850ms), start /api/v1/oembed/ in parallel on its own semaphore!
+      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+      let hedgePromise: Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> | null = null;
       try {
-        const firstTimeout = Math.min(4200, Math.max(900, timeLeft() - 600));
+        const firstTimeout = Math.min(FETCH_CONFIG.EMBED_FIRST_TIMEOUT_MS, Math.max(900, timeLeft() - 600));
+        hedgeTimer = setTimeout(() => {
+          if (!sawRateLimit && timeLeft() > 1000) {
+            hedgePromise = runOEmbedApi();
+          }
+        }, FETCH_CONFIG.OEMBED_HEDGE_DELAY_MS);
         const first = await fetchEmbedCandidate(primaryCandidate, firstUaIdx, firstTimeout);
+        if (hedgeTimer) {
+          clearTimeout(hedgeTimer);
+          hedgeTimer = null;
+        }
         if (first.rateLimited) sawRateLimit = true;
         if (first.shell) sawPolarisShell = true;
         if (first.broken) sawBrokenEmbed = true;
+        if (first.payload?.statusType === 'not_found') sawConfirmedNotFound = true;
         recordResult(first.payload, EMBED_UA_LABELS[firstUaIdx], primaryCandidate);
       } catch {
+        if (hedgeTimer) {
+          clearTimeout(hedgeTimer);
+          hedgeTimer = null;
+        }
         // Proceed to targeted fallback
       }
 
       if (isPayloadComplete(bestPayload)) {
-        const finalPayload = attachDiagnostic(bestPayload!);
-        setCachedPost(canonicalUrl, finalPayload);
-        if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
-        return finalPayload;
+        return cacheAndReturn(bestPayload!);
       }
 
-      // Targeted fallback cascade using adaptive UA order
-      if (!sawRateLimit && (!bestPayload?.success || sawPolarisShell || !isPayloadComplete(bestPayload))) {
-        const fallbacks: { url: string; uaIdx: number }[] = sawBrokenEmbed
-          ? [{ url: secondaryCandidate, uaIdx: uaOrder[1] ?? 1 }]
+      // Fast live fallback: /api/v1/oembed/ (reuse hedged flight if already running!)
+      if (!sawRateLimit && !bestPayload?.success && timeLeft() > 1000) {
+        const oembedOutcome = hedgePromise ? await hedgePromise : await runOEmbedApi();
+        if (oembedOutcome === 'age_restricted' && ageRestrictedPayload && !bestPayload?.success) {
+          // Account-level age/region gating cannot be bypassed anonymously; short-circuit immediately to save rate-limit budget.
+          return cacheAndReturn(ageRestrictedPayload);
+        }
+        if (oembedOutcome === 'ok' && isPayloadComplete(bestPayload)) {
+          return cacheAndReturn(bestPayload!);
+        }
+      }
+
+      // Targeted embed fallback cascade using adaptive UA order + /p/ <-> /reel/ swap
+      // (runs when embed failed, returned a shell, or returned incomplete video/carousel metadata)
+      if (!sawRateLimit && !sawAgeRestricted && (!bestPayload?.success || sawPolarisShell || !isPayloadComplete(bestPayload))) {
+        const rawFallbacks: { url: string; uaIdx: number }[] = sawBrokenEmbed
+          ? [
+              { url: alternateTypeCandidate, uaIdx: uaOrder[1] ?? 1 },
+              { url: secondaryCandidate, uaIdx: uaOrder[2] ?? 2 },
+            ]
           : [
-              { url: secondaryCandidate, uaIdx: firstUaIdx },
+              { url: alternateTypeCandidate, uaIdx: firstUaIdx },
+              { url: secondaryCandidate, uaIdx: uaOrder[1] ?? 1 },
               { url: primaryCandidate, uaIdx: uaOrder[1] ?? 1 },
               { url: secondaryCandidate, uaIdx: uaOrder[2] ?? 2 },
             ];
+        const seenStep = new Set<string>([`${primaryCandidate}|${firstUaIdx}`]);
+        const fallbacks = rawFallbacks.filter(step => {
+          const key = `${step.url}|${step.uaIdx}`;
+          if (seenStep.has(key)) return false;
+          seenStep.add(key);
+          return true;
+        });
 
         for (const step of fallbacks) {
-          if (timeLeft() < 900) break;
+          if (timeLeft() < 1000) break;
           try {
-            const retryTimeout = Math.min(2800, Math.max(700, timeLeft() - 350));
+            const retryTimeout = Math.min(2800, Math.max(800, timeLeft() - 400));
             const res = await fetchEmbedCandidate(step.url, step.uaIdx, retryTimeout);
             if (res.rateLimited) {
               sawRateLimit = true;
@@ -1739,13 +2658,7 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
             if (res.broken && !res.payload?.success) sawBrokenEmbed = true;
             recordResult(res.payload, EMBED_UA_LABELS[step.uaIdx], step.url);
             if (isPayloadComplete(bestPayload)) {
-              const finalPayload = attachDiagnostic(bestPayload!);
-              setCachedPost(canonicalUrl, finalPayload);
-              if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
-              return finalPayload;
-            }
-            if (sawBrokenEmbed && res.broken && !bestPayload?.success) {
-              break;
+              return cacheAndReturn(bestPayload!);
             }
           } catch {
             // Continue to next fallback
@@ -1753,191 +2666,256 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
         }
       }
 
+      // Only probe GraphQL when we actually have anonymous session tokens or GraphQL has previously succeeded
+      const hasAnonTokens = Boolean(getActiveAnonTokens().csrfToken || getActiveAnonTokens().lsdToken);
+      if (
+        !sawRateLimit &&
+        !isPayloadComplete(bestPayload) &&
+        timeLeft() > 1400 &&
+        (hasAnonTokens || strategyHealthStats.graphql.ok > 0)
+      ) {
+        const gqlDone = await runPersistedGraphQl(1);
+        if (gqlDone && bestPayload?.success) {
+          return cacheAndReturn(bestPayload);
+        }
+      }
+
+      // Try /api/v1/media/{mediaId}/info/ if still incomplete and not rate-limited
+      if (!sawRateLimit && !bestPayload?.success && timeLeft() > 1200) {
+        const infoDone = await runMediaInfoApi();
+        if (infoDone && bestPayload?.success) {
+          return cacheAndReturn(bestPayload);
+        }
+      }
+
       if (bestPayload?.success && isPayloadComplete(bestPayload)) {
-        const finalPayload = attachDiagnostic(bestPayload);
-        setCachedPost(canonicalUrl, finalPayload);
-        if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalPayload);
-        return finalPayload;
+        return cacheAndReturn(bestPayload);
       } else if (!bestPayload?.success && sawRateLimit && fallbackNegative) {
         const finalNeg = attachDiagnostic(fallbackNegative);
         setCachedPost(canonicalUrl, finalNeg);
         return finalNeg;
-      } else if (!bestPayload?.success && fallbackNegative?.statusType === 'not_found') {
-        const finalNeg = attachDiagnostic(fallbackNegative);
-        setCachedPost(canonicalUrl, finalNeg);
-        return finalNeg;
       }
     }
 
-    // Strategy 2: Public Post HTML (stops immediately on login/challenge redirect)
-    if (timeLeft() > 900 && !sawBrokenEmbed && !sawRateLimit) {
-      await acquireUpstreamSlot();
-      try {
-        const cleanTarget = new URL(canonicalUrl);
-        const htmlTimeout = Math.min(2800, Math.max(700, timeLeft() - 250));
-        const htmlRes = await fetchWithSafeRedirects(
-          cleanTarget,
-          {
-            'User-Agent': EMBED_USER_AGENTS[2],
-            'Accept-Language': 'en-US,en;q=0.9',
-          },
-          'instagram',
-          htmlTimeout
-        );
-        lastHttpStatus = htmlRes.status;
+    // Strategy 2: Public Post HTML (still runs when embed is disabled or oEmbed returned 404 — many public posts allow OpenGraph crawlers!)
+    if (timeLeft() > 900 && !sawRateLimit && !sawAgeRestricted) {
+      const htmlUaCandidates = [1, 2]; // facebookexternalhit, googlebot
+      let confirmedNotFound = false;
+      for (const uaIdx of htmlUaCandidates) {
+        if (timeLeft() < 750 || sawRateLimit || bestPayload?.success) break;
+        const ua = EMBED_USER_AGENTS[uaIdx] || EMBED_USER_AGENTS[2];
+        const uaLabel = EMBED_UA_LABELS[uaIdx] || 'googlebot';
+        await acquireUpstreamSlot('other');
+        try {
+          const cleanTarget = new URL(canonicalUrl);
+          const htmlTimeout = Math.min(2600, Math.max(700, timeLeft() - 250));
+          const htmlRes = await fetchWithSafeRedirects(
+            cleanTarget,
+            {
+              'User-Agent': ua,
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            'instagram',
+            htmlTimeout
+          );
+          lastHttpStatus = htmlRes.status;
+          captureAnonTokensFromHeaders(htmlRes.headers);
 
-        if (htmlRes.status >= 300 && htmlRes.status < 400) {
-          if (bestPayload?.success) {
-            const finalOk = attachDiagnostic(bestPayload);
-            setCachedPost(canonicalUrl, finalOk);
-            return finalOk;
-          }
-          const privatePayload = attachDiagnostic({
-            success: false,
-            statusType: 'private_or_login',
-            shortcode,
-            canonicalUrl,
-            message: 'Private or login-only on Instagram. Your bookmark is still saved.',
-          });
-          setCachedPost(canonicalUrl, privatePayload);
-          return privatePayload;
-        }
-
-        if (htmlRes.status === 429) {
-          const retryAfterMs = parseRetryAfterMs(htmlRes.headers.get('retry-after'));
-          recordServerSignal('rate_limit', retryAfterMs);
-          if (bestPayload?.success) {
-            const finalOk = attachDiagnostic(bestPayload);
-            setCachedPost(canonicalUrl, finalOk);
-            return finalOk;
-          }
-          const rateLimited = attachDiagnostic({
-            success: false,
-            statusType: 'rate_limited',
-            shortcode,
-            canonicalUrl,
-            retryAfterMs,
-            message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
-          });
-          setCachedPost(canonicalUrl, rateLimited);
-          return rateLimited;
-        }
-
-        if (htmlRes.status === 404 && !bestPayload?.success) {
-          const notFound = attachDiagnostic({
-            success: false,
-            statusType: 'not_found',
-            shortcode,
-            canonicalUrl,
-            message: 'This post looks deleted or unavailable on Instagram.',
-          });
-          setCachedPost(canonicalUrl, notFound);
-          return notFound;
-        }
-
-        if (htmlRes.ok) {
-          const html = await readHtmlWithEarlyExit(htmlRes);
-
-          if (html.includes('/accounts/login') || html.includes('Login • Instagram')) {
-            const privatePayload = attachDiagnostic({
-              success: false,
-              statusType: 'private_or_login',
-              shortcode,
-              canonicalUrl,
-              message: 'Private or login-only on Instagram. Your bookmark is still saved.',
-            });
-            setCachedPost(canonicalUrl, privatePayload);
-            return privatePayload;
-          }
-
-          const embedded = parseEmbedHtml(html, shortcode, canonicalUrl, isReel);
-          if (embedded?.success) {
-            recordResult(embedded, 'googlebot', canonicalUrl);
-          }
-
-          const jsonLd = extractJsonLdPost(html, shortcode, canonicalUrl, isReel);
-          if (jsonLd?.success) {
-            recordResult(jsonLd, 'googlebot', canonicalUrl);
-          }
-
-          const ogImage = extractMetaTag(html, ['og:image', 'twitter:image']);
-          const ogVideo = extractMetaTag(html, ['og:video', 'og:video:secure_url']);
-          const ogTitle = extractMetaTag(html, ['og:title', 'twitter:title']);
-          const ogDesc = extractMetaTag(html, ['og:description', 'description', 'og:image:alt']);
-          const ogWidth = normalizePositiveDim(extractMetaTag(html, ['og:image:width']));
-          const ogHeight = normalizePositiveDim(extractMetaTag(html, ['og:image:height']));
-
-          const fallbackImage = ogImage && validateAllowedUrl(ogImage, 'proxy') ? ogImage : undefined;
-
-          let authorName: string | undefined;
-          let caption = ogDesc;
-          if (ogTitle) {
-            const handleMatch = ogTitle.match(/@([A-Za-z0-9_.]+)/);
-            if (handleMatch?.[1]) authorName = handleMatch[1];
-            const quoteMatch = ogTitle.match(/:\s*["“]([\s\S]+)["”]$/);
-            if (quoteMatch?.[1] && (!caption || quoteMatch[1].length > caption.length)) {
-              caption = quoteMatch[1];
+          if (htmlRes.status >= 300 && htmlRes.status < 400) {
+            if (bestPayload?.success) {
+              return cacheAndReturn(bestPayload);
             }
-          }
-          if (ogDesc) {
-            const descHandle = ogDesc.match(/-\s*([A-Za-z0-9_.]+)\s+on\s+/i);
-            if (!authorName && descHandle?.[1]) authorName = descHandle[1];
-            const descCaption = ogDesc.match(/:\s*["“]([\s\S]+)["”]$/);
-            if (descCaption?.[1]) caption = descCaption[1];
+            continue;
           }
 
-          if (fallbackImage) {
-            const ogPayload: ParsedPostPayload = {
-              success: true,
-              statusType: 'ok',
+          if (htmlRes.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(htmlRes.headers.get('retry-after'));
+            recordServerSignal('rate_limit', retryAfterMs);
+            if (bestPayload?.success) {
+              return cacheAndReturn(bestPayload);
+            }
+            const rateLimited = attachDiagnostic({
+              success: false,
+              statusType: 'rate_limited',
               shortcode,
               canonicalUrl,
-              thumbnailUrl: fallbackImage,
-              mediaUrl: ogVideo && validateAllowedUrl(ogVideo, 'proxy') ? ogVideo : fallbackImage,
-              mediaType: isReel || ogVideo ? 'video' : 'image',
-              width: ogWidth,
-              height: ogHeight,
-              caption,
-              title: caption || ogTitle,
-              description: ogDesc,
-              authorName,
-              authorUrl: authorName ? `https://www.instagram.com/${authorName}/` : undefined,
-              sourceStrategy: 'opengraph',
-            };
-            recordResult(ogPayload, 'googlebot', canonicalUrl);
+              retryAfterMs,
+              message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+            });
+            setCachedPost(canonicalUrl, rateLimited);
+            return rateLimited;
           }
 
-          if (bestPayload?.success) {
-            recordServerSignal('ok');
-            const finalOk = attachDiagnostic(bestPayload);
-            setCachedPost(canonicalUrl, finalOk);
-            if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalOk);
-            return finalOk;
+          if (htmlRes.status === 404) {
+            confirmedNotFound = true;
+            break;
           }
+
+          if (htmlRes.ok) {
+            const html = await readHtmlWithEarlyExit(htmlRes);
+            captureAnonTokensFromHtml(html);
+
+            const hasPostMarkers =
+              html.includes('og:image') ||
+              html.includes('og:video') ||
+              html.includes('shortcode_media') ||
+              html.includes('contextJSON') ||
+              html.includes('application/ld+json') ||
+              html.includes('xdt_api__v1__media');
+
+            if (!hasPostMarkers && (html.includes('Login • Instagram') || html.includes('action="/accounts/login/'))) {
+              continue;
+            }
+
+            const embedded = parseEmbedHtml(html, shortcode, canonicalUrl, isReel);
+            if (embedded?.success) {
+              recordResult(embedded, uaLabel, canonicalUrl);
+            }
+
+            const jsonLd = extractJsonLdPost(html, shortcode, canonicalUrl, isReel);
+            if (jsonLd?.success) {
+              recordResult(jsonLd, uaLabel, canonicalUrl);
+            }
+
+            const ogImage = extractMetaTag(html, ['og:image', 'twitter:image']);
+            const ogVideo = extractMetaTag(html, ['og:video', 'og:video:secure_url']);
+            const ogTitle = extractMetaTag(html, ['og:title', 'twitter:title']);
+            const ogDesc = extractMetaTag(html, ['og:description', 'description', 'og:image:alt']);
+            const ogWidth = normalizePositiveDim(extractMetaTag(html, ['og:image:width']));
+            const ogHeight = normalizePositiveDim(extractMetaTag(html, ['og:image:height']));
+
+            const fallbackImage = ogImage && validateAllowedUrl(ogImage, 'proxy') ? ogImage : undefined;
+
+            let authorName: string | undefined;
+            let caption = ogDesc;
+            if (ogTitle) {
+              const handleMatch = ogTitle.match(/@([A-Za-z0-9_.]+)/);
+              if (handleMatch?.[1]) authorName = handleMatch[1];
+              const quoteMatch = ogTitle.match(/:\s*["“]([\s\S]+)["”]$/);
+              if (quoteMatch?.[1] && (!caption || quoteMatch[1].length > caption.length)) {
+                caption = quoteMatch[1];
+              }
+            }
+            if (ogDesc) {
+              const descHandle = ogDesc.match(/-\s*([A-Za-z0-9_.]+)\s+on\s+/i);
+              if (!authorName && descHandle?.[1]) authorName = descHandle[1];
+              const descCaption = ogDesc.match(/:\s*["“]([\s\S]+)["”]$/);
+              if (descCaption?.[1]) caption = descCaption[1];
+            }
+
+            if (fallbackImage) {
+              const ogPayload: ParsedPostPayload = {
+                success: true,
+                statusType: 'ok',
+                shortcode,
+                canonicalUrl,
+                thumbnailUrl: fallbackImage,
+                mediaUrl: ogVideo && validateAllowedUrl(ogVideo, 'proxy') ? ogVideo : fallbackImage,
+                mediaType: isReel || ogVideo ? 'video' : 'image',
+                width: ogWidth,
+                height: ogHeight,
+                caption,
+                title: caption || ogTitle,
+                description: ogDesc,
+                authorName,
+                authorUrl: authorName ? `https://www.instagram.com/${authorName}/` : undefined,
+                sourceStrategy: 'opengraph',
+              };
+              recordResult(ogPayload, uaLabel, canonicalUrl);
+            }
+
+            if (bestPayload?.success) {
+              recordStrategyOutcome('html-og', 'ok');
+              recordServerSignal('ok');
+              return cacheAndReturn(bestPayload);
+            }
+            recordStrategyOutcome('html-og', 'fail');
+          }
+        } catch {
+          // Try next crawler UA
+        } finally {
+          releaseUpstreamSlot('other');
         }
-      } catch {
-        // Return bestPayload or unavailable
-      } finally {
-        releaseUpstreamSlot();
+      }
+
+      // Cross-verify HTML 404 via /api/v1/oembed/ before committing a permanent not_found status
+      if (confirmedNotFound && !bestPayload?.success && !oembedAttempted && timeLeft() > 900) {
+        const verified = await runOEmbedApi();
+        if (verified === 'age_restricted' && ageRestrictedPayload && !bestPayload?.success) {
+          return cacheAndReturn(ageRestrictedPayload);
+        }
+        if (verified === 'ok' && bestPayload?.success) {
+          return cacheAndReturn(bestPayload);
+        }
+      }
+      if ((confirmedNotFound || sawConfirmedNotFound) && !bestPayload?.success) {
+        const notFound = attachDiagnostic({
+          success: false,
+          statusType: 'not_found',
+          shortcode,
+          canonicalUrl,
+          message: 'Unavailable on Instagram web — it may be deleted, archived, or only viewable in the Instagram app.',
+        });
+        setCachedPost(canonicalUrl, notFound);
+        return notFound;
       }
     }
 
     if (bestPayload?.success) {
-      const finalOk = attachDiagnostic(bestPayload);
-      setCachedPost(canonicalUrl, finalOk);
-      if (initialInfo.canonicalUrl !== canonicalUrl) setCachedPost(initialInfo.canonicalUrl, finalOk);
-      return finalOk;
+      return cacheAndReturn(bestPayload);
     }
 
-    const unavailable = attachDiagnostic({
+    if (sawAgeRestricted && ageRestrictedPayload) {
+      return cacheAndReturn(ageRestrictedPayload);
+    }
+
+    if (sawConfirmedNotFound) {
+      const notFound = attachDiagnostic({
+        success: false,
+        statusType: 'not_found',
+        shortcode,
+        canonicalUrl,
+        message: 'Unavailable on Instagram web — it may be deleted, archived, or only viewable in the Instagram app.',
+      });
+      setCachedPost(canonicalUrl, notFound);
+      return notFound;
+    }
+
+    if (sawRateLimit) {
+      const rateLimited = attachDiagnostic({
+        success: false,
+        statusType: 'rate_limited',
+        shortcode,
+        canonicalUrl,
+        message: 'Instagram temporarily paused requests. Retrying automatically shortly.',
+      });
+      setCachedPost(canonicalUrl, rateLimited);
+      return rateLimited;
+    }
+
+    // Only classify as private_or_login when Instagram actually redirected to login or blocked embed directly.
+    // Otherwise return transient so the client retries instead of permanently marking a public post unavailable!
+    if (sawConfirmedLoginRedirect || sawBrokenEmbed) {
+      const unavailable = attachDiagnostic({
+        success: false,
+        statusType: 'private_or_login',
+        shortcode,
+        canonicalUrl,
+        message: sawBrokenEmbed
+          ? 'Instagram blocked embedded preview for this post (embedding may be off or login required). Open on Instagram to view.'
+          : 'Private or login-only on Instagram. Your bookmark is still saved.',
+      });
+      setCachedPost(canonicalUrl, unavailable);
+      return unavailable;
+    }
+
+    return attachDiagnostic({
       success: false,
-      statusType: 'private_or_login',
+      statusType: 'transient',
       shortcode,
       canonicalUrl,
-      message: 'Preview unavailable on Instagram right now. Use Open on Instagram to view it.',
+      message: 'Instagram did not return a preview in time — retrying automatically.',
     });
-    setCachedPost(canonicalUrl, unavailable);
-    return unavailable;
   };
 
   if (skipCache) {
@@ -1946,8 +2924,10 @@ async function fetchPublicInstagramPost(safeUrl: URL, skipCache = false): Promis
 
   const flight = runFetch().finally(() => {
     inFlightPostFetches.delete(initialInfo.canonicalUrl);
+    if (initialScKey) inFlightPostFetches.delete(initialScKey);
   });
   inFlightPostFetches.set(initialInfo.canonicalUrl, flight);
+  if (initialScKey) inFlightPostFetches.set(initialScKey, flight);
   return flight;
 }
 
@@ -1955,8 +2935,385 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
+  // CRITICAL: Nginx terminates TLS and forwards X-Forwarded-Proto: https.
+  app.set('trust proxy', 1);
   app.use(cors());
+  app.use(cookieParser());
   app.use(express.json({ limit: '10mb' }));
+
+  const OAUTH_SESSION_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const OAUTH_STATE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  const IG_OAUTH_AUTHORIZE_URL = 'https://www.instagram.com/oauth/authorize';
+  const IG_OAUTH_TOKEN_URL = 'https://api.instagram.com/oauth/access_token';
+  const IG_GRAPH_BASE_URL = 'https://graph.instagram.com/v22.0';
+  const IG_OAUTH_SCOPE = 'instagram_business_basic';
+
+  app.get('/api/auth/instagram/status', (req, res) => {
+    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+      ? req.cookies[SESSION_COOKIE_NAME]
+      : undefined;
+    const session = getInstagramSession(sid);
+    res.json({
+      configured: isInstagramOAuthConfigured(),
+      connected: Boolean(session),
+      redirectUri: getInstagramRedirectUri('/auth/callback'),
+      ...(session
+        ? {
+            user: session.user,
+            expiresAt: session.expiresAt,
+          }
+        : {}),
+    });
+  });
+
+  app.get('/api/auth/instagram/url', (_req, res) => {
+    const clientId = process.env['INSTAGRAM_CLIENT_ID']?.trim();
+    const clientSecret = process.env['INSTAGRAM_CLIENT_SECRET']?.trim();
+    if (!clientId || !clientSecret) {
+      res.status(400).json({
+        configured: false,
+        redirectUri: getInstagramRedirectUri('/auth/callback'),
+        error: 'INSTAGRAM_CLIENT_ID and INSTAGRAM_CLIENT_SECRET are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState();
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...OAUTH_STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: getInstagramRedirectUri('/auth/callback'),
+      response_type: 'code',
+      scope: IG_OAUTH_SCOPE,
+      state,
+    });
+
+    res.json({
+      configured: true,
+      url: `${IG_OAUTH_AUTHORIZE_URL}?${params.toString()}`,
+      redirectUri: getInstagramRedirectUri('/auth/callback'),
+    });
+  });
+
+  // Register both with and without trailing slash per AI Studio proxy guidance
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const error = typeof req.query['error_description'] === 'string'
+      ? req.query['error_description']
+      : typeof req.query['error'] === 'string'
+      ? req.query['error']
+      : undefined;
+    const rawCode = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = typeof req.cookies?.[STATE_COOKIE_NAME] === 'string'
+      ? req.cookies[STATE_COOKIE_NAME]
+      : undefined;
+
+    res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_OPTIONS);
+
+    if (error || !rawCode || !consumeOAuthState(state, stateNonce)) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, error || 'Invalid or expired sign-in state.'));
+      return;
+    }
+
+    const clientId = process.env['INSTAGRAM_CLIENT_ID']?.trim();
+    const clientSecret = process.env['INSTAGRAM_CLIENT_SECRET']?.trim();
+    if (!clientId || !clientSecret) {
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Instagram OAuth credentials are missing on the server.'));
+      return;
+    }
+
+    const code = sanitizeInstagramAuthCode(rawCode);
+    const redirectUri = getInstagramRedirectUri('/auth/callback');
+
+    try {
+      const tokenResp = await fetch(IG_OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          redirect_uri: redirectUri,
+          code,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      const tokenText = await tokenResp.text();
+      let tokenData: { access_token?: string; user_id?: string | number; error_message?: string } = {};
+      try {
+        tokenData = JSON.parse(tokenText);
+      } catch {
+        throw new Error('Instagram returned an unexpected token response.');
+      }
+
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error_message || 'Instagram token exchange failed.');
+      }
+
+      let finalAccessToken = tokenData.access_token;
+      let sessionTtlMs = 60 * 60 * 1000;
+
+      // Upgrade short-lived (1h) token to long-lived (60d) token when possible
+      try {
+        const exchangeUrl = new URL('https://graph.instagram.com/access_token');
+        exchangeUrl.searchParams.set('grant_type', 'ig_exchange_token');
+        exchangeUrl.searchParams.set('client_secret', clientSecret);
+        exchangeUrl.searchParams.set('access_token', tokenData.access_token);
+        const longResp = await fetch(exchangeUrl.toString(), {
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (longResp.ok) {
+          const longData = (await longResp.json()) as {
+            access_token?: string;
+            expires_in?: number;
+          };
+          if (longData.access_token) {
+            finalAccessToken = longData.access_token;
+            if (typeof longData.expires_in === 'number' && longData.expires_in > 0) {
+              sessionTtlMs = longData.expires_in * 1000;
+            } else {
+              sessionTtlMs = 60 * 24 * 60 * 60 * 1000;
+            }
+          }
+        }
+      } catch {
+        // Keep short-lived token if long-lived exchange fails
+      }
+
+      // Fetch authenticated user's profile info
+      let userProfile = {
+        id: String(tokenData.user_id || 'me'),
+        username: 'instagram_user',
+        accountType: undefined as string | undefined,
+        mediaCount: undefined as number | undefined,
+      };
+      try {
+        const meUrl = new URL(`${IG_GRAPH_BASE_URL}/me`);
+        meUrl.searchParams.set('fields', 'id,username,account_type,media_count');
+        meUrl.searchParams.set('access_token', finalAccessToken);
+        const meResp = await fetch(meUrl.toString(), {
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (meResp.ok) {
+          const me = (await meResp.json()) as {
+            id?: string;
+            username?: string;
+            account_type?: string;
+            media_count?: number;
+          };
+          userProfile = {
+            id: me.id ? String(me.id) : userProfile.id,
+            username: me.username ? String(me.username).replace(/^@/, '') : userProfile.username,
+            accountType: me.account_type ? String(me.account_type) : undefined,
+            mediaCount: typeof me.media_count === 'number' ? me.media_count : undefined,
+          };
+        }
+      } catch {
+        // Profile metadata is optional; proceed with session creation
+      }
+
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      saveInstagramSession(sessionId, finalAccessToken, userProfile, sessionTtlMs);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...OAUTH_SESSION_COOKIE_OPTIONS,
+        maxAge: sessionTtlMs,
+      });
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err: any) {
+      console.error('Instagram OAuth callback error:', err?.message || err);
+      // Avoid 502/503/504 because AI Studio's Nginx proxy intercepts them with warmup.html
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, err?.message || 'Instagram token exchange failed.'));
+    }
+  });
+
+  app.post('/api/auth/instagram/logout', (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+      ? req.cookies[SESSION_COOKIE_NAME]
+      : undefined;
+    deleteInstagramSession(sid);
+    res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTIONS);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/instagram/import-media', async (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+      ? req.cookies[SESSION_COOKIE_NAME]
+      : undefined;
+    const session = getInstagramSession(sid);
+    if (!session) {
+      res.status(401).json({ error: 'Not connected to Instagram.' });
+      return;
+    }
+
+    try {
+      const collected: {
+        id: string;
+        permalink: string;
+        mediaType: 'image' | 'video' | 'carousel';
+        mediaUrl?: string;
+        thumbnailUrl?: string;
+        slides?: { url: string; type: 'image' | 'video' }[];
+        caption: string;
+        username: string;
+        timestampMs?: number;
+      }[] = [];
+
+      let nextUrl: string | null = (() => {
+        const u = new URL(`${IG_GRAPH_BASE_URL}/me/media`);
+        u.searchParams.set(
+          'fields',
+          'id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,username,children{id,media_type,media_url,thumbnail_url}'
+        );
+        u.searchParams.set('limit', '50');
+        u.searchParams.set('access_token', session.accessToken);
+        return u.toString();
+      })();
+
+      let pages = 0;
+      const MAX_PAGES = 2; // Cap at 100 items per sync
+
+      while (nextUrl && pages < MAX_PAGES) {
+        pages += 1;
+        const parsedNext = new URL(nextUrl);
+        if (parsedNext.hostname !== 'graph.instagram.com' || parsedNext.protocol !== 'https:') {
+          break;
+        }
+        const mediaResp = await fetch(parsedNext.toString(), {
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (mediaResp.status === 401) {
+          deleteInstagramSession(sid);
+          res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTIONS);
+          res.status(401).json({ error: 'Instagram session expired. Please reconnect.' });
+          return;
+        }
+        if (!mediaResp.ok) {
+          throw new Error('Instagram Graph API could not return media.');
+        }
+
+        const payload = (await mediaResp.json()) as {
+          data?: any[];
+          paging?: { next?: string };
+        };
+
+        const rows = Array.isArray(payload.data) ? payload.data : [];
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          const permalink =
+            typeof row.permalink === 'string' && validateAllowedUrl(row.permalink, 'instagram')
+              ? row.permalink
+              : undefined;
+          if (!permalink) continue;
+
+          const rawType = String(row.media_type || '').toUpperCase();
+          const mediaType: 'image' | 'video' | 'carousel' =
+            rawType === 'CAROUSEL_ALBUM'
+              ? 'carousel'
+              : rawType === 'VIDEO'
+              ? 'video'
+              : 'image';
+
+          const safeMediaUrl =
+            typeof row.media_url === 'string' && validateAllowedUrl(row.media_url, 'proxy')
+              ? row.media_url
+              : undefined;
+          const safeThumbUrl =
+            typeof row.thumbnail_url === 'string' && validateAllowedUrl(row.thumbnail_url, 'proxy')
+              ? row.thumbnail_url
+              : mediaType === 'image'
+              ? safeMediaUrl
+              : undefined;
+
+          const slides: { url: string; type: 'image' | 'video' }[] = [];
+          if (mediaType === 'carousel' && Array.isArray(row.children?.data)) {
+            for (const child of row.children.data) {
+              const childUrl =
+                typeof child?.media_url === 'string' && validateAllowedUrl(child.media_url, 'proxy')
+                  ? child.media_url
+                  : typeof child?.thumbnail_url === 'string' &&
+                    validateAllowedUrl(child.thumbnail_url, 'proxy')
+                  ? child.thumbnail_url
+                  : undefined;
+              if (!childUrl) continue;
+              const childType = String(child?.media_type || '').toUpperCase() === 'VIDEO'
+                ? 'video'
+                : 'image';
+              slides.push({ url: childUrl, type: childType });
+            }
+          }
+
+          const timestampMs =
+            typeof row.timestamp === 'string' && !Number.isNaN(Date.parse(row.timestamp))
+              ? Date.parse(row.timestamp)
+              : undefined;
+
+          collected.push({
+            id: String(row.id || ''),
+            permalink,
+            mediaType,
+            mediaUrl: safeMediaUrl || (slides[0]?.url ?? undefined),
+            thumbnailUrl: safeThumbUrl || (slides.find(s => s.type === 'image')?.url ?? slides[0]?.url),
+            slides: slides.length > 0 ? slides : undefined,
+            caption: typeof row.caption === 'string' ? row.caption.slice(0, 10000) : '',
+            username:
+              typeof row.username === 'string' && row.username.trim()
+                ? row.username.trim().replace(/^@/, '')
+                : session.user.username,
+            timestampMs,
+          });
+        }
+
+        nextUrl =
+          typeof payload.paging?.next === 'string' ? payload.paging.next : null;
+      }
+
+      res.json({
+        items: collected,
+        username: session.user.username,
+        hasMore: Boolean(nextUrl),
+      });
+    } catch (err: any) {
+      console.error('Instagram media import error:', err?.message || err);
+      res.status(500).json({ error: err?.message || 'Failed to sync media from Instagram.' });
+    }
+  });
 
   process.on('unhandledRejection', (reason) => {
     console.warn('Unhandled Rejection:', reason);
@@ -2032,7 +3389,7 @@ async function startServer() {
         upstreamController.abort();
       }
     };
-    req.on('close', onClientClose);
+    res.on('close', onClientClose);
 
     try {
       const requestHeaders: Record<string, string> = {
@@ -2046,13 +3403,32 @@ async function startServer() {
       if (ifNoneMatch) requestHeaders['If-None-Match'] = ifNoneMatch;
       if (ifModifiedSince) requestHeaders['If-Modified-Since'] = ifModifiedSince;
 
-      const response = await fetchWithSafeRedirects(
-        safeUrl,
-        requestHeaders,
-        'proxy',
-        10000,
-        upstreamController.signal
-      );
+      let response: Response | null = null;
+      let lastProxyErr: any = null;
+      for (let attempt = 0; attempt <= FETCH_CONFIG.PROXY_UPSTREAM_RETRY_COUNT; attempt++) {
+        try {
+          const r = await fetchWithSafeRedirects(
+            safeUrl,
+            requestHeaders,
+            'proxy',
+            10000,
+            upstreamController.signal
+          );
+          if ((r.status === 502 || r.status === 503 || r.status === 504) && attempt < FETCH_CONFIG.PROXY_UPSTREAM_RETRY_COUNT) {
+            await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 150)));
+            continue;
+          }
+          response = r;
+          break;
+        } catch (err: any) {
+          lastProxyErr = err;
+          if (upstreamController.signal.aborted || attempt >= FETCH_CONFIG.PROXY_UPSTREAM_RETRY_COUNT) {
+            throw err;
+          }
+          await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 150)));
+        }
+      }
+      if (!response) throw lastProxyErr || new Error('Upstream media failed');
 
       if (response.status === 304) {
         return res.status(304).end();
@@ -2063,7 +3439,9 @@ async function startServer() {
       }
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      if (!contentType.startsWith('image/') && !contentType.startsWith('video/')) {
+      const isOctetStream = !contentType || contentType.includes('application/octet-stream') || contentType.includes('binary/octet-stream');
+      // Allow application/octet-stream through so magic-byte sniffing below can verify real JPEG/WebP/MP4 payloads!
+      if (!contentType.startsWith('image/') && !contentType.startsWith('video/') && !isOctetStream) {
         return res.status(415).send('Unsupported upstream media content type');
       }
 
@@ -2255,71 +3633,118 @@ async function startServer() {
       }
     });
 
-    const workers = Math.min(FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY, limitedUrls.length);
+    // Group duplicate URLs/shortcodes inside the batch so each post is fetched once upstream
+    const uniqueTasks: { safeUrl: URL; targets: { index: number; rawUrl: string }[] }[] = [];
+    const taskByKey = new Map<string, number>();
+
+    for (let index = 0; index < limitedUrls.length; index++) {
+      const rawUrl = limitedUrls[index];
+      const safeUrl = validateAllowedUrl(rawUrl, 'instagram');
+      if (!safeUrl) {
+        if (!res.writableEnded) {
+          res.write(
+            JSON.stringify({
+              index,
+              url: rawUrl,
+              result: {
+                success: false,
+                statusType: 'not_found',
+                shortcode: '',
+                canonicalUrl: rawUrl,
+                message: 'Unsupported URL',
+              },
+            }) + '\n'
+          );
+        }
+        continue;
+      }
+      const info = extractShortcodeFromUrl(safeUrl.toString());
+      const dedupeKey = getShortcodeCacheKey(info.shortcode) || info.canonicalUrl;
+      const existingIdx = taskByKey.get(dedupeKey);
+      if (existingIdx !== undefined) {
+        uniqueTasks[existingIdx].targets.push({ index, rawUrl });
+      } else {
+        taskByKey.set(dedupeKey, uniqueTasks.length);
+        uniqueTasks.push({ safeUrl, targets: [{ index, rawUrl }] });
+      }
+    }
+
+    const workers = Math.min(FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY, Math.max(1, uniqueTasks.length));
     let cursor = 0;
 
     const runWorker = async () => {
-      while (cursor < limitedUrls.length && !clientClosed) {
-        const index = cursor++;
-        const rawUrl = limitedUrls[index];
-        const safeUrl = validateAllowedUrl(rawUrl, 'instagram');
-        if (!safeUrl) {
-          if (!res.writableEnded) {
-            res.write(
-              JSON.stringify({
-                index,
-                url: rawUrl,
-                result: {
-                  success: false,
-                  statusType: 'not_found',
-                  shortcode: '',
-                  canonicalUrl: rawUrl,
-                  message: 'Unsupported URL',
-                },
-              }) + '\n'
-            );
-          }
-          continue;
-        }
+      while (cursor < uniqueTasks.length && !clientClosed) {
+        const task = uniqueTasks[cursor++];
+        if (!task) break;
         try {
-          const result = await fetchPublicInstagramPost(safeUrl, forceRefresh);
+          const result = await fetchPublicInstagramPost(task.safeUrl, forceRefresh);
           if (!clientClosed && !res.writableEnded) {
-            res.write(JSON.stringify({ index, url: rawUrl, result }) + '\n');
+            for (const target of task.targets) {
+              res.write(JSON.stringify({ index: target.index, url: target.rawUrl, result }) + '\n');
+            }
           }
         } catch (err: any) {
           if (!clientClosed && !res.writableEnded) {
-            res.write(
-              JSON.stringify({
-                index,
-                url: rawUrl,
-                result: {
-                  success: false,
-                  statusType: 'private_or_login',
-                  shortcode: '',
-                  canonicalUrl: rawUrl,
-                  message: err?.message || 'Fetch error',
-                },
-              }) + '\n'
-            );
+            for (const target of task.targets) {
+              res.write(
+                JSON.stringify({
+                  index: target.index,
+                  url: target.rawUrl,
+                  result: {
+                    success: false,
+                    statusType: 'private_or_login',
+                    shortcode: '',
+                    canonicalUrl: target.rawUrl,
+                    message: err?.message || 'Fetch error',
+                  },
+                }) + '\n'
+              );
+            }
           }
         }
       }
     };
 
-    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    if (uniqueTasks.length > 0) {
+      await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    }
     if (!res.writableEnded) {
       res.end();
     }
   });
 
-  // Lightweight health endpoint for server fetch engine status
+  // Lightweight health endpoint for server fetch engine status (no tokens or secrets exposed)
   app.get('/api/fetch-health', (_req, res) => {
+    const activeTokens = getActiveAnonTokens();
+    const strategySummary = Object.fromEntries(
+      (Object.keys(strategyHealthStats) as FetchStrategyId[]).map(k => {
+        const s = strategyHealthStats[k];
+        const total = s.ok + s.fail + s.shell;
+        return [
+          k,
+          {
+            ...s,
+            successRate: total > 0 ? Math.round((s.ok / total) * 100) : null,
+          },
+        ];
+      })
+    );
     res.json({
       circuitBreakerOpen: isServerCircuitOpen(),
       circuitOpenUntil: isServerCircuitOpen() ? serverCircuitOpenUntil : 0,
       cacheEntries: postMetadataCache.size,
       uaStats: uaHealthStats,
       preferredUaOrder: getPreferredUaOrder().map(i => EMBED_UA_LABELS[i]),
+      strategyStats: strategySummary,
+      endpointQueues: {
+        embed: endpointSemaphores.embed.active,
+        oembed: endpointSemaphores.oembed.active,
+        other: endpointSemaphores.other.active,
+      },
+      preferredFirstStrategy: shouldPreferGraphQlFirst() ? 'graphql' : 'embed',
+      docIdStats: docIdHealthStats,
+      preferredGraphQlOrder: getPreferredGraphQlOrder().map(i => IG_GRAPHQL_QUERIES[i]?.id),
+      hasAnonTokens: Boolean(activeTokens.csrfToken || activeTokens.lsdToken),
     });
   });
 

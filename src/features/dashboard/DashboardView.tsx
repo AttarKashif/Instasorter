@@ -1,4 +1,7 @@
 import React, { useState, useMemo, useDeferredValue } from 'react';
+import { createPortal } from 'react-dom';
+import { motion } from 'framer-motion';
+import { SPRING_SNAPPY } from '../../utils/motion';
 import {
   Post,
   Collection,
@@ -7,6 +10,7 @@ import {
   SearchFilters,
   MediaCacheStatus,
   SmartCollectionRules,
+  StorageSettings,
 } from '../../types';
 import { BookmarkSearchIndex } from '../../search/searchIndex';
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
@@ -16,6 +20,7 @@ import { PullToRefreshResult } from '../../components/ios/PullToRefresh';
 import { IosSearchBar } from '../../components/ios/IosSearchBar';
 import { IosSheet } from '../../components/ios/IosSheet';
 import { IosInsetGroup, IosListRow, IosSwitch } from '../../components/ios/IosInsetGroup';
+import { ResurfaceStrip } from '../../components/ui/ResurfaceStrip';
 import {
   Search,
   Grid,
@@ -39,6 +44,9 @@ import {
   Inbox,
   BookmarkPlus,
   MoreHorizontal,
+  Users,
+  X,
+  LayoutGrid,
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -72,9 +80,17 @@ interface DashboardViewProps {
   onOpenTriage?: () => void;
   onOpenResurface?: () => void;
   onSaveSmartCollection?: (name: string, rules: SmartCollectionRules) => void;
+  onOpenReelsFeed?: (contextPosts: Post[], label: string) => void;
   onOpenBulkImporter: () => void;
   onOpenMediaQueue: () => void;
   onQuickAddUrl?: () => void;
+  gridColumnsDesktop?: number;
+  gridColumnsMobile?: number;
+  gridStyle?: 'square' | 'masonry';
+  hoverVideoPreview?: boolean;
+  onUpdateSettings?: (patch: Partial<StorageSettings>) => void;
+  onAttachCover?: (postId: string) => void;
+  onNotify?: (message: string) => void;
 }
 
 const SORT_OPTIONS: { id: NonNullable<SearchFilters['sortBy']>; label: string }[] = [
@@ -115,8 +131,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenTriage,
   onOpenResurface,
   onSaveSmartCollection,
+  onOpenReelsFeed,
   onOpenBulkImporter,
   onQuickAddUrl,
+  gridColumnsDesktop = 4,
+  gridColumnsMobile = 3,
+  gridStyle = 'square',
+  hoverVideoPreview = true,
+  onUpdateSettings,
+  onAttachCover,
+  onNotify,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<PostFilterType>('all');
@@ -143,6 +167,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [savingSmart, setSavingSmart] = useState(false);
   const [smartName, setSmartName] = useState('');
+  const [searchExpanded, setSearchExpanded] = useState(false);
+  const searchInputRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
     setLayoutMode(defaultLayout);
@@ -157,6 +183,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   React.useEffect(() => {
     if (!showViewMenu) return;
+    const prevOverflow =
+      typeof window !== 'undefined' && window.innerWidth < 640
+        ? document.body.style.overflow
+        : null;
+    if (prevOverflow !== null) document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -164,11 +195,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      if (prevOverflow !== null) document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [showViewMenu]);
 
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const stats = searchIndex.getStats();
+  const indexVersion = searchIndex.getVersion();
 
   const filteredPosts = useMemo(() => {
     return searchIndex.query({
@@ -190,7 +225,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       sortBy,
     });
   }, [
-    posts,
+    indexVersion,
     searchIndex,
     deferredSearchQuery,
     filterType,
@@ -267,17 +302,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [selectionMode, filteredPosts]);
 
-  const toggleSelectId = (id: string) => {
+  const selectedIdsList = useMemo(
+    () => (selectedIds.size > 0 ? Array.from(selectedIds) : []),
+    [selectedIds]
+  );
+
+  const toggleSelectId = React.useCallback((id: string) => {
     setSelectedIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   const clearSelection = () => {
-    setSelectedIds(new Set());
+    setSelectedIds(prev => (prev.size === 0 ? prev : new Set()));
     setSelectionMode(false);
   };
 
@@ -287,74 +327,148 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   return (
-    <div className="space-y-3.5">
-      {/* Mobile-only clean Browse sub-tabs (All · Offline · Creators live in the desktop sidebar) */}
+    <div className="space-y-2.5 sm:space-y-3">
+      {/* Single Compact 44px Toolbar: Media Tabs + Desktop Count + Expandable Search + Filter + More */}
       <div
-        className="lg:hidden flex items-center gap-5 border-b px-1 text-[13px]"
+        className="flex items-center justify-between gap-2 border-b min-h-[46px] sm:min-h-[42px]"
         style={{ borderColor: 'var(--ios-separator)' }}
       >
-        {(
-          [
-            { id: 'all', label: 'All Posts', active: !offlineOnlyMode },
-            { id: 'offline', label: 'Offline', active: offlineOnlyMode },
-            { id: 'creators', label: 'Creators', active: false },
-          ] as const
-        ).map(tab => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => {
-              if (onChangeScope) {
-                onChangeScope(tab.id);
-              } else if (tab.id === 'creators' && onOpenCreatorView) {
-                onOpenCreatorView();
-              }
-            }}
-            className="pb-2.5 -mb-px font-medium transition-colors whitespace-nowrap shrink-0 border-b-2"
-            style={{
-              borderColor: tab.active ? 'var(--ios-blue)' : 'transparent',
-              color: tab.active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
-              fontWeight: tab.active ? 600 : 500,
-            }}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+        {searchExpanded ? (
+          <div className="flex items-center gap-2 w-full py-1 animate-search-expand">
+            <IosSearchBar
+              id="library-inline-search"
+              inputRef={searchInputRef}
+              value={searchQuery}
+              onChange={setSearchQuery}
+              autoFocus
+              placeholder="Search or try type:reel, is:fav, has:notes, @creator"
+              ariaLabel="Search library"
+              className="flex-1 min-w-0"
+              onKeyDown={e => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSearchExpanded(false);
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => setSearchExpanded(false)}
+              className="px-2.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold whitespace-nowrap shrink-0 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
+              style={{ color: 'var(--ios-blue)' }}
+            >
+              Done
+            </button>
+          </div>
+        ) : (
+          <>
+            <div
+              className="flex items-center gap-4 sm:gap-5 overflow-x-auto no-scrollbar min-w-0 flex-1"
+              role="tablist"
+              aria-label="Media Type Filter"
+            >
+              {(
+                [
+                  { id: 'all', label: 'All', icon: <Grid className="w-3.5 h-3.5" /> },
+                  { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
+                  { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
+                  { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
+                ] as const
+              ).map(tab => {
+                const active = filterType === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setFilterType(tab.id);
+                      if (tab.id === 'video') setReelsOnly(false);
+                    }}
+                    className="relative flex items-center gap-1.5 pb-2 pt-1.5 -mb-px text-[13px] whitespace-nowrap transition-colors duration-200 active:scale-[0.96] min-h-[44px] sm:min-h-[40px] shrink-0"
+                    style={{
+                      color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                      fontWeight: active ? 600 : 500,
+                    }}
+                  >
+                    <span className={`hidden sm:inline-flex transition-transform duration-200 ${active ? 'scale-110' : ''}`}>{tab.icon}</span>
+                    <span>{tab.label}</span>
+                    {active && (
+                      <motion.span
+                        layoutId="dashboard-media-tab-underline"
+                        transition={SPRING_SNAPPY}
+                        aria-hidden="true"
+                        className="absolute left-0 right-0 -bottom-px h-[2px] rounded-full"
+                        style={{ backgroundColor: 'var(--ios-label)' }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
 
-      {/* Calm Single-Row Search & Action Bar */}
-      <div className="flex items-center gap-2">
-        <IosSearchBar
-          value={searchQuery}
-          onChange={setSearchQuery}
-          placeholder="Search captions, @creators, #tags"
-          className="flex-1 min-w-0"
-        />
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 pb-0.5">
+              {!hasActiveFilters && filteredPosts.length > 0 && (
+                <span
+                  className="hidden lg:inline text-[12px] tabular-nums whitespace-nowrap mr-2"
+                  style={{ color: 'var(--ios-tertiary-label)' }}
+                >
+                  {filteredPosts.length.toLocaleString()} {filteredPosts.length === 1 ? 'post' : 'posts'}
+                  {stats.offlineReady > 0 && !offlineOnlyMode
+                    ? ` · ${stats.offlineReady.toLocaleString()} offline`
+                    : ''}
+                </span>
+              )}
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            data-testid="filter-sort-button"
-            onClick={() => setShowFilterSheet(true)}
-            className={`px-3 min-h-[40px] sm:min-h-[38px] rounded-[10px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-              sheetFilterCount > 0 ? 'ios-btn-tinted' : 'ios-btn-secondary'
-            }`}
-            aria-label="Open sort and filter options"
-            aria-haspopup="dialog"
-            aria-expanded={showFilterSheet}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Filter</span>
-            {sheetFilterCount > 0 && (
-              <span className="font-mono tabular-nums">({sheetFilterCount})</span>
-            )}
-          </button>
+              <button
+                type="button"
+                data-testid="library-search-toggle"
+                onClick={() => setSearchExpanded(true)}
+                aria-label={searchQuery.trim() ? 'Edit library search' : 'Search library'}
+                aria-expanded={searchExpanded}
+                aria-controls="library-inline-search"
+                title="Search library"
+                className={`relative w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
+                  searchQuery.trim() ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                }`}
+              >
+                <Search className="w-4 h-4 sm:w-[15px] sm:h-[15px]" />
+                {searchQuery.trim() && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--ios-blue)' }}
+                  />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="filter-sort-button"
+                onClick={() => setShowFilterSheet(true)}
+                className={`min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-[36px] px-2.5 sm:px-3 rounded-[11px] sm:rounded-[9px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform ${
+                  sheetFilterCount > 0 ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                }`}
+                aria-label="Open sort and filter options"
+                aria-haspopup="dialog"
+                aria-expanded={showFilterSheet}
+                title="Sort and filter"
+              >
+                <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <span className="hidden sm:inline">Filter</span>
+                {sheetFilterCount > 0 && (
+                  <span key={sheetFilterCount} className="font-mono tabular-nums animate-badge-pop">
+                    ({sheetFilterCount})
+                  </span>
+                )}
+              </button>
 
           {selectionMode ? (
             <button
               type="button"
               onClick={clearSelection}
-              className="ios-btn-tinted px-3 min-h-[40px] sm:min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap shrink-0"
+              className="ios-btn-tinted px-3 min-h-[44px] sm:min-h-[36px] rounded-[11px] sm:rounded-[9px] text-xs font-semibold whitespace-nowrap shrink-0"
             >
               Done
             </button>
@@ -364,7 +478,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 type="button"
                 data-testid="home-actions-menu-button"
                 onClick={() => setShowViewMenu(prev => !prev)}
-                className="relative ios-btn-secondary w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
+                className="relative ios-btn-secondary w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
                 aria-label="Layout, organize, and library options"
                 aria-haspopup="menu"
                 aria-expanded={showViewMenu}
@@ -374,251 +488,466 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {unsortedCount > 0 && !showViewMenu && (
                   <span
                     aria-hidden="true"
-                    className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full"
+                    className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full animate-soft-pulse"
                     style={{ backgroundColor: 'var(--ios-blue)' }}
                   />
                 )}
               </button>
 
-              {showViewMenu && (
-                <>
-                  <div
-                    className="fixed inset-0 z-30"
-                    onClick={() => setShowViewMenu(false)}
-                  />
-                  <div
-                    role="menu"
-                    aria-label="Layout, organize, and library options"
-                    className="ios-glass absolute right-0 top-11 w-60 rounded-[14px] py-1.5 z-40 animate-popover-in"
-                    style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-                  >
-                    {/* Layout */}
+              {showViewMenu && (() => {
+                const isMobileSheet = typeof window !== 'undefined' && window.innerWidth < 640;
+                const menuNode = (
+                  <>
                     <div
-                      role="presentation"
-                      className="px-3 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
-                      style={{ color: 'var(--ios-tertiary-label)' }}
-                    >
-                      Layout
-                    </div>
-                    {(
-                      [
-                        { id: 'grid', label: 'Photo grid', icon: <Grid className="w-3.5 h-3.5" /> },
-                        { id: 'feed', label: 'Instagram feed', icon: <Rows3 className="w-3.5 h-3.5" /> },
-                        { id: 'list', label: 'Compact list', icon: <ListIcon className="w-3.5 h-3.5" /> },
-                      ] as const
-                    ).map(opt => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={layoutMode === opt.id}
-                        onClick={() => {
-                          setLayoutMode(opt.id);
-                          setShowViewMenu(false);
-                        }}
-                        className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                        style={{ color: 'var(--ios-label)' }}
-                      >
-                        <span className="flex items-center gap-2">
-                          {opt.icon}
-                          <span>{opt.label}</span>
-                        </span>
-                        {layoutMode === opt.id && (
-                          <Check className="w-3.5 h-3.5" style={{ color: 'var(--ios-blue)' }} />
-                        )}
-                      </button>
-                    ))}
-
-                    {/* Organize */}
-                    <div
-                      className="my-1.5 border-t"
-                      style={{ borderColor: 'var(--ios-separator)' }}
+                      className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] sm:bg-transparent sm:backdrop-blur-none sm:z-30"
+                      onClick={() => setShowViewMenu(false)}
                     />
                     <div
-                      role="presentation"
-                      className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
-                      style={{ color: 'var(--ios-tertiary-label)' }}
+                      role="menu"
+                      aria-label="Layout, organize, and library options"
+                      className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] max-h-[82dvh] overflow-y-auto animate-sheet-in sm:animate-popover-in sm:inset-auto sm:absolute sm:right-0 sm:top-11 sm:w-60 sm:rounded-[14px] sm:p-0 sm:py-1.5 sm:z-40 sm:max-h-none"
+                      style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
                     >
-                      Organize
-                    </div>
-
-                    {onOpenTriage && unsortedCount > 0 && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setShowViewMenu(false);
-                          onOpenTriage();
-                        }}
-                        className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                        style={{ color: 'var(--ios-label)' }}
-                      >
-                        <span className="flex items-center gap-2">
-                          <Inbox className="w-3.5 h-3.5" style={{ color: 'var(--ios-blue)' }} />
-                          <span>Triage inbox</span>
-                        </span>
-                        <span
-                          className="text-[11px] font-mono font-semibold tabular-nums"
-                          style={{ color: 'var(--ios-blue)' }}
-                        >
-                          {unsortedCount}
-                        </span>
-                      </button>
-                    )}
-
-                    {onOpenResurface && posts.length >= 4 && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setShowViewMenu(false);
-                          onOpenResurface();
-                        }}
-                        className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
-                        style={{ color: 'var(--ios-label)' }}
-                      >
-                        <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--ios-blue)' }} />
-                        <span>Weekly deck</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setSelectionMode(true);
-                        setShowViewMenu(false);
-                      }}
-                      className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <CheckSquare className="w-3.5 h-3.5" />
-                      <span>Select multiple</span>
-                    </button>
-
-                    {/* Library */}
-                    {(onOpenTagManager || (hasActiveFilters && onSaveSmartCollection)) && (
-                      <>
+                      <div className="sm:hidden flex justify-center pt-1 pb-2">
                         <div
-                          className="my-1.5 border-t"
-                          style={{ borderColor: 'var(--ios-separator)' }}
+                          className="w-9 h-1 rounded-full"
+                          style={{ backgroundColor: 'var(--ios-separator-strong)' }}
                         />
-                        <div
-                          role="presentation"
-                          className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
-                          style={{ color: 'var(--ios-tertiary-label)' }}
+                      </div>
+                      {/* Layout */}
+                      <div
+                        role="presentation"
+                        className="px-3 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--ios-tertiary-label)' }}
+                      >
+                        Layout
+                      </div>
+                      {(
+                        [
+                          { id: 'grid', label: 'Photo grid', icon: <Grid className="w-3.5 h-3.5" /> },
+                          { id: 'feed', label: 'Instagram feed', icon: <Rows3 className="w-3.5 h-3.5" /> },
+                          { id: 'list', label: 'Compact list', icon: <ListIcon className="w-3.5 h-3.5" /> },
+                        ] as const
+                      ).map(opt => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={layoutMode === opt.id}
+                          onClick={() => {
+                            setLayoutMode(opt.id);
+                            setShowViewMenu(false);
+                          }}
+                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center justify-between gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
                         >
-                          Library
-                        </div>
+                          <span className="flex items-center gap-2.5 sm:gap-2">
+                            {opt.icon}
+                            <span>{opt.label}</span>
+                          </span>
+                          {layoutMode === opt.id && (
+                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-blue)' }} />
+                          )}
+                        </button>
+                      ))}
 
-                        {hasActiveFilters && onSaveSmartCollection && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setShowViewMenu(false);
-                              setSavingSmart(true);
-                            }}
-                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      {layoutMode === 'grid' && onUpdateSettings && (
+                        <div
+                          className="px-3 py-2 space-y-2 border-t mt-1"
+                          style={{ borderColor: 'var(--ios-separator)' }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="text-[11px] font-medium"
+                              style={{ color: 'var(--ios-secondary-label)' }}
+                            >
+                              Style
+                            </span>
+                            <div
+                              className="inline-flex rounded-[8px] p-0.5"
+                              style={{ backgroundColor: 'var(--ios-fill)' }}
+                            >
+                              {(['square', 'masonry'] as const).map(styleOpt => {
+                                const active = gridStyle === styleOpt;
+                                return (
+                                  <button
+                                    key={styleOpt}
+                                    type="button"
+                                    onClick={() => onUpdateSettings({ gridStyle: styleOpt })}
+                                    className={`px-2 py-0.5 rounded-[6px] text-[10.5px] font-semibold capitalize transition-colors ${
+                                      active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+                                    }`}
+                                    style={{
+                                      backgroundColor: active ? 'var(--ios-surface-solid)' : 'transparent',
+                                      color: 'var(--ios-label)',
+                                    }}
+                                  >
+                                    {styleOpt === 'masonry' ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <LayoutGrid className="w-2.5 h-2.5" />
+                                        Masonry
+                                      </span>
+                                    ) : (
+                                      'Square'
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span style={{ color: 'var(--ios-secondary-label)' }}>
+                                Columns
+                              </span>
+                              <span
+                                className="font-mono tabular-nums"
+                                style={{ color: 'var(--ios-tertiary-label)' }}
+                              >
+                                <span className="hidden sm:inline">{gridColumnsDesktop}</span>
+                                <span className="sm:hidden">{gridColumnsMobile}</span>
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={2}
+                              max={6}
+                              step={1}
+                              value={gridColumnsDesktop}
+                              aria-label="Desktop grid columns"
+                              onChange={e =>
+                                onUpdateSettings({ gridColumnsDesktop: Number(e.target.value) })
+                              }
+                              className="hidden sm:block w-full accent-[var(--ios-blue)] cursor-pointer"
+                            />
+                            <input
+                              type="range"
+                              min={2}
+                              max={4}
+                              step={1}
+                              value={gridColumnsMobile}
+                              aria-label="Mobile grid columns"
+                              onChange={e =>
+                                onUpdateSettings({ gridColumnsMobile: Number(e.target.value) })
+                              }
+                              className="sm:hidden w-full accent-[var(--ios-blue)] cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Organize */}
+                      <div
+                        className="my-1.5 border-t"
+                        style={{ borderColor: 'var(--ios-separator)' }}
+                      />
+                      <div
+                        role="presentation"
+                        className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--ios-tertiary-label)' }}
+                      >
+                        Organize
+                      </div>
+
+                      {onOpenTriage && unsortedCount > 0 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            onOpenTriage();
+                          }}
+                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center justify-between gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <span className="flex items-center gap-2.5 sm:gap-2">
+                            <Inbox className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-blue)' }} />
+                            <span>Triage inbox</span>
+                          </span>
+                          <span
+                            className="text-[11px] font-mono font-semibold tabular-nums"
                             style={{ color: 'var(--ios-blue)' }}
                           >
-                            <BookmarkPlus className="w-3.5 h-3.5" />
-                            <span>Save smart filter</span>
-                          </button>
-                        )}
+                            {unsortedCount}
+                          </span>
+                        </button>
+                      )}
 
-                        {onOpenTagManager && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setShowViewMenu(false);
-                              onOpenTagManager();
-                            }}
-                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
-                            style={{ color: 'var(--ios-label)' }}
-                          >
-                            <Hash className="w-3.5 h-3.5" />
-                            <span>Manage tags</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </>
-              )}
+                      {onOpenResurface && posts.length >= 4 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            onOpenResurface();
+                          }}
+                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-blue)' }} />
+                          <span>Weekly deck</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setSelectionMode(true);
+                          setShowViewMenu(false);
+                        }}
+                        className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                        style={{ color: 'var(--ios-label)' }}
+                      >
+                        <CheckSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>Select multiple</span>
+                      </button>
+
+                      {/* Library */}
+                      <div
+                        className="my-1.5 border-t"
+                        style={{ borderColor: 'var(--ios-separator)' }}
+                      />
+                      <div
+                        role="presentation"
+                        className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--ios-tertiary-label)' }}
+                      >
+                        Library
+                      </div>
+
+                      {hasActiveFilters && onSaveSmartCollection && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            setSavingSmart(true);
+                          }}
+                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-blue)' }}
+                        >
+                          <BookmarkPlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Save smart filter</span>
+                        </button>
+                      )}
+
+                      {(onChangeScope || onOpenCreatorView) && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            if (onChangeScope) onChangeScope('creators');
+                            else onOpenCreatorView?.();
+                          }}
+                          className="lg:hidden w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <Users className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Browse creators</span>
+                        </button>
+                      )}
+
+                      {onChangeScope && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            onChangeScope(offlineOnlyMode ? 'all' : 'offline');
+                          }}
+                          className="lg:hidden w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <HardDrive className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>{offlineOnlyMode ? 'Show all posts' : 'Offline posts only'}</span>
+                        </button>
+                      )}
+
+                      {onOpenTagManager && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowViewMenu(false);
+                            onOpenTagManager();
+                          }}
+                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <Hash className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Manage tags</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                );
+                return isMobileSheet && typeof document !== 'undefined'
+                  ? createPortal(menuNode, document.body)
+                  : menuNode;
+              })()}
             </div>
           )}
-        </div>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Instagram-style Underline Media Type Tabs */}
-      <div
-        className="flex items-center gap-5 sm:gap-6 border-b overflow-x-auto no-scrollbar"
-        style={{ borderColor: 'var(--ios-separator)' }}
-        role="tablist"
-        aria-label="Media Type Filter"
-      >
-        {(
-          [
-            { id: 'all', label: 'All', icon: <Grid className="w-3.5 h-3.5" /> },
-            { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
-            { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
-            { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
-          ] as const
-        ).map(tab => {
-          const active = filterType === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => {
-                setFilterType(tab.id);
-                if (tab.id === 'video') setReelsOnly(false);
-              }}
-              className="flex items-center gap-1.5 pb-2.5 pt-1 -mb-px text-[13px] whitespace-nowrap border-b-2 transition-colors min-h-[38px] shrink-0"
-              style={{
-                borderColor: active ? 'var(--ios-label)' : 'transparent',
-                color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
-                fontWeight: active ? 600 : 500,
-              }}
-            >
-              {tab.icon}
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Quiet Unboxed Summary Row */}
-      {(hasActiveFilters || filteredPosts.length > 0) && (
+      {/* Conditional Active-Filter Strip & Smart Filter Form */}
+      {(hasActiveFilters || savingSmart) && (
         <div className="space-y-2">
-          <div
-            className="flex items-center justify-between gap-4 px-1 text-[12px]"
-            style={{ color: 'var(--ios-tertiary-label)' }}
-          >
-            <span className="tabular-nums truncate">
-              {filteredPosts.length.toLocaleString()} {filteredPosts.length === 1 ? 'post' : 'posts'}
-              {stats.offlineReady > 0 && !offlineOnlyMode
-                ? ` · ${stats.offlineReady.toLocaleString()} offline`
-                : ''}
-              {selectedTag !== 'all' ? ` · #${selectedTag}` : ''}
-            </span>
+          {hasActiveFilters && (() => {
+            const tokens: { key: string; label: string; onRemove: () => void }[] = [];
+            if (searchQuery.trim()) {
+              tokens.push({
+                key: 'query',
+                label: `"${searchQuery.trim()}"`,
+                onRemove: () => setSearchQuery(''),
+              });
+            }
+            if (filterType !== 'all') {
+              tokens.push({
+                key: 'type',
+                label: `type:${filterType === 'image' ? 'photo' : filterType === 'video' ? 'reel' : filterType}`,
+                onRemove: () => setFilterType('all'),
+              });
+            }
+            if (selectedCollection !== 'all') {
+              const colName = collections.find(c => c.id === selectedCollection)?.name || selectedCollection;
+              tokens.push({
+                key: 'collection',
+                label: `in:${colName}`,
+                onRemove: () => setSelectedCollection('all'),
+              });
+            }
+            if (selectedAuthor !== 'all') {
+              tokens.push({
+                key: 'author',
+                label: `@${selectedAuthor}`,
+                onRemove: () => setSelectedAuthor('all'),
+              });
+            }
+            if (selectedTag !== 'all') {
+              tokens.push({
+                key: 'tag',
+                label: `#${selectedTag}`,
+                onRemove: () => setSelectedTag('all'),
+              });
+            }
+            if (favoritesOnly) {
+              tokens.push({ key: 'fav', label: 'Favorites', onRemove: () => setFavoritesOnly(false) });
+            }
+            if (reelsOnly) {
+              tokens.push({ key: 'reels', label: 'Reels', onRemove: () => setReelsOnly(false) });
+            }
+            if (cachedOnly && !offlineOnlyMode) {
+              tokens.push({ key: 'cached', label: 'Offline only', onRemove: () => setCachedOnly(false) });
+            }
+            if (uncollectedOnly) {
+              tokens.push({ key: 'uncollected', label: 'Unsorted', onRemove: () => setUncollectedOnly(false) });
+            }
+            if (hasNotesOnly) {
+              tokens.push({ key: 'notes', label: 'Has notes', onRemove: () => setHasNotesOnly(false) });
+            }
+            if (hasCustomCoverOnly) {
+              tokens.push({ key: 'pinned', label: 'Pinned', onRemove: () => setHasCustomCoverOnly(false) });
+            }
+            if (actionStatusFilter !== 'all') {
+              tokens.push({
+                key: 'actionStatus',
+                label: `status:${actionStatusFilter.replace('_', ' ')}`,
+                onRemove: () => setActionStatusFilter('all'),
+              });
+            }
+            if (mediaStatusFilter !== 'all') {
+              tokens.push({
+                key: 'mediaStatus',
+                label: `media:${mediaStatusFilter.replace('_', ' ')}`,
+                onRemove: () => setMediaStatusFilter('all'),
+              });
+            }
+            if (dateFrom || dateTo) {
+              tokens.push({
+                key: 'dates',
+                label: `${dateFrom || '…'} → ${dateTo || '…'}`,
+                onRemove: () => {
+                  setDateFrom('');
+                  setDateTo('');
+                },
+              });
+            }
+            if (sortBy !== 'recently_added') {
+              const sortLabel = SORT_OPTIONS.find(o => o.id === sortBy)?.label || sortBy;
+              tokens.push({
+                key: 'sort',
+                label: `sort:${sortLabel}`,
+                onRemove: () => setSortBy('recently_added'),
+              });
+            }
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[12px]">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span
+                    className="tabular-nums mr-1 shrink-0"
+                    style={{ color: 'var(--ios-tertiary-label)' }}
+                  >
+                    {filteredPosts.length.toLocaleString()} {filteredPosts.length === 1 ? 'result' : 'results'}
+                  </span>
+                  {tokens.map(tok => (
+                    <button
+                      key={tok.key}
+                      type="button"
+                      onClick={tok.onRemove}
+                      aria-label={`Remove filter ${tok.label}`}
+                      className="inline-flex items-center gap-1 pl-2 pr-1.5 py-0.5 rounded-[7px] text-[11.5px] font-medium border transition-colors hover:opacity-85 max-w-[190px]"
+                      style={{
+                        backgroundColor: 'var(--ios-blue-tint)',
+                        borderColor: 'transparent',
+                        color: 'var(--ios-blue)',
+                      }}
+                    >
+                      <span className="truncate">{tok.label}</span>
+                      <X className="w-3 h-3 shrink-0 opacity-75" />
+                    </button>
+                  ))}
+                </div>
 
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="inline-flex items-center gap-1 font-medium hover:underline whitespace-nowrap shrink-0"
-                style={{ color: 'var(--ios-blue)' }}
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset</span>
-              </button>
-            )}
-          </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  {onOpenReelsFeed && filteredPosts.some(p => p.isReel || p.mediaType === 'video') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenReelsFeed(
+                          filteredPosts,
+                          searchQuery.trim()
+                            ? `"${searchQuery.trim()}"`
+                            : selectedTag !== 'all'
+                            ? `#${selectedTag}`
+                            : 'Filtered Reels'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 font-medium hover:underline whitespace-nowrap shrink-0 min-h-[32px] px-1"
+                      style={{ color: 'var(--ios-blue)' }}
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      <span>Watch Reels</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="inline-flex items-center gap-1 font-medium hover:underline whitespace-nowrap shrink-0 min-h-[32px] px-1"
+                    style={{ color: 'var(--ios-blue)' }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Clear all</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {savingSmart && onSaveSmartCollection && (
             <form
@@ -645,7 +974,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 setSmartName('');
                 setSavingSmart(false);
               }}
-              className="ios-card rounded-[12px] px-3 py-2 flex items-center gap-2 animate-view-enter"
+              className="ios-card rounded-[14px] p-3 flex flex-col sm:flex-row sm:items-center gap-2 animate-accordion-reveal"
             >
               <input
                 type="text"
@@ -653,22 +982,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 value={smartName}
                 onChange={e => setSmartName(e.target.value)}
                 placeholder="Name this smart collection (e.g., Favorite Reels)"
-                className="ios-input flex-1 min-w-0 rounded-[8px] px-2.5 py-1.5 text-xs focus:outline-none"
+                className="ios-input flex-1 min-w-0 rounded-[10px] px-3 py-2 min-h-[44px] sm:min-h-[36px] text-xs focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={!smartName.trim()}
-                className="ios-btn-primary px-3 py-1.5 rounded-[8px] text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                onClick={() => setSavingSmart(false)}
-                className="ios-btn-secondary px-2.5 py-1.5 rounded-[8px] text-xs font-medium whitespace-nowrap"
-              >
-                Cancel
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  disabled={!smartName.trim()}
+                  className="ios-btn-primary flex-1 sm:flex-none px-4 py-2 min-h-[44px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSavingSmart(false)}
+                  className="ios-btn-secondary flex-1 sm:flex-none px-3.5 py-2 min-h-[44px] sm:min-h-[36px] rounded-[10px] text-xs font-medium whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+              </div>
             </form>
           )}
         </div>
@@ -677,13 +1008,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Calm 1-Line Background Preview Progress Strip */}
       {(mediaSnapshot.isRateLimited || mediaSnapshot.isProcessing || mediaSnapshot.downloading > 0) && (
         <div
-          className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-[14px] text-xs border animate-view-enter"
+          className="relative overflow-hidden flex items-center justify-between gap-3 px-3.5 py-2 rounded-[14px] text-xs border animate-pop-in"
           style={{
             backgroundColor: mediaSnapshot.isRateLimited ? 'var(--ios-orange-tint)' : 'var(--ios-surface-solid)',
             borderColor: 'var(--ios-separator)',
             color: mediaSnapshot.isRateLimited ? 'var(--ios-orange)' : 'var(--ios-secondary-label)',
           }}
         >
+          {!mediaSnapshot.isRateLimited && !mediaSnapshot.isPaused && (
+            <div
+              aria-hidden="true"
+              className="progress-sheen pointer-events-none absolute inset-x-0 bottom-0 h-[2px] opacity-60"
+              style={{ backgroundColor: 'var(--ios-blue)' }}
+            />
+          )}
           <span className="truncate tabular-nums">
             {mediaSnapshot.isRateLimited
               ? 'Instagram asked us to slow down — resuming automatically shortly.'
@@ -700,47 +1038,131 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
+      {/* Daily Resurface / On This Day Memory Strip */}
+      {!hasActiveFilters && !offlineOnlyMode && posts.length >= 6 && (
+        <ResurfaceStrip
+          posts={posts}
+          onSelectPost={(post, ctx) => onSelectPost(post, ctx || posts, '')}
+        />
+      )}
+
       {/* Results Feed with iOS Pull-to-Refresh Cache Verification */}
       {filteredPosts.length > 0 ? (
         <VirtualizedBookmarkFeed
           posts={filteredPosts}
           collections={collections}
           layoutMode={layoutMode}
+          gridColumnsDesktop={gridColumnsDesktop}
+          gridColumnsMobile={gridColumnsMobile}
+          gridStyle={gridStyle}
+          hoverVideoPreview={hoverVideoPreview}
           onToggleFavorite={onToggleFavorite}
           onDelete={onDelete}
           onUpdateCollections={onUpdateCollections}
           onSelectPost={post => onSelectPost(post, filteredPosts, searchQuery)}
           onSelectCreator={onSelectCreator}
           onRefreshPost={onRefreshPost}
+          onAttachCover={onAttachCover}
+          onNotify={onNotify}
           onRecheckCachedMedia={onRecheckCachedMedia}
           highlightQuery={searchQuery}
           onTagClick={handleTagClick}
           selectionMode={selectionMode}
           selectedIds={selectedIds}
           onToggleSelect={toggleSelectId}
+          onMarqueeSelect={ids => {
+            if (!ids.length) return;
+            setSelectionMode(true);
+            setSelectedIds(prev => {
+              const next = new Set(prev);
+              ids.forEach(id => next.add(id));
+              return next;
+            });
+          }}
           inspectedPostId={inspectedPostId}
         />
       ) : (
-        <div className="ios-grouped text-center py-14 sm:py-16 px-5 space-y-3.5">
+        <div className="ios-grouped text-center py-14 sm:py-16 px-5 space-y-3.5 animate-pop-in">
           {offlineOnlyMode ? (
-            <WifiOff className="w-9 h-9 mx-auto" style={{ color: 'var(--ios-tertiary-label)' }} />
+            <WifiOff className="w-9 h-9 mx-auto animate-empty-float" style={{ color: 'var(--ios-tertiary-label)' }} />
           ) : (
-            <Search className="w-9 h-9 mx-auto" style={{ color: 'var(--ios-tertiary-label)' }} />
+            <Search className="w-9 h-9 mx-auto animate-empty-float" style={{ color: 'var(--ios-tertiary-label)' }} />
           )}
           <h3 className="ios-display text-base font-semibold" style={{ color: 'var(--ios-label)' }}>
             {offlineOnlyMode
               ? 'No posts saved offline yet'
               : posts.length === 0
               ? 'Your library is empty'
-              : 'No posts match your search'}
+              : 'No posts match your filters'}
           </h3>
           <p className="text-xs sm:text-[13px] max-w-sm mx-auto leading-relaxed" style={{ color: 'var(--ios-secondary-label)' }}>
             {offlineOnlyMode
               ? 'Save links or import your Instagram export to browse your favorite posts offline.'
               : posts.length === 0
               ? 'Paste any public Instagram post or reel link, or import your saved export file to start building your private library.'
-              : 'Try adjusting your filters or import more saved posts.'}
+              : 'Loosen one of your active filters below to recover matching posts.'}
           </p>
+          {posts.length > 0 && hasActiveFilters && (
+            <div className="pt-1 flex items-center justify-center gap-2 flex-wrap max-w-lg mx-auto">
+              {(offlineOnlyMode || cachedOnly) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCachedOnly(false);
+                    if (offlineOnlyMode) onChangeScope?.('all');
+                  }}
+                  className="ios-btn-tinted px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-semibold"
+                >
+                  Search all posts instead of Offline only
+                </button>
+              )}
+              {searchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Clear search &ldquo;{searchQuery.trim()}&rdquo;
+                </button>
+              )}
+              {selectedTag !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedTag('all')}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Remove #{selectedTag}
+                </button>
+              )}
+              {selectedAuthor !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedAuthor('all')}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Remove @{selectedAuthor}
+                </button>
+              )}
+              {filterType !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setFilterType('all')}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Show all media types
+                </button>
+              )}
+              {favoritesOnly && (
+                <button
+                  type="button"
+                  onClick={() => setFavoritesOnly(false)}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Include non-favorites
+                </button>
+              )}
+            </div>
+          )}
           <div className="pt-1.5 flex items-center justify-center gap-2.5 flex-wrap">
             {posts.length === 0 && !offlineOnlyMode && onQuickAddUrl && (
               <button
@@ -753,13 +1175,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
             {hasActiveFilters && (
               <button
+                type="button"
                 onClick={resetFilters}
                 className="ios-btn-secondary px-4 py-2 min-h-[44px] sm:min-h-[38px] rounded-[10px] text-xs font-semibold"
               >
-                Reset Filters
+                Reset All Filters
               </button>
             )}
             <button
+              type="button"
               onClick={onOpenBulkImporter}
               className={`${
                 posts.length === 0 && !offlineOnlyMode && onQuickAddUrl
@@ -1014,27 +1438,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </IosSheet>
 
       <BulkActionBar
-        selectedIds={Array.from(selectedIds)}
+        selectedIds={selectedIdsList}
         totalVisibleCount={filteredPosts.length}
         collections={collections}
         onSelectAll={() => setSelectedIds(new Set(filteredPosts.map(p => p.id)))}
         onClearSelection={clearSelection}
         onBulkAddToCollection={colId => {
-          onBulkAddToCollection?.(colId, Array.from(selectedIds));
+          onBulkAddToCollection?.(colId, selectedIdsList);
           clearSelection();
         }}
         onBulkAddTags={tags => {
-          onBulkAddTags?.(Array.from(selectedIds), tags);
+          onBulkAddTags?.(selectedIdsList, tags);
           clearSelection();
         }}
         onBulkFavorite={() => {
-          onBulkFavorite?.(Array.from(selectedIds));
+          onBulkFavorite?.(selectedIdsList);
           clearSelection();
         }}
         onBulkPin={
           onBulkPin
             ? () => {
-                onBulkPin(Array.from(selectedIds));
+                onBulkPin(selectedIdsList);
                 clearSelection();
               }
             : undefined
@@ -1042,13 +1466,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onBulkExport={
           onBulkExport
             ? () => {
-                onBulkExport(Array.from(selectedIds));
+                onBulkExport(selectedIdsList);
                 clearSelection();
               }
             : undefined
         }
         onBulkDelete={() => {
-          onBulkDelete?.(Array.from(selectedIds));
+          onBulkDelete?.(selectedIdsList);
           clearSelection();
         }}
       />

@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from 'react';
+import { motion } from 'framer-motion';
 import { Collection, Post, PostFilterType, LayoutMode, SmartCollection } from '../../types';
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
+import { getViewportStaggerIndex, staggerItemVariants } from '../../utils/motion';
 import { describeSmartRules, evaluateSmartCollection } from '../../utils/smartCollections';
 import { InstagramImage } from '../../components/ui/InstagramImage';
 import {
@@ -35,6 +37,10 @@ import {
   MoreHorizontal,
   Sparkles,
   FolderTree,
+  Search,
+  GitMerge,
+  Film,
+  BookOpen,
 } from 'lucide-react';
 
 const COL_DRAG_MIME = 'application/x-instasorter-col';
@@ -52,6 +58,11 @@ interface CollectionsViewProps {
   onUpdateCollection?: (updated: Collection) => Promise<void> | void;
   onReorderCollections?: (orderedIds: string[]) => Promise<void> | void;
   onDeleteCollection: (id: string) => void;
+  onMergeCollection?: (sourceId: string, targetId: string) => Promise<void> | void;
+  onSplitReelsCollection?: (collectionId: string) => Promise<void> | void;
+  onConvertToSmartCollection?: (collection: Collection) => Promise<void> | void;
+  onExportLookbook?: (collection: Collection, collectionPosts: Post[]) => Promise<void> | void;
+  onOpenReelsFeed?: (contextPosts: Post[], label: string) => void;
   smartCollections?: SmartCollection[];
   onDeleteSmartCollection?: (id: string) => void;
   onToggleFavorite: (id: string) => void;
@@ -68,7 +79,7 @@ interface CollectionsViewProps {
 
 type FolderTab = 'collections' | 'creators';
 
-function CollageThumb({
+const CollageThumb = React.memo(function CollageThumb({
   previewPosts,
   coverImageUrl,
 }: {
@@ -119,13 +130,14 @@ function CollageThumb({
             shortcode={p.shortcode}
             mediaStatus={p.mediaStatus}
             alt={p.caption || `@${p.creatorUsername}`}
+            preferThumb
             className="w-full h-full"
           />
         );
       })}
     </div>
   );
-}
+});
 
 function resizeImageFileToDataUrl(file: File, maxSize = 640): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -163,6 +175,11 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   onUpdateCollection,
   onReorderCollections,
   onDeleteCollection,
+  onMergeCollection,
+  onSplitReelsCollection,
+  onConvertToSmartCollection,
+  onExportLookbook,
+  onOpenReelsFeed,
   smartCollections = [],
   onDeleteSmartCollection,
   onToggleFavorite,
@@ -213,12 +230,20 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   const [editPinned, setEditPinned] = useState(false);
   const [editParentId, setEditParentId] = useState<string>('');
   const [editCoverUrl, setEditCoverUrl] = useState<string | undefined>(undefined);
+  const [editCoverPostIds, setEditCoverPostIds] = useState<string[]>([]);
   const [editCoverError, setEditCoverError] = useState<string | null>(null);
+  const [showQuickAddPicker, setShowQuickAddPicker] = useState(false);
+  const [quickAddSearch, setQuickAddSearch] = useState('');
   const [dropTargetColId, setDropTargetColId] = useState<string | null>(null);
   const [openColMenuId, setOpenColMenuId] = useState<string | null>(null);
+  const [showActiveColMenu, setShowActiveColMenu] = useState(false);
+  const [showMergePicker, setShowMergePicker] = useState(false);
+  const [exportingLookbook, setExportingLookbook] = useState(false);
 
   const [collectionSearch, setCollectionSearch] = useState('');
   const [filterType, setFilterType] = useState<PostFilterType>('all');
+  const [overviewSearchExpanded, setOverviewSearchExpanded] = useState(false);
+  const [colSearchExpanded, setColSearchExpanded] = useState(false);
 
   const postsByCollection = useMemo(() => {
     const map = new Map<string, Post[]>();
@@ -281,8 +306,9 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
 
   const filteredOverviewCollections = useMemo(() => {
     const q = overviewSearch.trim().toLowerCase();
+    const idSet = !q ? new Set(collections.map(c => c.id)) : null;
     const list = !q
-      ? collections.filter(c => !c.parentId || !collections.some(p => p.id === c.parentId))
+      ? collections.filter(c => !c.parentId || !idSet!.has(c.parentId))
       : collections.filter(
           c =>
             c.name.toLowerCase().includes(q) ||
@@ -455,6 +481,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
     setEditPinned(Boolean(col.pinned));
     setEditParentId(col.parentId || '');
     setEditCoverUrl(col.coverImageUrl);
+    setEditCoverPostIds(col.coverPostIds || []);
     setEditCoverError(null);
   };
 
@@ -468,6 +495,8 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
       pinned: editPinned,
       parentId: editParentId || undefined,
       coverImageUrl: editCoverUrl,
+      coverPostIds: editCoverPostIds.length > 0 ? editCoverPostIds.slice(0, 4) : undefined,
+      pinnedCoverPostId: editCoverPostIds[0] || undefined,
     });
     setEditingCollection(null);
   };
@@ -513,80 +542,124 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Clean Toolbar Row (no duplicate page title) */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div className="flex items-center gap-3 flex-wrap">
-          {!isInsideFolder && (
-            <IosSegmentedControl<FolderTab>
-              value={folderTab}
-              onChange={setFolderTab}
-              ariaLabel="Collections view"
-              options={[
-                { id: 'collections', label: 'Collections' },
-                { id: 'creators', label: 'By Creator' },
-              ]}
-            />
-          )}
-          <span className="text-xs tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-            {collections.length.toLocaleString()} {collections.length === 1 ? 'collection' : 'collections'} ·{' '}
-            {creatorFolders.length.toLocaleString()} {creatorFolders.length === 1 ? 'creator' : 'creators'}
-          </span>
-        </div>
+    <div className="space-y-3.5">
+      {/* Single-Row Root Collections Toolbar (hidden inside folders — actions live in folder bar) */}
+      {!isInsideFolder && (
+        <div className="flex items-center justify-between gap-2 min-h-[44px]">
+          {overviewSearchExpanded ? (
+            <div className="flex items-center gap-2 w-full animate-search-expand">
+              <IosSearchBar
+                id="collections-overview-search"
+                value={overviewSearch}
+                onChange={setOverviewSearch}
+                autoFocus
+                placeholder={folderTab === 'collections' ? 'Search collections' : 'Search creators'}
+                className="flex-1 min-w-0"
+                onKeyDown={e => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setOverviewSearchExpanded(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => setOverviewSearchExpanded(false)}
+                className="px-2.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold whitespace-nowrap shrink-0 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
+                style={{ color: 'var(--ios-blue)' }}
+              >
+                Done
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <IosSegmentedControl<FolderTab>
+                  value={folderTab}
+                  onChange={setFolderTab}
+                  compact
+                  ariaLabel="Collections view"
+                  options={[
+                    { id: 'collections', label: 'Collections' },
+                    { id: 'creators', label: 'By Creator' },
+                  ]}
+                />
+                <span className="hidden lg:inline text-xs tabular-nums whitespace-nowrap" style={{ color: 'var(--ios-tertiary-label)' }}>
+                  {collections.length.toLocaleString()} {collections.length === 1 ? 'collection' : 'collections'} ·{' '}
+                  {creatorFolders.length.toLocaleString()} {creatorFolders.length === 1 ? 'creator' : 'creators'}
+                </span>
+              </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {isInsideFolder && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setOverviewSearchExpanded(true)}
+                  aria-label={overviewSearch.trim() ? 'Edit search' : folderTab === 'collections' ? 'Search collections' : 'Search creators'}
+                  aria-expanded={overviewSearchExpanded}
+                  aria-controls="collections-overview-search"
+                  className={`relative w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
+                    overviewSearch.trim() ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                  }`}
+                >
+                  <Search className="w-4 h-4 sm:w-[15px] sm:h-[15px]" />
+                  {overviewSearch.trim() && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: 'var(--ios-blue)' }}
+                    />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openNewCollectionModal}
+                  aria-label="New collection"
+                  className="ios-btn-primary flex items-center justify-center gap-1 font-semibold px-3 sm:px-3.5 min-h-[44px] sm:min-h-[36px] rounded-[11px] sm:rounded-[9px] text-xs whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <span className="sm:hidden">New</span>
+                  <span className="hidden sm:inline">New Collection</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Inside Smart Collection */}
+      {activeSmartCollection ? (
+        <div className="space-y-3.5">
+          <div className="ios-grouped flex items-center justify-between gap-2 px-3 sm:px-4 py-2">
+            <button
+              type="button"
+              onClick={resetDrilldown}
+              className="flex items-center gap-0.5 text-[13px] font-medium min-h-[44px] sm:min-h-[36px] shrink-0 whitespace-nowrap"
+              style={{ color: 'var(--ios-blue)' }}
+              aria-label="Back to collections"
+            >
+              <ChevronLeft className="w-4 h-4 -ml-1" />
+              <span className="hidden sm:inline">Collections</span>
+            </button>
+            <div className="min-w-0 flex-1 text-center sm:text-left sm:ml-2">
+              <h2 className="ios-display text-[13.5px] font-bold truncate flex items-center justify-center sm:justify-start gap-1.5" style={{ color: 'var(--ios-label)' }}>
+                <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ios-blue)' }} />
+                <span className="truncate">{activeSmartCollection.name}</span>
+              </h2>
+              <p className="text-[11px] truncate leading-tight" style={{ color: 'var(--ios-tertiary-label)' }}>
+                {describeSmartRules(activeSmartCollection.rules)} · {activeBasePosts.length} matches
+              </p>
+            </div>
             <IosSegmentedControl
               value={layoutMode}
               onChange={setLayoutMode}
               compact
               ariaLabel="Layout Mode"
               options={[
-                { id: 'grid', label: 'Grid', hideLabel: true, icon: <Grid className="w-4 h-4" /> },
-                { id: 'list', label: 'Feed', hideLabel: true, icon: <Rows3 className="w-4 h-4" /> },
+                { id: 'grid', label: 'Grid', hideLabel: true, icon: <Grid className="w-3.5 h-3.5" /> },
+                { id: 'list', label: 'Feed', hideLabel: true, icon: <Rows3 className="w-3.5 h-3.5" /> },
               ]}
             />
-          )}
-
-          <button
-            type="button"
-            onClick={openNewCollectionModal}
-            className="ios-btn-primary flex items-center gap-1.5 font-semibold px-4 py-2 min-h-[40px] sm:min-h-[36px] rounded-[10px] text-xs whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>
-              {activeCreatorFolder
-                ? 'New Sub-Collection'
-                : activeCollection
-                ? 'New Sub-Folder'
-                : 'New Collection'}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* Inside Smart Collection */}
-      {activeSmartCollection ? (
-        <div className="space-y-5">
-          <div className="ios-grouped flex items-center justify-between gap-3 px-4 py-2.5 sm:py-3">
-            <button
-              type="button"
-              onClick={resetDrilldown}
-              className="flex items-center gap-1 text-sm font-medium min-h-[44px] sm:min-h-[36px] shrink-0"
-              style={{ color: 'var(--ios-blue)' }}
-            >
-              <ChevronLeft className="w-4 h-4 -ml-1" />
-              <span>Collections</span>
-            </button>
-            <div className="text-right min-w-0">
-              <h2 className="ios-display text-sm font-bold truncate flex items-center justify-end gap-1.5" style={{ color: 'var(--ios-label)' }}>
-                <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ios-blue)' }} />
-                <span>{activeSmartCollection.name}</span>
-              </h2>
-              <p className="text-[11px] truncate" style={{ color: 'var(--ios-tertiary-label)' }}>
-                {describeSmartRules(activeSmartCollection.rules)} · {activeBasePosts.length} matches
-              </p>
-            </div>
           </div>
 
           {visiblePosts.length > 0 ? (
@@ -615,8 +688,8 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
           )}
         </div>
       ) : activeCollectionId && activeCollection ? (
-        <div className="space-y-5">
-          <div className="ios-grouped flex items-center justify-between gap-3 px-4 py-2.5 sm:py-3">
+        <div className="space-y-3.5">
+          <div className="ios-grouped flex items-center justify-between gap-2 px-3 sm:px-4 py-2">
             <button
               type="button"
               onClick={() => {
@@ -626,25 +699,236 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                   resetDrilldown();
                 }
               }}
-              className="flex items-center gap-1 text-sm font-medium min-h-[44px] sm:min-h-[36px] shrink-0"
+              className="flex items-center gap-0.5 text-[13px] font-medium min-h-[44px] sm:min-h-[36px] shrink-0 whitespace-nowrap"
               style={{ color: 'var(--ios-blue)' }}
+              aria-label="Back to parent collection"
             >
               <ChevronLeft className="w-4 h-4 -ml-1" />
-              <span>
+              <span className="hidden sm:inline max-w-[110px] truncate">
                 {activeCollection.parentId
                   ? collections.find(c => c.id === activeCollection.parentId)?.name || 'Collections'
                   : 'Collections'}
               </span>
             </button>
-            <div className="text-right min-w-0">
-              <h2 className="ios-display text-sm font-bold truncate" style={{ color: 'var(--ios-label)' }}>
+            <div className="min-w-0 flex-1 text-center sm:text-left sm:ml-2">
+              <h2 className="ios-display text-[13.5px] font-bold truncate" style={{ color: 'var(--ios-label)' }}>
                 {activeCollection.name}
               </h2>
-              <p className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-                {allCollectionPosts.length.toLocaleString()} saved posts
+              <p className="text-[11px] font-mono tabular-nums leading-tight" style={{ color: 'var(--ios-tertiary-label)' }}>
+                {allCollectionPosts.length.toLocaleString()} saved
               </p>
             </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IosSegmentedControl
+                value={layoutMode}
+                onChange={setLayoutMode}
+                compact
+                ariaLabel="Layout Mode"
+                options={[
+                  { id: 'grid', label: 'Grid', hideLabel: true, icon: <Grid className="w-3.5 h-3.5" /> },
+                  { id: 'list', label: 'Feed', hideLabel: true, icon: <Rows3 className="w-3.5 h-3.5" /> },
+                ]}
+              />
+              {onAssignPostsToCollection && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickAddSearch('');
+                    setShowQuickAddPicker(v => !v);
+                  }}
+                  aria-label="Quick add posts to collection"
+                  title="Quick add posts"
+                  className={`w-10 h-10 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] sm:rounded-[9px] flex items-center justify-center gap-1 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                    showQuickAddPicker ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                  }`}
+                >
+                  <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <span className="hidden sm:inline">Add Posts</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openNewCollectionModal}
+                aria-label="New sub-folder"
+                title="New sub-folder"
+                className="ios-btn-primary w-10 h-10 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] sm:rounded-[9px] flex items-center justify-center gap-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <span className="hidden sm:inline">Sub-Folder</span>
+              </button>
+
+              {(onMergeCollection || onSplitReelsCollection || onConvertToSmartCollection || onExportLookbook || onOpenReelsFeed) && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowActiveColMenu(prev => !prev)}
+                    aria-label="Collection actions"
+                    title="Collection actions"
+                    className="ios-btn-secondary w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] sm:rounded-[9px] flex items-center justify-center shrink-0"
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </button>
+
+                  {showActiveColMenu && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-20"
+                        onClick={() => setShowActiveColMenu(false)}
+                      />
+                      <div
+                        className="ios-glass animate-popover-in absolute right-0 top-11 w-56 rounded-[14px] py-1.5 z-30"
+                        style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
+                      >
+                        {onOpenReelsFeed && allCollectionPosts.some(p => isPostVideo(p) || p.isReel) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowActiveColMenu(false);
+                              onOpenReelsFeed(allCollectionPosts, activeCollection.name);
+                            }}
+                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                            style={{ color: 'var(--ios-blue)' }}
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Watch Reels in collection</span>
+                          </button>
+                        )}
+                        {onExportLookbook && (
+                          <button
+                            type="button"
+                            disabled={exportingLookbook || allCollectionPosts.length === 0}
+                            onClick={async () => {
+                              setShowActiveColMenu(false);
+                              setExportingLookbook(true);
+                              try {
+                                await onExportLookbook(activeCollection, allCollectionPosts);
+                              } finally {
+                                setExportingLookbook(false);
+                              }
+                            }}
+                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)] disabled:opacity-45"
+                            style={{ color: 'var(--ios-label)' }}
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>{exportingLookbook ? 'Exporting lookbook…' : 'Export Offline Lookbook'}</span>
+                          </button>
+                        )}
+                        {onSplitReelsCollection && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setShowActiveColMenu(false);
+                              await onSplitReelsCollection(activeCollection.id);
+                            }}
+                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                            style={{ color: 'var(--ios-label)' }}
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            <span>Pull Reels into new collection</span>
+                          </button>
+                        )}
+                        {onConvertToSmartCollection && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setShowActiveColMenu(false);
+                              await onConvertToSmartCollection(activeCollection);
+                            }}
+                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                            style={{ color: 'var(--ios-label)' }}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>Save as Smart Collection</span>
+                          </button>
+                        )}
+                        {onMergeCollection && collections.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowActiveColMenu(false);
+                              setShowMergePicker(true);
+                            }}
+                            className="w-full px-3 min-h-[38px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                            style={{ color: 'var(--ios-label)' }}
+                          >
+                            <GitMerge className="w-3.5 h-3.5" />
+                            <span>Merge into…</span>
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
+
+          {/* Inline Quick-Add Post Picker (#29) */}
+          {showQuickAddPicker && onAssignPostsToCollection && (() => {
+            const q = quickAddSearch.trim().toLowerCase();
+            const candidates = posts
+              .filter(p => !p.collectionIds?.includes(activeCollection.id))
+              .filter(p => {
+                if (!q) return true;
+                return (
+                  (p.caption || '').toLowerCase().includes(q) ||
+                  (p.creatorUsername || '').toLowerCase().includes(q) ||
+                  (p.tags || []).some(t => t.toLowerCase().includes(q))
+                );
+              })
+              .slice(0, 12);
+            return (
+              <div className="ios-card rounded-[16px] p-3 space-y-2.5 animate-accordion-reveal">
+                <div className="flex items-center gap-2">
+                  <IosSearchBar
+                    value={quickAddSearch}
+                    onChange={setQuickAddSearch}
+                    autoFocus
+                    placeholder="Search posts to add to this collection…"
+                    className="flex-1 min-w-0"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickAddPicker(false)}
+                    className="text-xs font-semibold px-2.5 py-1.5 rounded-[9px] hover:bg-[var(--ios-fill)]"
+                    style={{ color: 'var(--ios-blue)' }}
+                  >
+                    Done
+                  </button>
+                </div>
+                {candidates.length === 0 ? (
+                  <p className="text-xs text-center py-3" style={{ color: 'var(--ios-tertiary-label)' }}>
+                    No other saved posts match your search.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {candidates.map(p => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => void onAssignPostsToCollection(activeCollection.id, [p.id])}
+                        className="group relative aspect-square rounded-[10px] overflow-hidden bg-[var(--ios-fill-secondary)] text-left"
+                        title={`Add @${p.creatorUsername} post`}
+                      >
+                        <InstagramImage
+                          postId={p.id}
+                          src={getPostDisplayUrl(p)}
+                          shortcode={p.shortcode}
+                          mediaStatus={p.mediaStatus}
+                          alt=""
+                          preferThumb
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute inset-0 bg-black/0 group-hover:bg-black/40 transition-colors flex items-center justify-center">
+                          <Plus className="w-5 h-5 text-white opacity-0 group-hover:opacity-100 transition-opacity" />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Nested Sub-Folders inside this Collection */}
           {(childCollectionsMap.get(activeCollection.id) || []).length > 0 && (
@@ -677,25 +961,70 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <IosSegmentedControl
-              value={filterType}
-              onChange={setFilterType}
-              ariaLabel="Collection Media Filter"
-              options={[
-                { id: 'all', label: `All (${allCollectionPosts.length})`, icon: <Grid className="w-3.5 h-3.5" /> },
-                { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
-                { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
-                { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
-              ]}
-            />
-
-            <IosSearchBar
-              value={collectionSearch}
-              onChange={setCollectionSearch}
-              placeholder="Search collection"
-              className="sm:w-64"
-            />
+          {/* Single 44px Media Filter + Expandable Search Row */}
+          <div className="flex items-center justify-between gap-2 min-h-[44px]">
+            {colSearchExpanded ? (
+              <div className="flex items-center gap-2 w-full animate-search-expand">
+                <IosSearchBar
+                  id="collection-inline-search"
+                  value={collectionSearch}
+                  onChange={setCollectionSearch}
+                  autoFocus
+                  placeholder="Search collection"
+                  className="flex-1 min-w-0"
+                  onKeyDown={e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setColSearchExpanded(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setColSearchExpanded(false)}
+                  className="px-2.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold whitespace-nowrap shrink-0 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
+                  style={{ color: 'var(--ios-blue)' }}
+                >
+                  Done
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="overflow-x-auto no-scrollbar min-w-0 flex-1">
+                  <IosSegmentedControl
+                    value={filterType}
+                    onChange={setFilterType}
+                    compact
+                    ariaLabel="Collection Media Filter"
+                    options={[
+                      { id: 'all', label: `All (${allCollectionPosts.length})`, icon: <Grid className="w-3.5 h-3.5" /> },
+                      { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
+                      { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
+                      { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
+                    ]}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setColSearchExpanded(true)}
+                  aria-label={collectionSearch.trim() ? 'Edit collection search' : 'Search collection'}
+                  aria-expanded={colSearchExpanded}
+                  aria-controls="collection-inline-search"
+                  className={`relative w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
+                    collectionSearch.trim() ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                  }`}
+                >
+                  <Search className="w-4 h-4 sm:w-[15px] sm:h-[15px]" />
+                  {collectionSearch.trim() && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: 'var(--ios-blue)' }}
+                    />
+                  )}
+                </button>
+              </>
+            )}
           </div>
 
           {visiblePosts.length > 0 ? (
@@ -727,21 +1056,22 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
         /* Inside a Creator Folder (with Creator Collections inside) */
         <div className="space-y-5">
           {/* Creator Folder Header Bar */}
-          <div className="ios-grouped flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 sm:py-3 relative">
+          <div className="ios-grouped flex items-center justify-between gap-2 px-3 sm:px-4 py-2 relative">
             <button
               type="button"
               onClick={resetDrilldown}
-              className="flex items-center gap-1 text-sm font-medium min-h-[44px] sm:min-h-[36px] shrink-0"
+              className="flex items-center gap-0.5 text-[13px] font-medium min-h-[44px] sm:min-h-[36px] shrink-0 whitespace-nowrap"
               style={{ color: 'var(--ios-blue)' }}
+              aria-label="Back to collections"
             >
               <ChevronLeft className="w-4 h-4 -ml-1" />
-              <span>Collections</span>
+              <span className="hidden sm:inline">Collections</span>
             </button>
 
-            <div className="flex items-center gap-2.5 min-w-0 ml-auto flex-wrap justify-end">
+            <div className="flex items-center gap-2 min-w-0 flex-1 justify-center sm:justify-start sm:ml-2">
               <div className="ig-avatar-ring shrink-0">
                 <div
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold uppercase"
+                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center text-[11px] font-bold uppercase"
                   style={{
                     backgroundColor: 'var(--ios-surface-solid)',
                     color: 'var(--ios-label)',
@@ -750,25 +1080,39 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                   {activeCreatorFolder.username.slice(0, 1)}
                 </div>
               </div>
-              <div className="min-w-0 text-left sm:text-right">
-                <h2 className="ios-display text-sm font-bold truncate" style={{ color: 'var(--ios-label)' }}>
+              <div className="min-w-0">
+                <h2 className="ios-display text-[13.5px] font-bold truncate" style={{ color: 'var(--ios-label)' }}>
                   @{activeCreatorFolder.username}
                 </h2>
-                <p className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-                  {activeCreatorFolder.posts.length.toLocaleString()} posts ·{' '}
-                  {creatorCollectionsInFolder.length.toLocaleString()} collections
+                <p className="text-[11px] font-mono tabular-nums leading-tight" style={{ color: 'var(--ios-tertiary-label)' }}>
+                  {activeCreatorFolder.posts.length.toLocaleString()} posts · {creatorCollectionsInFolder.length.toLocaleString()} folders
                 </p>
               </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IosSegmentedControl
+                value={layoutMode}
+                onChange={setLayoutMode}
+                compact
+                ariaLabel="Layout Mode"
+                options={[
+                  { id: 'grid', label: 'Grid', hideLabel: true, icon: <Grid className="w-3.5 h-3.5" /> },
+                  { id: 'list', label: 'Feed', hideLabel: true, icon: <Rows3 className="w-3.5 h-3.5" /> },
+                ]}
+              />
 
               {onAssignPostsToCollection && collections.length > 0 && (
                 <div className="relative">
                   <button
                     type="button"
                     onClick={() => setShowAssignMenu(prev => !prev)}
-                    className="ios-btn-tinted px-3.5 py-2 sm:py-1.5 min-h-[44px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    aria-label="Add all posts to collection"
+                    title="Add to collection"
+                    className="ios-btn-tinted w-10 h-10 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] sm:rounded-[9px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                   >
-                    <FolderPlus className="w-3.5 h-3.5" />
-                    <span>Add to Collection</span>
+                    <FolderPlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span className="hidden sm:inline">Add All</span>
                   </button>
 
                   {showAssignMenu && (
@@ -931,26 +1275,70 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
             </div>
           </div>
 
-          {/* Creator Posts Media Filter + Search */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <IosSegmentedControl
-              value={filterType}
-              onChange={setFilterType}
-              ariaLabel="Creator Collection Media Filter"
-              options={[
-                { id: 'all', label: `All (${activeBasePosts.length})`, icon: <Grid className="w-3.5 h-3.5" /> },
-                { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
-                { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
-                { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
-              ]}
-            />
-
-            <IosSearchBar
-              value={collectionSearch}
-              onChange={setCollectionSearch}
-              placeholder={`Search @${activeCreatorFolder.username}`}
-              className="sm:w-64"
-            />
+          {/* Single 44px Creator Posts Media Filter + Expandable Search Row */}
+          <div className="flex items-center justify-between gap-2 min-h-[44px]">
+            {colSearchExpanded ? (
+              <div className="flex items-center gap-2 w-full animate-search-expand">
+                <IosSearchBar
+                  id="creator-folder-search"
+                  value={collectionSearch}
+                  onChange={setCollectionSearch}
+                  autoFocus
+                  placeholder={`Search @${activeCreatorFolder.username}`}
+                  className="flex-1 min-w-0"
+                  onKeyDown={e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setColSearchExpanded(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setColSearchExpanded(false)}
+                  className="px-2.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold whitespace-nowrap shrink-0 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
+                  style={{ color: 'var(--ios-blue)' }}
+                >
+                  Done
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="overflow-x-auto no-scrollbar min-w-0 flex-1">
+                  <IosSegmentedControl
+                    value={filterType}
+                    onChange={setFilterType}
+                    compact
+                    ariaLabel="Creator Collection Media Filter"
+                    options={[
+                      { id: 'all', label: `All (${activeBasePosts.length})`, icon: <Grid className="w-3.5 h-3.5" /> },
+                      { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
+                      { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
+                      { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
+                    ]}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setColSearchExpanded(true)}
+                  aria-label={collectionSearch.trim() ? 'Edit search' : `Search @${activeCreatorFolder.username}`}
+                  aria-expanded={colSearchExpanded}
+                  aria-controls="creator-folder-search"
+                  className={`relative w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
+                    collectionSearch.trim() ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                  }`}
+                >
+                  <Search className="w-4 h-4 sm:w-[15px] sm:h-[15px]" />
+                  {collectionSearch.trim() && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: 'var(--ios-blue)' }}
+                    />
+                  )}
+                </button>
+              </>
+            )}
           </div>
 
           {visiblePosts.length > 0 ? (
@@ -990,13 +1378,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
         </div>
       ) : (
         /* Root Collections + Creator Folders Screen */
-        <div className="space-y-5">
-          <IosSearchBar
-            value={overviewSearch}
-            onChange={setOverviewSearch}
-            placeholder={folderTab === 'collections' ? 'Search collections' : 'Search creators'}
-            className="sm:max-w-sm"
-          />
+        <div className="space-y-4">
 
           {/* Smart Collections Shelf */}
           {folderTab === 'collections' && smartCollections.length > 0 && !overviewSearch.trim() && (
@@ -1034,10 +1416,10 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                               onDeleteSmartCollection(sc.id);
                             }}
                             aria-label={`Delete smart collection ${sc.name}`}
-                            className="w-7 h-7 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-red-tint)] transition-colors"
+                            className="w-10 h-10 sm:w-7 sm:h-7 rounded-[10px] sm:rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-red-tint)] transition-colors"
                             style={{ color: 'var(--ios-tertiary-label)' }}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                           </button>
                         )}
                       </div>
@@ -1057,13 +1439,23 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
-                  {filteredOverviewCollections.map(col => {
+                  {filteredOverviewCollections.map((col, colIdx) => {
                     const colPosts = postsByCollection.get(col.id) || [];
                     const subCount = (childCollectionsMap.get(col.id) || []).length;
                     const isDropTarget = dropTargetColId === col.id;
                     return (
-                      <div
+                      <motion.div
                         key={col.id}
+                        custom={getViewportStaggerIndex(colIdx, 8)}
+                        variants={staggerItemVariants}
+                        initial="hidden"
+                        whileInView="visible"
+                        viewport={{ once: true, amount: 0.08, margin: '60px 0px' }}
+                        whileHover={{ y: -3 }}
+                        whileTap={{ scale: 0.98 }}
+                        className="will-change-transform"
+                      >
+                      <div
                         draggable={Boolean(onReorderCollections)}
                         onDragStart={e => {
                           if (!onReorderCollections) return;
@@ -1081,7 +1473,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                           if (dropTargetColId === col.id) setDropTargetColId(null);
                         }}
                         onDrop={e => handleCardDrop(e, col.id)}
-                        className="ios-card card-hover-lift p-2.5 sm:p-3 rounded-[20px] cursor-pointer hover:opacity-95 flex flex-col gap-2.5 group"
+                        className="ios-card card-hover-lift p-2.5 sm:p-3 rounded-[20px] cursor-pointer hover:opacity-95 flex flex-col gap-2.5 group h-full"
                         style={
                           isDropTarget
                             ? {
@@ -1094,7 +1486,15 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                       >
                         <div className="relative">
                           <CollageThumb
-                            previewPosts={colPosts.slice(0, 4)}
+                            previewPosts={
+                              col.coverPostIds && col.coverPostIds.length > 0
+                                ? (col.coverPostIds
+                                    .map(id => colPosts.find(p => p.id === id))
+                                    .filter(Boolean) as Post[])
+                                    .concat(colPosts.filter(p => !col.coverPostIds!.includes(p.id)))
+                                    .slice(0, 4)
+                                : colPosts.slice(0, 4)
+                            }
                             coverImageUrl={col.coverImageUrl}
                           />
                           {col.pinned && (
@@ -1112,7 +1512,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                                 e.stopPropagation();
                                 setOpenColMenuId(prev => (prev === col.id ? null : col.id));
                               }}
-                              className="w-8 h-8 rounded-full flex items-center justify-center bg-black/62 text-white hover:bg-black/80 transition-colors"
+                              className="w-10 h-10 sm:w-8 sm:h-8 rounded-full flex items-center justify-center bg-black/62 text-white hover:bg-black/80 transition-colors"
                               title="Collection options"
                               aria-label={`Options for ${col.name}`}
                             >
@@ -1189,6 +1589,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                           </div>
                         </div>
                       </div>
+                      </motion.div>
                     );
                   })}
                 </div>
@@ -1444,24 +1845,42 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
 
                 {(postsByCollection.get(editingCollection.id) || []).length > 0 && (
                   <div className="space-y-1.5 pt-1">
-                    <div className="text-[11px] font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
-                      Or pick a post cover from this collection
+                    <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                      <span>Customize 2×2 collage (pick up to 4 posts)</span>
+                      {editCoverPostIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setEditCoverPostIds([])}
+                          className="font-semibold hover:underline"
+                          style={{ color: 'var(--ios-blue)' }}
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
                     <div className="grid grid-cols-5 gap-1.5">
                       {(postsByCollection.get(editingCollection.id) || [])
-                        .slice(0, 10)
+                        .slice(0, 15)
                         .map(p => {
                           const url = getPostDisplayUrl(p);
                           if (!url) return null;
-                          const isSelected = editCoverUrl === url;
+                          const slotIdx = editCoverPostIds.indexOf(p.id);
+                          const isInCollage = slotIdx >= 0;
                           return (
                             <button
                               key={p.id}
                               type="button"
-                              onClick={() => setEditCoverUrl(url)}
+                              onClick={() => {
+                                setEditCoverUrl(undefined);
+                                setEditCoverPostIds(prev => {
+                                  if (prev.includes(p.id)) return prev.filter(id => id !== p.id);
+                                  if (prev.length >= 4) return [...prev.slice(1), p.id];
+                                  return [...prev, p.id];
+                                });
+                              }}
                               className="aspect-square rounded-[10px] overflow-hidden relative"
                               style={
-                                isSelected
+                                isInCollage
                                   ? { boxShadow: '0 0 0 2px var(--ios-blue)' }
                                   : undefined
                               }
@@ -1472,8 +1891,17 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                                 shortcode={p.shortcode}
                                 mediaStatus={p.mediaStatus}
                                 alt=""
-                                className="w-full h-full"
+                                preferThumb
+                                className="w-full h-full object-cover"
                               />
+                              {isInCollage && (
+                                <span
+                                  className="absolute top-1 left-1 w-4 h-4 rounded-full text-[10px] font-bold flex items-center justify-center text-white"
+                                  style={{ backgroundColor: 'var(--ios-blue)' }}
+                                >
+                                  {slotIdx + 1}
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -1483,6 +1911,40 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
               </div>
             </IosInsetGroup>
           </form>
+        )}
+      </IosSheet>
+
+      {/* Merge Collection Into Target Sheet */}
+      <IosSheet
+        open={Boolean(showMergePicker && activeCollection && onMergeCollection)}
+        onClose={() => setShowMergePicker(false)}
+        title={activeCollection ? `Merge "${activeCollection.name}"` : 'Merge Collection'}
+        rightAction={<span />}
+      >
+        {activeCollection && onMergeCollection && (
+          <div className="space-y-3">
+            <p className="text-xs px-1" style={{ color: 'var(--ios-secondary-label)' }}>
+              Move all {allCollectionPosts.length} posts into another collection and delete “{activeCollection.name}”.
+            </p>
+            <IosInsetGroup>
+              {collections
+                .filter(c => c.id !== activeCollection.id)
+                .map(target => (
+                  <IosListRow
+                    key={target.id}
+                    label={target.name}
+                    subtitle={`${(postsByCollection.get(target.id) || []).length} posts`}
+                    icon={<GitMerge className="w-4 h-4" style={{ color: 'var(--ios-blue)' }} />}
+                    onClick={async () => {
+                      const srcId = activeCollection.id;
+                      setShowMergePicker(false);
+                      await onMergeCollection(srcId, target.id);
+                      setActiveCollectionId(target.id);
+                    }}
+                  />
+                ))}
+            </IosInsetGroup>
+          </div>
         )}
       </IosSheet>
     </div>

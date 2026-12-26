@@ -79,7 +79,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
       {/* Popover Panels above bar */}
       {openMenu === 'move' && (
         <div
-          className="ios-glass animate-popover-in origin-bottom mb-2 rounded-[20px] p-2 max-h-60 overflow-y-auto"
+          className="ios-glass animate-popover-up origin-bottom mb-2 rounded-[20px] p-2 max-h-60 overflow-y-auto"
           style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
         >
           <div
@@ -125,7 +125,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
       {openMenu === 'tag' && (
         <form
           onSubmit={submitTags}
-          className="ios-glass mb-2 rounded-[20px] p-3 flex items-center gap-2"
+          className="ios-glass animate-popover-up origin-bottom mb-2 rounded-[20px] p-3 flex items-center gap-2"
           style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
         >
           <input
@@ -157,7 +157,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
 
       {openMenu === 'delete' && (
         <div
-          className="ios-glass mb-2 rounded-[20px] p-3 flex items-center justify-between gap-3 flex-wrap"
+          className="ios-glass animate-popover-up origin-bottom mb-2 rounded-[20px] p-3 flex items-center justify-between gap-3 flex-wrap"
           style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
         >
           <span className="text-xs font-medium" style={{ color: 'var(--ios-label)' }}>
@@ -201,7 +201,11 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
-          <span className="text-xs sm:text-[13px] font-semibold tabular-nums whitespace-nowrap truncate" style={{ color: 'var(--ios-label)' }}>
+          <span
+            key={selectedIds.length}
+            className="text-xs sm:text-[13px] font-semibold tabular-nums whitespace-nowrap truncate animate-badge-pop"
+            style={{ color: 'var(--ios-label)' }}
+          >
             {selectedIds.length.toLocaleString()}
             <span className="hidden xs:inline sm:inline"> selected</span>
           </span>
@@ -282,7 +286,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           <button
             type="button"
             onClick={() => setOpenMenu(prev => (prev === 'delete' ? 'none' : 'delete'))}
-            className="min-w-[40px] px-2.5 sm:px-3 min-h-[40px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5"
+            className="min-w-[40px] px-2.5 sm:px-3 min-h-[40px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-transform active:scale-95"
             style={{
               backgroundColor: 'var(--ios-red-tint)',
               color: 'var(--ios-red)',

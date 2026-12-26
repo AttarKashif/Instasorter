@@ -12,10 +12,16 @@ export type MediaCacheStatus =
 export type FetchReasonCode =
   | 'ok'
   | 'private_or_login'
+  | 'age_restricted'
   | 'not_found'
+  | 'deleted_404'
+  | 'embed_blocked'
   | 'rate_limited'
   | 'timeout'
   | 'network'
+  | 'cdn_expired'
+  | 'proxy_failed'
+  | 'oembed_partial'
   | 'placeholder_suspected'
   | 'incomplete_carousel'
   | 'challenge';
@@ -34,6 +40,7 @@ export interface FetchDiagnostic {
   errorReason?: string;
   fetchedAt: number;
   suspectedPlaceholder?: boolean;
+  isPartialMetadata?: boolean;
 }
 
 export interface MediaReference {
@@ -86,7 +93,10 @@ export interface Post {
   expectedCarouselSlides?: number;
   contentHash?: string;
   fetchDiagnostic?: FetchDiagnostic;
+  isPartialMetadata?: boolean;
   sourceImportId?: string;
+  /** Optional OCR / extracted image text indexed in search */
+  ocrText?: string;
   /** Legacy compatibility status field */
   thumbnailStatus?: 'idle' | 'queued' | 'loading' | 'loaded' | 'failed';
   createdAt: number;
@@ -103,6 +113,8 @@ export interface Collection {
   parentId?: string;
   order?: number;
   coverImageUrl?: string;
+  pinnedCoverPostId?: string;
+  coverPostIds?: string[];
   createdAt: number;
 }
 
@@ -139,6 +151,21 @@ export interface CreatorMeta {
   updatedAt: number;
 }
 
+export interface AutoTagRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Comma-separated keywords matched against caption, notes, or tags */
+  keywords: string;
+  /** Optional creator username (without @) */
+  creatorMatch?: string;
+  /** Tags to add when rule matches */
+  addTags: string[];
+  /** Optional collection ID to assign when rule matches */
+  addCollectionId?: string;
+  createdAt: number;
+}
+
 export type MediaPriority = 1 | 2 | 3 | 4;
 
 export interface MediaJob {
@@ -155,6 +182,7 @@ export interface MediaJob {
   reasonCode?: FetchReasonCode;
   diagnostic?: FetchDiagnostic;
   permanentFailure?: boolean;
+  isPartialMetadata?: boolean;
   byteSize?: number;
   createdAt: number;
   updatedAt: number;
@@ -226,7 +254,19 @@ export interface StorageSettings {
   lastResurfacedAt?: number;
   videoMutedDefault?: boolean;
   videoPlaybackRate?: number;
+  videoAutoAdvance?: boolean;
+  autoSyncDrive?: boolean;
+  lastDriveSyncAt?: number;
+  driveBackupFileId?: string;
   defaultLayout?: LayoutMode;
+  accentColor?: 'blue' | 'rose' | 'violet' | 'emerald' | 'amber';
+  darkSurface?: 'oled' | 'charcoal';
+  gridColumnsDesktop?: number;
+  gridColumnsMobile?: number;
+  gridStyle?: 'square' | 'masonry';
+  inspectorWidthPx?: number;
+  videoVolume?: number;
+  hoverVideoPreview?: boolean;
 }
 
 export interface StorageStats {
@@ -249,6 +289,7 @@ export interface StorageStats {
 
 export type ViewMode =
   | 'dashboard'
+  | 'reels'
   | 'creators'
   | 'offline'
   | 'collections'

@@ -61,6 +61,8 @@ interface InsightsViewProps {
   onQuickAddUrl: () => void;
   onOpenImport: () => void;
   onExportFeedback?: (message: string) => void;
+  onOpenTriage?: () => void;
+  onDrillDownLabel?: (label: string) => void;
 }
 
 const SERIES_COLORS_LIGHT = ['#0095f6', '#0d9488', '#833ab4', '#fd1d1d', '#f77737'];
@@ -158,6 +160,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   onQuickAddUrl,
   onOpenImport,
   onExportFeedback,
+  onOpenTriage,
+  onDrillDownLabel,
 }) => {
   const [range, setRange] = useState<TimeRange>('all');
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
@@ -311,12 +315,17 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   // Storage usage breakdown (real device cache stats)
   const storageSummary = useMemo(() => {
     if (!stats) return null;
-    const budget = Math.max(1, settings.maxCacheBytes || 1);
+    const isUnlimited = !settings.maxCacheBytes || settings.maxCacheBytes <= 0;
     const totalTracked = stats.cachedImageBytes + stats.cachedVideoBytes + stats.metadataUsageBytes;
+    const referenceBytes = isUnlimited
+      ? Math.max(1, stats.browserQuotaBytes || totalTracked || 1)
+      : Math.max(1, settings.maxCacheBytes);
     const cachedItems = stats.cachedImageCount + stats.cachedVideoCount;
     const avgItemBytes = cachedItems > 0 ? Math.round(stats.cachedMediaBytes / cachedItems) : 0;
-    const headroomBytes = Math.max(0, settings.maxCacheBytes - stats.cachedMediaBytes);
-    const budgetPct = Math.min(100, Math.round((stats.cachedMediaBytes / budget) * 100));
+    const headroomBytes = isUnlimited
+      ? Math.max(0, (stats.browserQuotaBytes || 0) - stats.cachedMediaBytes)
+      : Math.max(0, settings.maxCacheBytes - stats.cachedMediaBytes);
+    const budgetPct = Math.min(100, Math.round((stats.cachedMediaBytes / referenceBytes) * 100));
 
     const segments = [
       { label: 'Photos', bytes: stats.cachedImageBytes, color: seriesColors[0] },
@@ -324,7 +333,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
       { label: 'Metadata', bytes: stats.metadataUsageBytes, color: seriesColors[2] },
     ].map(s => ({
       ...s,
-      pctOfBudget: Math.min(100, (s.bytes / budget) * 100),
+      pctOfBudget: Math.min(100, (s.bytes / referenceBytes) * 100),
       pctOfTotal: totalTracked > 0 ? Math.round((s.bytes / totalTracked) * 100) : 0,
     }));
 
@@ -363,7 +372,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
       },
     ];
 
-    return { budgetPct, headroomBytes, avgItemBytes, segments, chartData };
+    return { isUnlimited, budgetPct, headroomBytes, avgItemBytes, segments, chartData };
   }, [stats, settings.maxCacheBytes, seriesColors, posts.length]);
 
   // Top creators (ranking, stacked time trend, and media mix breakdown)
@@ -603,65 +612,22 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   };
 
   return (
-    <div className="space-y-5 sm:space-y-6">
-      {/* Header & Interactive Controls */}
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-0.5 min-w-0">
-            <p className="text-[13.5px]" style={{ color: 'var(--ios-secondary-label)' }}>
-              {summary.total > 0 ? (
-                <>
-                  Top 5 creators account for{' '}
-                  <span className="font-mono tabular-nums font-medium" style={{ color: 'var(--ios-label)' }}>
-                    {creatorAnalytics.concentrationPct}%
-                  </span>{' '}
-                  of saves
-                  <span aria-hidden="true"> · </span>
-                  Peak day:{' '}
-                  <span className="font-medium" style={{ color: 'var(--ios-label)' }}>
-                    {rhythm.peakWeekdayLabel}
-                  </span>
-                  <span aria-hidden="true"> · </span>
-                  Avg{' '}
-                  <span className="font-mono tabular-nums font-medium" style={{ color: 'var(--ios-label)' }}>
-                    {summary.avgPerMonth}
-                  </span>
-                  /mo
-                </>
-              ) : (
-                'No posts match the current filters.'
-              )}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <IosSegmentedControl<TimeRange>
-              ariaLabel="Filter insights time range"
-              value={range}
-              onChange={setRange}
-              compact
-              options={[
-                { id: '30d', label: '30D' },
-                { id: '90d', label: '90D' },
-                { id: '1y', label: '1Y' },
-                { id: 'all', label: 'All' },
-              ]}
-            />
-            <button
-              type="button"
-              onClick={handleExportReport}
-              title="Export insights report as CSV"
-              aria-label="Export insights report as CSV"
-              className="ios-btn-secondary h-[36px] px-3 rounded-[10px] text-[12.5px] font-medium flex items-center gap-1.5 shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Report</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Media Type Cross-Filter Strip */}
-        <div className="flex items-center justify-between gap-2 flex-wrap">
+    <div className="space-y-3.5 sm:space-y-5">
+      {/* Single Unified Insights Toolbar Row */}
+      <div className="flex items-center justify-between gap-2 min-h-[44px]">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar min-w-0 flex-1 py-0.5">
+          <IosSegmentedControl<TimeRange>
+            ariaLabel="Filter insights time range"
+            value={range}
+            onChange={setRange}
+            compact
+            options={[
+              { id: '30d', label: '30D' },
+              { id: '90d', label: '90D' },
+              { id: '1y', label: '1Y' },
+              { id: 'all', label: 'All' },
+            ]}
+          />
           <IosSegmentedControl<MediaFilter>
             ariaLabel="Filter insights by media type"
             value={mediaFilter}
@@ -675,6 +641,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               { id: 'video', label: 'Videos' },
             ]}
           />
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
           {(mediaFilter !== 'all' || range !== 'all') && (
             <button
               type="button"
@@ -682,21 +651,53 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 setMediaFilter('all');
                 setRange('all');
               }}
-              className="inline-flex items-center gap-1 text-[12.5px] font-medium px-2.5 py-1 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
+              aria-label="Reset insights filters"
+              title="Reset filters"
+              className="inline-flex items-center gap-1 text-[12px] font-medium px-2.5 min-h-[44px] sm:min-h-[36px] rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors whitespace-nowrap shrink-0"
               style={{ color: 'var(--ios-blue)' }}
             >
               <X className="w-3.5 h-3.5" />
-              <span>
-                {summary.total === 0
-                  ? 'Reset filters'
-                  : mediaFilter !== 'all'
-                  ? `Clear ${MEDIA_META[mediaFilter].label.toLowerCase()} filter`
-                  : 'Show all time'}
-              </span>
+              <span className="hidden sm:inline">Reset</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleExportReport}
+            title="Export insights report as CSV"
+            aria-label="Export insights report as CSV"
+            className="ios-btn-secondary w-11 h-11 sm:w-auto sm:h-[36px] sm:px-3 rounded-[11px] sm:rounded-[9px] text-[12.5px] font-medium flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+          >
+            <Download className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <span className="hidden sm:inline">Report</span>
+          </button>
         </div>
       </div>
+
+      {/* Quiet Unboxed Insight Summary Line */}
+      <p className="text-[12.5px] sm:text-[13px] px-0.5 leading-snug" style={{ color: 'var(--ios-secondary-label)' }}>
+        {summary.total > 0 ? (
+          <>
+            Top 5 creators account for{' '}
+            <span className="font-mono tabular-nums font-medium" style={{ color: 'var(--ios-label)' }}>
+              {creatorAnalytics.concentrationPct}%
+            </span>{' '}
+            of saves
+            <span aria-hidden="true"> · </span>
+            Peak day:{' '}
+            <span className="font-medium" style={{ color: 'var(--ios-label)' }}>
+              {rhythm.peakWeekdayLabel}
+            </span>
+            <span aria-hidden="true"> · </span>
+            Avg{' '}
+            <span className="font-mono tabular-nums font-medium" style={{ color: 'var(--ios-label)' }}>
+              {summary.avgPerMonth}
+            </span>
+            /mo
+          </>
+        ) : (
+          'No posts match the current filters.'
+        )}
+      </p>
 
       {/* KPI Strip with Sparkline, Deltas, and Progress Hairlines */}
       <section
@@ -704,7 +705,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
         className="ios-card rounded-[20px] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x overflow-hidden"
         style={{ borderColor: 'var(--ios-separator)' }}
       >
-        <div className="p-4 sm:p-5 flex flex-col justify-between gap-2">
+        <div className="p-4 sm:p-5 flex flex-col justify-between gap-2 animate-stagger-item" style={{ ['--stagger-i' as string]: 0 }}>
           <div className="flex items-start justify-between gap-2">
             <div>
               <div className="text-[12.5px]" style={{ color: 'var(--ios-secondary-label)' }}>
@@ -744,8 +745,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
         </div>
 
         <div
-          className="p-4 sm:p-5 flex flex-col justify-between gap-2"
-          style={{ borderColor: 'var(--ios-separator)' }}
+          className="p-4 sm:p-5 flex flex-col justify-between gap-2 animate-stagger-item"
+          style={{ borderColor: 'var(--ios-separator)', ['--stagger-i' as string]: 1 }}
         >
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -774,7 +775,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               style={{ backgroundColor: 'var(--ios-fill)' }}
             >
               <div
-                className="h-full rounded-full transition-[width] duration-300"
+                className="h-full rounded-full progress-sheen transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 style={{ width: `${summary.cachedPct}%`, backgroundColor: 'var(--ios-green)' }}
               />
             </div>
@@ -785,8 +786,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
         </div>
 
         <div
-          className="p-4 sm:p-5 flex flex-col justify-between gap-2"
-          style={{ borderColor: 'var(--ios-separator)' }}
+          className="p-4 sm:p-5 flex flex-col justify-between gap-2 animate-stagger-item"
+          style={{ borderColor: 'var(--ios-separator)', ['--stagger-i' as string]: 2 }}
         >
           <div>
             <div className="text-[12.5px]" style={{ color: 'var(--ios-secondary-label)' }}>
@@ -808,8 +809,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
         </div>
 
         <div
-          className="p-4 sm:p-5 flex flex-col justify-between gap-2"
-          style={{ borderColor: 'var(--ios-separator)' }}
+          className="p-4 sm:p-5 flex flex-col justify-between gap-2 animate-stagger-item"
+          style={{ borderColor: 'var(--ios-separator)', ['--stagger-i' as string]: 3 }}
         >
           <div>
             <div className="text-[12.5px]" style={{ color: 'var(--ios-secondary-label)' }}>
@@ -828,12 +829,24 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               style={{ backgroundColor: 'var(--ios-fill)' }}
             >
               <div
-                className="h-full rounded-full transition-[width] duration-300"
+                className="h-full rounded-full progress-sheen transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 style={{ width: `${summary.collectedPct}%`, backgroundColor: seriesColors[2] }}
               />
             </div>
-            <div className="text-[12px]" style={{ color: 'var(--ios-tertiary-label)' }}>
-              {collections.length.toLocaleString()} collections · {summary.uncollectedCount.toLocaleString()} unsorted
+            <div className="flex items-center justify-between gap-2 text-[12px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+              <span>
+                {collections.length.toLocaleString()} collections · {summary.uncollectedCount.toLocaleString()} unsorted
+              </span>
+              {onOpenTriage && summary.uncollectedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenTriage}
+                  className="font-semibold hover:underline shrink-0"
+                  style={{ color: 'var(--ios-blue)' }}
+                >
+                  Triage
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -978,7 +991,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               </h2>
               <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--ios-secondary-label)' }}>
                 {stats && storageSummary
-                  ? `${formatBytes(stats.totalUsageBytes)} used · ${formatBytes(storageSummary.headroomBytes)} free in budget`
+                  ? storageSummary.isUnlimited
+                    ? `${formatBytes(stats.totalUsageBytes)} used · Unlimited cache`
+                    : `${formatBytes(stats.totalUsageBytes)} used · ${formatBytes(storageSummary.headroomBytes)} free in budget`
                   : 'Measuring local cache…'}
               </p>
             </div>
@@ -996,15 +1011,23 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
           {storageSummary && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--ios-tertiary-label)' }}>
-                <span>Cache budget used</span>
+                <span>{storageSummary.isUnlimited ? 'Browser storage' : 'Cache budget used'}</span>
                 <span className="font-mono tabular-nums">
-                  {storageSummary.budgetPct}% of {formatBytes(settings.maxCacheBytes)}
+                  {storageSummary.isUnlimited
+                    ? stats?.browserQuotaBytes
+                      ? `Unlimited (${storageSummary.budgetPct}% of ${formatBytes(stats.browserQuotaBytes)})`
+                      : 'Unlimited'
+                    : `${storageSummary.budgetPct}% of ${formatBytes(settings.maxCacheBytes)}`}
                 </span>
               </div>
               <div
                 className="h-2.5 w-full rounded-full overflow-hidden flex gap-px"
                 style={{ backgroundColor: 'var(--ios-fill)' }}
-                aria-label={`Storage budget ${storageSummary.budgetPct}% used`}
+                aria-label={
+                  storageSummary.isUnlimited
+                    ? 'Unlimited storage cache'
+                    : `Storage budget ${storageSummary.budgetPct}% used`
+                }
               >
                 {storageSummary.segments.map(seg =>
                   seg.pctOfBudget > 0 ? (
@@ -1397,6 +1420,11 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                     radius={[6, 6, 0, 0]}
                     maxBarSize={34}
                     isAnimationActive={!isAnimDisabled}
+                    className={onDrillDownLabel ? 'cursor-pointer' : undefined}
+                    onClick={row => {
+                      const lbl = (row as { label?: string })?.label;
+                      if (lbl && onDrillDownLabel) onDrillDownLabel(lbl);
+                    }}
                   />
                 </BarChart>
               ) : (

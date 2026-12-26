@@ -111,6 +111,40 @@ export function extractShortcode(urlOrShortcode: string): string {
 }
 
 /**
+ * Returns true if the URL is a valid http(s) URL pointing to an Instagram domain.
+ */
+export function isInstagramUrl(rawUrl?: string | null): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const host = new URL(rawUrl!.trim()).hostname.toLowerCase();
+    return (
+      host === 'instagram.com' ||
+      host.endsWith('.instagram.com') ||
+      host === 'instagr.am' ||
+      host.endsWith('.instagr.am')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true if the URL points to an Instagram post, reel, TV video, or share link
+ * (and excludes profile pages, bio links, and broadcast channels).
+ */
+export function isInstagramPostUrl(rawUrl?: string | null): boolean {
+  if (!isInstagramUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl!.trim());
+    return /^\/(?:[^/]+\/)?(?:share\/)?(?:p|reel|reels|tv|share)\/[A-Za-z0-9_-]+(?:\/|$)/i.test(
+      parsed.pathname
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Produces a stable canonical Instagram URL for deduplication and clean fetching.
  */
 export function canonicalizeInstagramUrl(rawUrl: string): {
@@ -119,12 +153,37 @@ export function canonicalizeInstagramUrl(rawUrl: string): {
   isReel: boolean;
 } {
   const trimmed = (rawUrl || '').trim();
-  const shortcode = extractShortcode(trimmed);
+  const hasScheme = /^https?:\/\//i.test(trimmed);
+  const isIg = isInstagramUrl(trimmed);
+  const isIgPost = isInstagramPostUrl(trimmed);
   const lower = trimmed.toLowerCase();
   const isReel = lower.includes('/reel/') || lower.includes('/reels/') || lower.includes('/share/reel/');
+  const isTv = lower.includes('/tv/');
   const isShareLink = /\/share\/(?:p\/|reel\/)?[A-Za-z0-9_-]+/i.test(trimmed);
 
-  // Preserve /share/ URLs intact so the server can resolve Instagram's redirect to the real shortcode
+  // Never fabricate fake instagram.com/p/<slug>/ URLs from external bio links or IG profile/channel URLs.
+  if (hasScheme && (!isIg || !isIgPost)) {
+    try {
+      const parsed = new URL(trimmed);
+      const cleanPath = parsed.pathname.replace(/\/+$/, '') + '/';
+      const host = isIg ? parsed.hostname.replace(/^m\./, 'www.') : parsed.hostname;
+      return {
+        canonicalUrl: `https://${host}${cleanPath}`,
+        shortcode: '',
+        isReel: false,
+      };
+    } catch {
+      return {
+        canonicalUrl: trimmed,
+        shortcode: '',
+        isReel: false,
+      };
+    }
+  }
+
+  const shortcode = extractShortcode(trimmed);
+
+  // Preserve opaque /share/ URLs intact so the server can follow Instagram's redirect to the real shortcode
   if (isShareLink) {
     try {
       const parsed = new URL(trimmed);
@@ -140,7 +199,7 @@ export function canonicalizeInstagramUrl(rawUrl: string): {
   }
 
   if (shortcode) {
-    const kind = isReel ? 'reel' : 'p';
+    const kind = isReel ? 'reel' : isTv ? 'tv' : 'p';
     return {
       canonicalUrl: `https://www.instagram.com/${kind}/${shortcode}/`,
       shortcode,
@@ -200,12 +259,27 @@ export function isPostSinglePic(post: Post): boolean {
   return !isPostVideo(post) && !isPostCarousel(post);
 }
 
+export function isVideoMediaUrl(url?: string | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  return (
+    /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url) ||
+    /video_dashinit|xpv_progressive/i.test(url)
+  );
+}
+
 export function getPostDisplayUrl(post: Post): string {
-  if (isSafeMediaSource(post.mediaUrl)) {
+  const isVideo = isPostVideo(post);
+  if (isVideo && isSafeMediaSource(post.thumbnailUrl) && !isVideoMediaUrl(post.thumbnailUrl)) {
+    return post.thumbnailUrl!;
+  }
+  if (isSafeMediaSource(post.mediaUrl) && (!isVideo || !isVideoMediaUrl(post.mediaUrl))) {
     return post.mediaUrl!;
   }
   if (isSafeMediaSource(post.thumbnailUrl)) {
     return post.thumbnailUrl!;
+  }
+  if (isSafeMediaSource(post.mediaUrl)) {
+    return post.mediaUrl!;
   }
   if (post.additionalSlides && post.additionalSlides.length > 0 && isSafeMediaSource(post.additionalSlides[0].url)) {
     return post.additionalSlides[0].url;

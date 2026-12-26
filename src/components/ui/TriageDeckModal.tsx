@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Collection, Post } from '../../types';
 import { InstagramImage } from './InstagramImage';
+import { SPRING_BOUNCE, SPRING_SOFT, backdropVariants, dialogDesktopVariants } from '../../utils/motion';
 import { getPostDisplayUrl, isPostCarousel, isPostVideo } from '../../utils/instagram';
 import {
   X,
@@ -208,22 +211,34 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
-  if (!open) return null;
+  if (typeof document === 'undefined') return null;
 
   const isDone = !currentPost || index >= queue.length;
   const pct = queue.length > 0 ? Math.min(100, Math.round((Math.min(index, queue.length) / queue.length) * 100)) : 100;
   const creatorHandle = (currentPost?.creatorUsername || 'instagram_user').replace(/^@/, '');
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/70 backdrop-blur-md animate-backdrop-in"
+  return createPortal(
+    <AnimatePresence>
+      {open && (
+    <motion.div
+      key="triage-backdrop"
+      variants={backdropVariants}
+      initial="hidden"
+      animate="visible"
+      exit="exit"
+      className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-6 bg-black/70 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-label={mode === 'triage' ? 'Triage Inbox' : 'Weekly Resurface Deck'}
       onClick={onClose}
     >
-      <div
-        className="w-full max-w-3xl rounded-[22px] overflow-hidden flex flex-col max-h-[92dvh] animate-sheet-in"
+      <motion.div
+        key="triage-panel"
+        variants={dialogDesktopVariants}
+        initial="hidden"
+        animate="visible"
+        exit="exit"
+        className="w-full max-w-3xl rounded-t-[28px] sm:rounded-[22px] overflow-hidden flex flex-col max-h-[94dvh] sm:max-h-[92dvh] will-change-transform"
         style={{
           backgroundColor: 'var(--ios-surface-solid)',
           border: '1px solid var(--ios-separator)',
@@ -231,6 +246,10 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
         }}
         onClick={e => e.stopPropagation()}
       >
+        {/* Mobile grab handle */}
+        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
+          <div className="w-9 h-1 rounded-full" style={{ backgroundColor: 'var(--ios-separator-strong)' }} />
+        </div>
         {/* Top Bar */}
         <div
           className="px-4 sm:px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
@@ -264,7 +283,7 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close deck"
-            className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
+            className="w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
             style={{ color: 'var(--ios-secondary-label)' }}
           >
             <X className="w-5 h-5" />
@@ -272,17 +291,29 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
         </div>
 
         {/* Hairline progress bar */}
-        <div className="h-[3px] w-full shrink-0" style={{ backgroundColor: 'var(--ios-fill)' }}>
+        <div className="h-[3px] w-full shrink-0 overflow-hidden" style={{ backgroundColor: 'var(--ios-fill)' }}>
           <div
-            className="h-full transition-[width] duration-250"
+            className="h-full progress-sheen transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
             style={{ width: `${pct}%`, backgroundColor: 'var(--ios-blue)' }}
           />
         </div>
 
         {/* Main Body */}
         {isDone ? (
-          <div className="py-16 px-6 text-center space-y-4">
-            <CheckCircle2 className="w-12 h-12 mx-auto" style={{ color: 'var(--ios-green)' }} />
+          <motion.div
+            initial={{ opacity: 0, scale: 0.94 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={SPRING_SOFT}
+            className="py-16 px-6 text-center space-y-4"
+          >
+            <motion.div
+              initial={{ scale: 0.5, rotate: -12 }}
+              animate={{ scale: 1, rotate: 0 }}
+              transition={SPRING_BOUNCE}
+              className="inline-flex"
+            >
+              <CheckCircle2 className="w-12 h-12 mx-auto" style={{ color: 'var(--ios-green)' }} />
+            </motion.div>
             <div className="space-y-1">
               <h3 className="ios-display text-lg font-bold" style={{ color: 'var(--ios-label)' }}>
                 {queue.length === 0
@@ -304,105 +335,113 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
             >
               Done
             </button>
-          </div>
+          </motion.div>
         ) : (
-          <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_310px]">
-            {/* Left: Clean Instagram-styled Post Stage (creator name + caption) */}
-            <div
-              className="p-4 sm:p-5 flex flex-col gap-3 border-b md:border-b-0 md:border-r"
-              style={{ borderColor: 'var(--ios-separator)' }}
+          <>
+            <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={currentPost.id}
+              initial={{ opacity: 0, x: 28, scale: 0.97, rotate: 0.8 }}
+              animate={{ opacity: 1, x: 0, scale: 1, rotate: 0 }}
+              exit={{ opacity: 0, x: -32, scale: 0.96, rotate: -0.8 }}
+              transition={SPRING_SOFT}
+              className="flex-1 min-h-0 overflow-y-auto grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_310px] will-change-transform"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectCreator?.(creatorHandle);
-                  onClose();
-                }}
-                className="flex items-center gap-2.5 text-left w-fit group"
+              {/* Left: Clean Instagram-styled Post Stage (creator name + caption) */}
+              <div
+                className="p-4 sm:p-5 flex flex-col gap-3 border-b md:border-b-0 md:border-r"
+                style={{ borderColor: 'var(--ios-separator)' }}
               >
-                <div className="ig-avatar-ring shrink-0">
-                  <div
-                    className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold uppercase"
-                    style={{ backgroundColor: 'var(--ios-surface-solid)', color: 'var(--ios-label)' }}
-                  >
-                    {creatorHandle.charAt(0)}
-                  </div>
-                </div>
-                <span
-                  className="text-[13.5px] font-semibold group-hover:underline"
-                  style={{ color: 'var(--ios-label)' }}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectCreator?.(creatorHandle);
+                    onClose();
+                  }}
+                  className="flex items-center gap-2.5 text-left w-fit group"
                 >
-                  {creatorHandle}
-                </span>
-              </button>
-
-              <div className="relative rounded-[14px] overflow-hidden aspect-[4/5] max-h-[420px] w-full bg-black/5">
-                <InstagramImage
-                  postId={currentPost.id}
-                  src={getPostDisplayUrl(currentPost)}
-                  shortcode={currentPost.shortcode}
-                  mediaStatus={currentPost.mediaStatus}
-                  alt={currentPost.caption || `Post by @${creatorHandle}`}
-                  className="w-full h-full object-cover"
-                />
-                {(isPostCarousel(currentPost) || isPostVideo(currentPost)) && (
-                  <span className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center">
-                    {isPostCarousel(currentPost) ? (
-                      <Layers className="w-3.5 h-3.5" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                    )}
+                  <div className="ig-avatar-ring shrink-0">
+                    <div
+                      className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold uppercase"
+                      style={{ backgroundColor: 'var(--ios-surface-solid)', color: 'var(--ios-label)' }}
+                    >
+                      {creatorHandle.charAt(0)}
+                    </div>
+                  </div>
+                  <span
+                    className="text-[13.5px] font-semibold group-hover:underline"
+                    style={{ color: 'var(--ios-label)' }}
+                  >
+                    {creatorHandle}
                   </span>
+                </button>
+
+                <div className="relative rounded-[14px] overflow-hidden aspect-[4/5] max-h-[300px] sm:max-h-[420px] w-full bg-black/5">
+                  <InstagramImage
+                    postId={currentPost.id}
+                    src={getPostDisplayUrl(currentPost)}
+                    shortcode={currentPost.shortcode}
+                    mediaStatus={currentPost.mediaStatus}
+                    alt={currentPost.caption || `Post by @${creatorHandle}`}
+                    className="w-full h-full object-cover"
+                  />
+                  {(isPostCarousel(currentPost) || isPostVideo(currentPost)) && (
+                    <span className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center">
+                      {isPostCarousel(currentPost) ? (
+                        <Layers className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                {currentPost.caption && (
+                  <p
+                    className="text-[13px] leading-relaxed line-clamp-3 sm:line-clamp-4"
+                    style={{ color: 'var(--ios-label)' }}
+                  >
+                    <span className="font-semibold mr-1.5">{creatorHandle}</span>
+                    <span>{currentPost.caption}</span>
+                  </p>
                 )}
               </div>
 
-              {currentPost.caption && (
-                <p
-                  className="text-[13px] leading-relaxed line-clamp-4"
-                  style={{ color: 'var(--ios-label)' }}
-                >
-                  <span className="font-semibold mr-1.5">{creatorHandle}</span>
-                  <span>{currentPost.caption}</span>
-                </p>
-              )}
-            </div>
-
-            {/* Right: Rapid Sorting Controls */}
-            <div className="p-4 sm:p-5 flex flex-col justify-between gap-5">
-              <div className="space-y-4">
+              {/* Right: Rapid Sorting Controls */}
+              <div className="p-4 sm:p-5 flex flex-col gap-4">
                 {/* Collections */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-[12px] font-semibold" style={{ color: 'var(--ios-secondary-label)' }}>
-                      Assign collections <span className="opacity-60 font-normal">(keys 1–9)</span>
+                      Assign collections <span className="hidden sm:inline opacity-60 font-normal">(keys 1–9)</span>
                     </span>
                     {onAddCollection && (
                       <button
                         type="button"
                         onClick={() => setShowNewCol(v => !v)}
-                        className="text-[11.5px] font-semibold flex items-center gap-0.5"
+                        className="text-[12px] font-semibold flex items-center gap-0.5 min-h-[36px] px-1"
                         style={{ color: 'var(--ios-blue)' }}
                       >
-                        <Plus className="w-3 h-3" />
+                        <Plus className="w-3.5 h-3.5" />
                         <span>New</span>
                       </button>
                     )}
                   </div>
 
                   {showNewCol && (
-                    <form onSubmit={e => void handleQuickCreateCollection(e)} className="flex gap-1.5">
+                    <form onSubmit={e => void handleQuickCreateCollection(e)} className="flex gap-2 animate-accordion-reveal">
                       <input
                         type="text"
                         value={newColName}
                         onChange={e => setNewColName(e.target.value)}
                         placeholder="Collection name"
                         autoFocus
-                        className="ios-input flex-1 min-w-0 rounded-[8px] px-2.5 py-1.5 text-xs focus:outline-none"
+                        className="ios-input flex-1 min-w-0 rounded-[10px] px-3 py-2 min-h-[44px] sm:min-h-[36px] text-xs focus:outline-none"
                       />
                       <button
                         type="submit"
                         disabled={!newColName.trim()}
-                        className="ios-btn-primary px-3 py-1.5 rounded-[8px] text-xs font-semibold disabled:opacity-40"
+                        className="ios-btn-primary px-4 py-2 min-h-[44px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold disabled:opacity-40"
                       >
                         Add
                       </button>
@@ -423,7 +462,7 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
                             type="button"
                             aria-pressed={active}
                             onClick={() => toggleCollection(col.id)}
-                            className={`px-2.5 py-1.5 rounded-[9px] text-xs font-medium flex items-center gap-1.5 transition-colors border ${
+                            className={`px-3 py-2 sm:px-2.5 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-[10px] sm:rounded-[9px] text-xs font-medium flex items-center gap-1.5 transition-colors border ${
                               active ? 'ios-btn-tinted' : 'ios-btn-secondary'
                             }`}
                             style={{
@@ -431,7 +470,7 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
                             }}
                           >
                             {i < 9 && (
-                              <span className="text-[10px] font-mono opacity-60">{i + 1}</span>
+                              <span className="hidden sm:inline text-[10px] font-mono opacity-60">{i + 1}</span>
                             )}
                             <span className="truncate max-w-[140px]">{col.name}</span>
                             {active && <Check className="w-3 h-3 shrink-0" />}
@@ -462,7 +501,7 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
                               lastAccessedAt: Date.now(),
                             })
                           }
-                          className={`px-3 py-1.5 rounded-[9px] text-xs font-medium transition-colors ${
+                          className={`px-3.5 py-2 sm:px-3 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-[10px] sm:rounded-[9px] text-xs font-medium transition-colors ${
                             active ? 'ios-btn-primary' : 'ios-btn-secondary'
                           }`}
                         >
@@ -479,7 +518,7 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
                     type="button"
                     aria-pressed={Boolean(currentPost.isFavorite)}
                     onClick={handleFavorite}
-                    className={`min-h-[42px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors border ${
+                    className={`min-h-[44px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-all duration-200 active:scale-95 border ${
                       currentPost.isFavorite ? '' : 'ios-btn-secondary'
                     }`}
                     style={
@@ -493,60 +532,70 @@ export const TriageDeckModal: React.FC<TriageDeckModalProps> = ({
                     }
                     title="Favorite (F)"
                   >
-                    <Heart className={`w-3.5 h-3.5 ${currentPost.isFavorite ? 'fill-current' : ''}`} />
+                    <Heart
+                      key={currentPost.isFavorite ? 'liked' : 'unliked'}
+                      className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${currentPost.isFavorite ? 'fill-current animate-heart-bounce' : ''}`}
+                    />
                     <span>Like</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleArchive}
-                    className="ios-btn-secondary min-h-[42px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5"
+                    className="ios-btn-secondary min-h-[44px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5"
                     title="Archive (A)"
                   >
-                    <Archive className="w-3.5 h-3.5" />
+                    <Archive className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     <span>Archive</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleDelete}
-                    className="min-h-[42px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                    className="min-h-[44px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                     style={{ backgroundColor: 'var(--ios-red-tint)', color: 'var(--ios-red)' }}
                     title="Delete (D)"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     <span>Delete</span>
                   </button>
                 </div>
               </div>
+            </motion.div>
+            </AnimatePresence>
 
-              {/* Deck Navigation */}
-              <div
-                className="pt-3 border-t flex items-center gap-2"
-                style={{ borderColor: 'var(--ios-separator)' }}
+            {/* Pinned Sticky Deck Navigation Bar (always thumb-reachable on mobile) */}
+            <div
+              className="shrink-0 px-4 sm:px-5 pt-3 pb-[calc(14px+env(safe-area-inset-bottom,0px))] sm:pb-3.5 border-t flex items-center gap-2"
+              style={{
+                backgroundColor: 'var(--ios-surface)',
+                borderColor: 'var(--ios-separator)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={goBack}
+                disabled={index === 0}
+                className="ios-btn-secondary w-12 h-12 sm:w-11 sm:h-11 rounded-[12px] sm:rounded-[10px] flex items-center justify-center disabled:opacity-35 shrink-0"
+                aria-label="Previous post"
               >
-                <button
-                  type="button"
-                  onClick={goBack}
-                  disabled={index === 0}
-                  className="ios-btn-secondary w-11 h-11 rounded-[10px] flex items-center justify-center disabled:opacity-35 shrink-0"
-                  aria-label="Previous post"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleKeepAndNext}
-                  className="ios-btn-primary flex-1 h-11 rounded-[10px] text-sm font-semibold flex items-center justify-center gap-1.5"
-                >
-                  <span>{index >= queue.length - 1 ? 'Finish' : mode === 'triage' ? 'Keep & Next' : 'Next Save'}</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
+                <ChevronLeft className="w-5 h-5 sm:w-4 sm:h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleKeepAndNext}
+                className="ios-btn-primary flex-1 h-12 sm:h-11 rounded-[12px] sm:rounded-[10px] text-sm font-semibold flex items-center justify-center gap-1.5"
+              >
+                <span>{index >= queue.length - 1 ? 'Finish' : mode === 'triage' ? 'Keep & Next' : 'Next Save'}</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
             </div>
-          </div>
+          </>
         )}
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
+      )}
+    </AnimatePresence>,
+    document.body
   );
 };
