@@ -30,8 +30,6 @@ const StorageView = React.lazy(() =>
   import('./features/storage/StorageView').then(m => ({ default: m.StorageView }))
 );
 import { PostViewerModal } from './components/ui/PostViewerModal';
-import { PostInspectorDrawer } from './components/ui/PostInspectorDrawer';
-import { TriageDeckModal, DeckMode } from './components/ui/TriageDeckModal';
 import { DEFAULT_STORAGE_SETTINGS, localDb } from './storage/indexedDbStore';
 import { bulkImporter, ImportProgressSnapshot } from './import/bulkImporter';
 import { mediaPipeline, MediaQueueSnapshot, MediaCompletionEvent } from './media/mediaPipeline';
@@ -41,6 +39,7 @@ import { fetchWithTimeout } from './utils/mediaStatus';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { ToastHost, ToastMessage } from './components/ui/ToastHost';
 import { CommandPaletteModal } from './components/ui/CommandPaletteModal';
+import { ScrollToTopButton } from './components/ui/ScrollToTopButton';
 import { ShortcutsModal } from './components/ui/ShortcutsModal';
 import { TagManagerSheet } from './components/ui/TagManagerSheet';
 import { ExportLibrarySheet } from './components/ui/ExportLibrarySheet';
@@ -49,7 +48,24 @@ import { GoogleDriveSyncCard } from './components/ui/GoogleDriveSyncCard';
 import {
   InstagramAccountCard,
   ImportedInstagramApiMediaItem,
+  WebSessionStatusResponse,
 } from './components/ui/InstagramAccountCard';
+import { BrowserHelperCard } from './components/ui/BrowserHelperCard';
+import {
+  HELPER_APP_SOURCE,
+  HELPER_MAX_BATCH_SIZE,
+  HELPER_MSG_SOURCE,
+  HELPER_VERSION,
+  HelperCapturedPost,
+  HelperDiagnosticsResult,
+  HelperSkippedItem,
+  HelperSyncProgress,
+  dataUrlToBlob,
+  sanitizeCollectedLinks,
+  sanitizeSkippedItems,
+  validateHelperCapturedPost,
+} from './utils/browserHelperExtension';
+import { IosSheet } from './components/ios/IosSheet';
 import { BackupDiffModal, ConflictResolution } from './components/ui/BackupDiffModal';
 import {
   BackupRestorePreview,
@@ -67,10 +83,9 @@ import {
 } from './utils/exportLibrary';
 import { applyAutoRulesToLibrary, applyAutoRulesToPost } from './utils/autoRules';
 import { runWorkerDuplicateScan } from './search/workerClient';
-import { isPostVideo } from './utils/instagram';
-import { getUnsortedPosts, getWeeklyResurfacePosts } from './utils/smartCollections';
+import { isPostVideo, isReelPlayable, isVideoMediaUrl } from './utils/instagram';
 import { findDuplicatePosts, mergeDuplicateGroup } from './utils/libraryTools';
-import { Link as LinkIcon, Layers, RefreshCw, AlertCircle, CheckCircle2, Bookmark } from 'lucide-react';
+import { Link as LinkIcon, Layers, RefreshCw, AlertCircle, CheckCircle2, Bookmark, Instagram, ChevronDown, ChevronUp, Loader2, Pause, Play, Square } from 'lucide-react';
 
 const THEME_STORAGE_KEY = 'instasorter_ios_theme';
 
@@ -164,13 +179,23 @@ export function App() {
     return 'light';
   });
 
+  const [recentPostIds, setRecentPostIds] = useState<string[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = window.localStorage.getItem('instasorter:recent_post_ids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string').slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+
   const [viewMode, setViewMode] = useState<ViewMode>(() => getInitialViewFromHash());
   const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(null);
   const [posts, setPosts] = useState<Post[]>([]);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [creatorProfiles, setCreatorProfiles] = useState<Record<string, CreatorMeta>>({});
-  const [deckMode, setDeckMode] = useState<DeckMode | null>(null);
   const [exportSheetFormat, setExportSheetFormat] = useState<ExportFormat | null>(null);
   const [isDbReady, setIsDbReady] = useState(false);
   const [isFullLibraryLoaded, setIsFullLibraryLoaded] = useState(false);
@@ -183,7 +208,6 @@ export function App() {
   } | null>(null);
   const driveReminderShownRef = useRef(false);
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
-  const [inspectedPost, setInspectedPost] = useState<Post | null>(null);
   const [viewerPostIds, setViewerPostIds] = useState<string[]>([]);
   const [viewerHighlightQuery, setViewerHighlightQuery] = useState('');
   const [pendingCollectionId, setPendingCollectionId] = useState<string | null>(null);
@@ -239,6 +263,28 @@ export function App() {
     sourceLabel: string;
   } | null>(null);
   const [duplicateGroupCount, setDuplicateGroupCount] = useState(0);
+  const [igSession, setIgSession] = useState<WebSessionStatusResponse | null>(null);
+  const [showIgLoginModal, setShowIgLoginModal] = useState(false);
+  const [showLegacyWebLogin, setShowLegacyWebLogin] = useState(false);
+  const [helperConnected, setHelperConnected] = useState(false);
+  const [helperVersion, setHelperVersion] = useState<string | undefined>(undefined);
+  const [helperSyncProgress, setHelperSyncProgress] = useState<HelperSyncProgress | null>(null);
+  const [helperPendingQueueCount, setHelperPendingQueueCount] = useState(0);
+  const [helperLastSkipped, setHelperLastSkipped] = useState<HelperSkippedItem[]>([]);
+  const [helperDiagnostics, setHelperDiagnostics] = useState<HelperDiagnosticsResult | null>(null);
+  const [helperAutoFetch, setHelperAutoFetch] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('instasorter_helper_autofetch_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const collectionsRef = useRef<Collection[]>(collections);
+  collectionsRef.current = collections;
+  const autoAttemptedUrlsRef = useRef<Set<string>>(new Set());
+  const helperSyncActiveRef = useRef(false);
+  helperSyncActiveRef.current = Boolean(helperSyncProgress?.active);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -247,6 +293,27 @@ export function App() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts(prev => prev.filter(t => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/auth/instagram-web/status', {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then(async res => {
+        if (!res.ok) return null;
+        return (await res.json()) as WebSessionStatusResponse;
+      })
+      .then(data => {
+        if (!cancelled && data) setIgSession(data);
+      })
+      .catch(() => {
+        // Ignore transient startup errors
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -261,6 +328,33 @@ export function App() {
       }
     }
   }, [theme]);
+
+  const applyWithViewTransition = useCallback((fn: () => void) => {
+    if (typeof document === 'undefined') {
+      fn();
+      return;
+    }
+    const reduced =
+      document.documentElement.dataset.reducedMotion === 'true' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
+    if (!reduced && typeof doc.startViewTransition === 'function') {
+      doc.startViewTransition(() => {
+        fn();
+      });
+    } else {
+      fn();
+    }
+  }, []);
+
+  const handleChangeTheme = useCallback(
+    (next: IosTheme | ((prev: IosTheme) => IosTheme)) => {
+      applyWithViewTransition(() => {
+        setTheme(next);
+      });
+    },
+    [applyWithViewTransition]
+  );
 
   // Sync URL hash and document title with active view for deep links, browser back/forward, and automated navigation
   useEffect(() => {
@@ -328,12 +422,10 @@ export function App() {
       if (
         inInput ||
         selectedPost ||
-        inspectedPost ||
         showAddUrlModal ||
         showCommandPalette ||
         showShortcuts ||
-        showTagManager ||
-        deckMode !== null
+        showTagManager
       ) {
         if (e.key === 'Escape' && showAddUrlModal) {
           e.preventDefault();
@@ -355,7 +447,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedPost, inspectedPost, showAddUrlModal, showCommandPalette, showShortcuts, showTagManager, deckMode]);
+  }, [selectedPost, showAddUrlModal, showCommandPalette, showShortcuts, showTagManager]);
 
   const refreshHistoryAndCheckpoints = async () => {
     const [hist, cps] = await Promise.all([
@@ -435,6 +527,27 @@ export function App() {
       // Pass already-loaded bookmarks to avoid a redundant full-table IndexedDB read
       await mediaPipeline.init(loadedPosts);
       if (!mounted) return;
+      try {
+        const [latestSettings, latestCreators] = await Promise.all([
+          localDb.getSettings(),
+          localDb.getCreatorProfiles(),
+        ]);
+        if (latestSettings.backgroundFetchEnabled !== false) {
+          const uniqueHandles = new Set<string>();
+          for (const p of loadedPosts) {
+            const raw = (p.creatorUsername || '').trim().replace(/^@/, '').toLowerCase();
+            if (!raw || raw === 'instagram_user') continue;
+            if (!latestCreators[raw]?.avatarUrl && !p.creatorAvatarUrl) {
+              uniqueHandles.add(raw);
+            }
+          }
+          if (uniqueHandles.size > 0) {
+            mediaPipeline.queueMissingCreatorAvatars(Array.from(uniqueHandles));
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
       setIsFullLibraryLoaded(true);
       setIsDbReady(true);
     })();
@@ -546,6 +659,7 @@ export function App() {
         caption: event.caption || p.caption,
         creatorUsername: event.authorName || p.creatorUsername,
         creatorFullName: event.authorFullName ?? p.creatorFullName,
+        creatorAvatarUrl: event.authorAvatarUrl || p.creatorAvatarUrl,
         originalTimestamp: event.takenAt ?? p.originalTimestamp,
         mediaUrl: event.mediaUrl || p.mediaUrl,
         thumbnailUrl: event.thumbnailUrl || p.thumbnailUrl,
@@ -573,11 +687,6 @@ export function App() {
         const ev = batch.get(curr.id);
         return ev ? applyMediaCompletionToPost(curr, ev) : curr;
       });
-      setInspectedPost(curr => {
-        if (!curr) return curr;
-        const ev = batch.get(curr.id);
-        return ev ? applyMediaCompletionToPost(curr, ev) : curr;
-      });
     };
 
     const unsubImport = bulkImporter.subscribe(snap => {
@@ -592,11 +701,31 @@ export function App() {
         flushTimerRef.current = setTimeout(flushPendingCompletions, 400);
       }
     });
+    const unsubAvatarUpdated = mediaPipeline.onAvatarUpdated(event => {
+      if (!event.username || !event.avatarUrl) return;
+      const key = event.username.trim().replace(/^@/, '').toLowerCase();
+      setCreatorProfiles(prev => {
+        const existing = prev[key];
+        if (existing?.avatarUrl === event.avatarUrl) return prev;
+        const now = Date.now();
+        return {
+          ...prev,
+          [key]: {
+            ...(existing || { username: key }),
+            username: existing?.username || key,
+            avatarUrl: event.avatarUrl,
+            avatarUpdatedAt: now,
+            updatedAt: now,
+          },
+        };
+      });
+    });
 
     return () => {
       unsubImport();
       unsubMediaSnap();
       unsubMediaComplete();
+      unsubAvatarUpdated();
       if (flushTimerRef.current) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
@@ -634,7 +763,6 @@ export function App() {
       mediaPipeline.cancelJob(id);
       setPosts(prev => prev.filter(p => p.id !== id));
       setSelectedPost(curr => (curr?.id === id ? null : curr));
-      setInspectedPost(curr => (curr?.id === id ? null : curr));
       await localDb.deleteBookmark(id);
       if (snapshot) {
         pushToast({
@@ -658,7 +786,6 @@ export function App() {
         (snapshot.collectionIds?.length || 0) > collectionIds.length;
       setPosts(prev => prev.map(p => (p.id === postId ? target : p)));
       setSelectedPost(curr => (curr?.id === postId ? target : curr));
-      setInspectedPost(curr => (curr?.id === postId ? target : curr));
       await localDb.putBookmark(target);
       if (removedFromCollection) {
         pushToast({
@@ -667,7 +794,6 @@ export function App() {
             void localDb.putBookmark(snapshot);
             setPosts(prev => prev.map(p => (p.id === postId ? snapshot : p)));
             setSelectedPost(curr => (curr?.id === postId ? snapshot : curr));
-            setInspectedPost(curr => (curr?.id === postId ? snapshot : curr));
           },
         });
       }
@@ -678,7 +804,6 @@ export function App() {
   const handleUpdatePost = useCallback(async (updated: Post) => {
     setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
     setSelectedPost(curr => (curr?.id === updated.id ? updated : curr));
-    setInspectedPost(curr => (curr?.id === updated.id ? updated : curr));
     await localDb.putBookmark(updated);
   }, []);
 
@@ -691,11 +816,6 @@ export function App() {
       )
     );
     setSelectedPost(curr =>
-      curr && curr.id === post.id
-        ? { ...curr, mediaStatus: 'pending', thumbnailStatus: 'queued', mediaError: undefined }
-        : curr
-    );
-    setInspectedPost(curr =>
       curr && curr.id === post.id
         ? { ...curr, mediaStatus: 'pending', thumbnailStatus: 'queued', mediaError: undefined }
         : curr
@@ -758,7 +878,6 @@ export function App() {
         await localDb.putBookmark(updated);
         setPosts(prev => prev.map(p => (p.id === postId ? updated : p)));
         setSelectedPost(curr => (curr?.id === postId ? updated : curr));
-        setInspectedPost(curr => (curr?.id === postId ? updated : curr));
       }
 
       mediaPipeline.notifyCustomCoverSaved(postId, file.size, mimeType);
@@ -769,6 +888,892 @@ export function App() {
     },
     [pushToast, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
   );
+
+  const blockedPostsForHelper = useMemo(() => {
+    const rank = (p: Post) => {
+      const code = p.fetchDiagnostic?.reasonCode;
+      if (code === 'age_restricted') return 0;
+      if (code === 'private_or_login') return 1;
+      if (isPostVideo(p) && !isReelPlayable(p)) return 2;
+      if (p.mediaStatus === 'not_available') return 3;
+      return 4;
+    };
+    return posts
+      .filter(
+        p =>
+          Boolean(p.canonicalUrl) &&
+          (p.mediaStatus === 'not_available' ||
+            p.mediaStatus === 'failed' ||
+            (isPostVideo(p) && !isReelPlayable(p)))
+      )
+      .sort((a, b) => rank(a) - rank(b));
+  }, [posts]);
+
+  const ensureCollectionByHint = useCallback(async (rawHint?: string): Promise<string | null> => {
+    const clean = (rawHint || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    const existing = collectionsRef.current.find(c => c.name.trim().toLowerCase() === lower);
+    if (existing) return existing.id;
+    const newCol: Collection = {
+      id: `col_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: clean,
+      description: 'Imported via InstaSorter Browser Helper',
+      createdAt: Date.now(),
+      order: collectionsRef.current.length,
+    };
+    await localDb.putCollection(newCol);
+    collectionsRef.current = [...collectionsRef.current, newCol];
+    setCollections(prev => (prev.some(c => c.id === newCol.id) ? prev : [...prev, newCol]));
+    return newCol.id;
+  }, []);
+
+  const handleImportHelperPosts = useCallback(
+    async (rawItems: HelperCapturedPost[]): Promise<{ added: number; updated: number }> => {
+      const now = Date.now();
+      const validItems: HelperCapturedPost[] = [];
+      for (const raw of rawItems) {
+        const clean = validateHelperCapturedPost(raw);
+        if (clean) validItems.push(clean);
+      }
+      if (validItems.length === 0) return { added: 0, updated: 0 };
+
+      const existingByCanonical = new Map<string, Post>();
+      const existingByShortcode = new Map<string, Post>();
+      for (const p of postsRef.current) {
+        if (p.canonicalUrl) existingByCanonical.set(p.canonicalUrl, p);
+        if (p.shortcode) existingByShortcode.set(p.shortcode, p);
+      }
+
+      const toCreate: Post[] = [];
+      const toUpdate: Post[] = [];
+      const toQueue: Post[] = [];
+
+      for (const item of validItems) {
+        const existing =
+          existingByCanonical.get(item.canonicalUrl) ||
+          existingByShortcode.get(item.shortcode);
+        const postId = existing?.id || `bm_${item.shortcode}`;
+        let cachedBytes = 0;
+        let cachedMime: string | undefined;
+        let hasVideoCache = Boolean(existing?.hasVideoCache);
+
+        const hintCollectionId = item.collectionHint
+          ? await ensureCollectionByHint(item.collectionHint)
+          : null;
+
+        const isVideoPost = item.mediaType === 'video' || Boolean(item.isReel);
+        const hasValidIncomingVideoUrl = Boolean(item.mediaUrl && isVideoMediaUrl(item.mediaUrl));
+        let hasPosterBlob = Boolean(existing?.hasPosterBlob);
+
+        if (item.videoDataUrl) {
+          const videoBlob = dataUrlToBlob(item.videoDataUrl, true);
+          if (videoBlob && videoBlob.size > 0) {
+            cachedBytes = videoBlob.size;
+            cachedMime = videoBlob.type || 'video/mp4';
+            hasVideoCache = true;
+            await localDb.putMediaBlob(
+              {
+                postId,
+                blob: videoBlob,
+                mimeType: cachedMime,
+                mediaKind: 'video',
+                byteSize: videoBlob.size,
+                lastAccessedAt: now,
+                createdAt: now,
+                pinned: true,
+              },
+              storageSettings.maxCacheBytes,
+              storageSettings.preferredMediaBackend
+            );
+          }
+        }
+
+        if (item.posterDataUrl) {
+          const blob = dataUrlToBlob(item.posterDataUrl);
+          if (blob && blob.size > 0) {
+            if (isVideoPost) {
+              hasPosterBlob = true;
+            } else if (!hasVideoCache) {
+              cachedBytes = blob.size;
+              cachedMime = blob.type || 'image/jpeg';
+            }
+            await localDb.putMediaBlob(
+              {
+                postId: isVideoPost ? `${postId}__poster` : postId,
+                blob,
+                mimeType: blob.type || 'image/jpeg',
+                mediaKind: 'image',
+                byteSize: blob.size,
+                lastAccessedAt: now,
+                createdAt: now,
+                pinned: true,
+              },
+              storageSettings.maxCacheBytes,
+              storageSettings.preferredMediaBackend
+            );
+          }
+        }
+
+        if (item.avatarDataUrl && item.creatorUsername) {
+          const avatarBlob = dataUrlToBlob(item.avatarDataUrl);
+          if (avatarBlob && avatarBlob.size > 0) {
+            await localDb.putMediaBlob(
+              {
+                postId: `avatar__${item.creatorUsername.toLowerCase()}`,
+                blob: avatarBlob,
+                mimeType: avatarBlob.type || 'image/jpeg',
+                mediaKind: 'image',
+                byteSize: avatarBlob.size,
+                lastAccessedAt: now,
+                createdAt: now,
+                pinned: true,
+              },
+              storageSettings.maxCacheBytes,
+              storageSettings.preferredMediaBackend
+            );
+          }
+        }
+
+        const cachedSlideIndices: number[] = cachedBytes > 0 ? [0] : [];
+        if (Array.isArray(item.slides) && item.slides.length > 1) {
+          for (let sIdx = 0; sIdx < item.slides.length; sIdx++) {
+            const slideDataUrl = item.slides[sIdx]?.dataUrl;
+            if (!slideDataUrl) continue;
+            const slideBlob = dataUrlToBlob(slideDataUrl);
+            if (!slideBlob || slideBlob.size === 0) continue;
+            if (sIdx === 0 && cachedBytes > 0) continue;
+            await localDb.putMediaBlob(
+              {
+                postId: sIdx === 0 ? postId : `${postId}__slide_${sIdx}`,
+                blob: slideBlob,
+                mimeType: slideBlob.type || 'image/jpeg',
+                mediaKind: 'image',
+                byteSize: slideBlob.size,
+                lastAccessedAt: now,
+                createdAt: now,
+                pinned: true,
+              },
+              storageSettings.maxCacheBytes,
+              storageSettings.preferredMediaBackend
+            );
+            if (sIdx === 0) {
+              cachedBytes = slideBlob.size;
+              cachedMime = slideBlob.type || 'image/jpeg';
+            }
+            if (!cachedSlideIndices.includes(sIdx)) {
+              cachedSlideIndices.push(sIdx);
+            }
+          }
+          cachedSlideIndices.sort((a, b) => a - b);
+        }
+
+        const refs =
+          item.slides && item.slides.length > 0
+            ? item.slides
+                .filter(s => Boolean(s.url))
+                .map(s => ({
+                  url: s.url,
+                  type: s.type,
+                  width: s.width,
+                  height: s.height,
+                }))
+            : item.mediaUrl || item.thumbnailUrl
+            ? [{ url: item.mediaUrl || item.thumbnailUrl, type: item.mediaType === 'video' ? ('video' as const) : ('image' as const) }]
+            : [];
+
+        const diag = {
+          strategy: 'browser-helper',
+          statusType: 'ok' as const,
+          reasonCode: 'ok' as const,
+          fetchedAt: now,
+          slidesFound: refs.length,
+          slidesCached: cachedSlideIndices.length,
+        };
+
+        const mergeTags = (baseTags: string[]): string[] => {
+          const seen = new Set(baseTags.map(t => t.toLowerCase()));
+          const merged = [...baseTags];
+          const extraTags = [
+            ...extractHashtags(item.caption || ''),
+            ...(item.userTags || []),
+          ];
+          for (const raw of extraTags) {
+            const t = raw.trim().replace(/^#/, '');
+            if (!t) continue;
+            const key = t.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(t);
+            }
+          }
+          return merged.slice(0, 60);
+        };
+
+        const audioLabel = item.audioTitle
+          ? item.audioArtist
+            ? `${item.audioTitle} — ${item.audioArtist}`
+            : item.audioTitle
+          : undefined;
+
+        const searchableExtraParts = [
+          item.altText || '',
+          item.collaborators && item.collaborators.length > 0
+            ? item.collaborators.map(u => `@${u}`).join(' ')
+            : '',
+          item.taggedUsers && item.taggedUsers.length > 0
+            ? item.taggedUsers.map(u => `@${u}`).join(' ')
+            : '',
+        ].filter(Boolean);
+        const mergedOcrText =
+          existing?.ocrText && existing.ocrText.trim()
+            ? existing.ocrText
+            : searchableExtraParts.length > 0
+            ? searchableExtraParts.join(' · ').slice(0, 2000)
+            : undefined;
+
+        const mergedNotes = (() => {
+          const incoming = (item.userNote || '').trim();
+          const current = (existing?.notes || '').trim();
+          if (!incoming) return existing?.notes;
+          if (!current) return incoming;
+          if (current.includes(incoming)) return existing?.notes;
+          return `${current}\n${incoming}`;
+        })();
+
+        const mergedCollectionIds = (() => {
+          const base = existing?.collectionIds || [];
+          if (!hintCollectionId || base.includes(hintCollectionId)) return base;
+          return [...base, hintCollectionId];
+        })();
+
+        if (existing) {
+          const updated: Post = {
+            ...existing,
+            mediaType: item.mediaType || existing.mediaType,
+            isReel: item.isReel ?? existing.isReel,
+            creatorUsername: item.creatorUsername || existing.creatorUsername,
+            creatorFullName: item.creatorFullName || existing.creatorFullName,
+            creatorAvatarUrl: item.creatorAvatarUrl || existing.creatorAvatarUrl,
+            caption: item.caption || existing.caption,
+            tags: mergeTags(existing.tags || []),
+            notes: mergedNotes,
+            collectionIds: mergedCollectionIds,
+            ocrText: mergedOcrText,
+            videoDurationSec: item.videoDurationSec ?? existing.videoDurationSec,
+            playsCount: item.playsCount ?? existing.playsCount,
+            locationName: item.locationName || existing.locationName,
+            audioTitle: audioLabel || existing.audioTitle,
+            mediaUrl: isVideoPost
+              ? hasValidIncomingVideoUrl
+                ? item.mediaUrl
+                : existing.mediaUrl && isVideoMediaUrl(existing.mediaUrl)
+                ? existing.mediaUrl
+                : undefined
+              : item.mediaUrl || existing.mediaUrl,
+            thumbnailUrl: item.thumbnailUrl || existing.thumbnailUrl,
+            additionalSlides:
+              item.slides && item.slides.length > 1
+                ? item.slides.filter(s => Boolean(s.url)).map(s => ({
+                    url: s.url,
+                    type: s.type,
+                    width: s.width,
+                    height: s.height,
+                  }))
+                : existing.additionalSlides,
+            mediaRefs: refs.length > 0 ? refs : existing.mediaRefs,
+            likesCount: item.likesCount ?? existing.likesCount,
+            commentsCount: item.commentsCount ?? existing.commentsCount,
+            originalTimestamp: item.originalTimestamp ?? existing.originalTimestamp,
+            mediaError: isVideoPost && !hasVideoCache && !hasValidIncomingVideoUrl
+              ? 'Thumbnail saved, playable Reel video not yet available.'
+              : undefined,
+            isPartialMetadata: false,
+            fetchDiagnostic: diag,
+            ...(hasVideoCache
+              ? { hasVideoCache: true, hasPosterBlob }
+              : isVideoPost && hasPosterBlob
+              ? { hasPosterBlob: true }
+              : {}),
+            ...(cachedSlideIndices.length > 0
+              ? {
+                  cachedSlideIndices,
+                  expectedCarouselSlides:
+                    item.expectedSlides ||
+                    (item.slides && item.slides.length > 1
+                      ? item.slides.length
+                      : existing.expectedCarouselSlides),
+                }
+              : {}),
+            ...(isVideoPost
+              ? hasVideoCache
+                ? {
+                    mediaStatus: 'cached' as const,
+                    thumbnailStatus: 'loaded' as const,
+                    cachedMimeType: cachedMime,
+                    mediaSizeBytes: cachedBytes,
+                    hasThumbBlob: true,
+                  }
+                : {
+                    mediaStatus: hasValidIncomingVideoUrl ? ('pending' as const) : ('not_available' as const),
+                    thumbnailStatus: hasPosterBlob ? ('loaded' as const) : existing.thumbnailStatus,
+                  }
+              : cachedBytes > 0
+              ? {
+                  mediaStatus: 'cached' as const,
+                  thumbnailStatus: 'loaded' as const,
+                  cachedMimeType: cachedMime,
+                  mediaSizeBytes: cachedBytes,
+                  hasThumbBlob: true,
+                }
+              : refs.length > 0
+              ? { mediaStatus: 'pending' as const }
+              : {}),
+          };
+          toUpdate.push(updated);
+          if (cachedBytes > 0 && cachedMime && (!isVideoPost || hasVideoCache)) {
+            mediaPipeline.notifyCustomCoverSaved(updated.id, cachedBytes, cachedMime);
+          } else if (refs.length > 0 && (!isVideoPost || hasValidIncomingVideoUrl)) {
+            toQueue.push(updated);
+          }
+        } else {
+          const safeIncomingMediaUrl = isVideoPost
+            ? hasValidIncomingVideoUrl
+              ? item.mediaUrl
+              : undefined
+            : item.mediaUrl;
+          const created: Post = {
+            id: postId,
+            instagramPostId: item.shortcode,
+            canonicalUrl: item.canonicalUrl,
+            postUrl: item.postUrl,
+            shortcode: item.shortcode,
+            mediaType: item.mediaType,
+            isReel: Boolean(item.isReel),
+            creatorUsername: item.creatorUsername || 'instagram_user',
+            creatorFullName: item.creatorFullName,
+            creatorAvatarUrl: item.creatorAvatarUrl,
+            caption: item.caption || '',
+            tags: mergeTags([]),
+            notes: mergedNotes,
+            collectionIds: mergedCollectionIds,
+            ocrText: mergedOcrText,
+            videoDurationSec: item.videoDurationSec,
+            playsCount: item.playsCount,
+            locationName: item.locationName,
+            audioTitle: audioLabel,
+            mediaRefs: refs,
+            mediaUrl: safeIncomingMediaUrl,
+            thumbnailUrl: item.thumbnailUrl,
+            additionalSlides:
+              item.slides && item.slides.length > 1
+                ? item.slides.filter(s => Boolean(s.url)).map(s => ({
+                    url: s.url,
+                    type: s.type,
+                    width: s.width,
+                    height: s.height,
+                  }))
+                : undefined,
+            likesCount: item.likesCount,
+            commentsCount: item.commentsCount,
+            originalTimestamp: item.originalTimestamp,
+            createdAt: item.originalTimestamp || now,
+            importedAt: now,
+            lastAccessedAt: now,
+            bookmarkStatus: 'imported',
+            mediaStatus: isVideoPost
+              ? hasVideoCache
+                ? 'cached'
+                : hasValidIncomingVideoUrl
+                ? 'pending'
+                : 'not_available'
+              : cachedBytes > 0
+              ? 'cached'
+              : refs.length > 0
+              ? 'pending'
+              : 'not_available',
+            thumbnailStatus: cachedBytes > 0 || hasPosterBlob ? 'loaded' : 'idle',
+            cachedMimeType: cachedMime,
+            mediaSizeBytes: cachedBytes || undefined,
+            hasThumbBlob: cachedBytes > 0 && (!isVideoPost || hasVideoCache) ? true : undefined,
+            hasVideoCache: hasVideoCache || undefined,
+            hasPosterBlob: isVideoPost && hasPosterBlob ? true : undefined,
+            cachedSlideIndices: cachedSlideIndices.length > 0 ? cachedSlideIndices : undefined,
+            expectedCarouselSlides:
+              item.expectedSlides ||
+              (item.slides && item.slides.length > 1 ? item.slides.length : undefined),
+            mediaError:
+              isVideoPost && !hasVideoCache && !hasValidIncomingVideoUrl
+                ? 'Thumbnail saved, playable Reel video not yet available.'
+                : undefined,
+            fetchDiagnostic: diag,
+          };
+          const ruled =
+            autoRules.length > 0 ? applyAutoRulesToPost(created, autoRules).updated : created;
+          toCreate.push(ruled);
+          if (cachedBytes > 0 && cachedMime && (!isVideoPost || hasVideoCache)) {
+            mediaPipeline.notifyCustomCoverSaved(ruled.id, cachedBytes, cachedMime);
+          } else if (refs.length > 0 && (!isVideoPost || hasValidIncomingVideoUrl)) {
+            toQueue.push(ruled);
+          }
+        }
+      }
+
+      const allChanged = [...toCreate, ...toUpdate];
+      if (allChanged.length > 0) {
+        await localDb.bulkPutBookmarks(allChanged);
+        const updatedMap = new Map(toUpdate.map(p => [p.id, p]));
+        setPosts(prev => {
+          const merged = updatedMap.size > 0 ? prev.map(p => updatedMap.get(p.id) || p) : prev;
+          return toCreate.length > 0 ? [...toCreate, ...merged] : merged;
+        });
+        setSelectedPost(curr => (curr ? updatedMap.get(curr.id) || curr : curr));
+        for (const p of toQueue) {
+          mediaPipeline.enqueuePost(p, 1, true);
+        }
+      }
+
+      return { added: toCreate.length, updated: toUpdate.length };
+    },
+    [autoRules, ensureCollectionByHint, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
+  );
+
+  const handlePingHelper = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_ping' },
+      window.location.origin
+    );
+  }, []);
+
+  const handleToggleHelperAutoFetch = useCallback((enabled: boolean) => {
+    setHelperAutoFetch(enabled);
+    try {
+      localStorage.setItem('instasorter_helper_autofetch_v1', String(enabled));
+    } catch {}
+    if (enabled) {
+      autoAttemptedUrlsRef.current.clear();
+    }
+  }, []);
+
+  const handleStartHelperSync = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const urls = blockedPostsForHelper.slice(0, HELPER_MAX_BATCH_SIZE).map(p => p.canonicalUrl);
+    if (urls.length === 0) {
+      pushToast({ message: 'No blocked posts waiting to sync.' });
+      return;
+    }
+    // Manual sync clears cooldown so all currently blocked posts are re-attempted
+    autoAttemptedUrlsRef.current.clear();
+    for (const u of urls) autoAttemptedUrlsRef.current.add(u);
+    setHelperLastSkipped([]);
+    setHelperPendingQueueCount(0);
+    setHelperSyncProgress({
+      active: true,
+      paused: false,
+      total: urls.length,
+      completed: 0,
+      captured: 0,
+      failed: 0,
+    });
+    window.postMessage(
+      {
+        source: HELPER_APP_SOURCE,
+        version: HELPER_VERSION,
+        type: 'helper_start_sync',
+        payload: { urls },
+      },
+      window.location.origin
+    );
+    pushToast({
+      message: `Syncing ${urls.length} blocked ${urls.length === 1 ? 'post' : 'posts'} using your browser…`,
+    });
+  }, [blockedPostsForHelper, pushToast]);
+
+  const handleResumeSavedHelperQueue = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    setHelperPendingQueueCount(0);
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_resume_saved_queue' },
+      window.location.origin
+    );
+    pushToast({ message: 'Resuming unfinished Browser Helper queue…' });
+  }, [pushToast]);
+
+  const handleRetryHelperSkipped = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    autoAttemptedUrlsRef.current.clear();
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_retry_skipped' },
+      window.location.origin
+    );
+    pushToast({ message: 'Retrying skipped posts…' });
+  }, [pushToast]);
+
+  const handlePauseHelperSync = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_pause_sync' },
+      window.location.origin
+    );
+    setHelperSyncProgress(prev => (prev ? { ...prev, paused: true, pauseReason: 'user' } : null));
+  }, []);
+
+  const handleResumeHelperSync = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_resume_sync' },
+      window.location.origin
+    );
+    setHelperSyncProgress(prev => (prev ? { ...prev, paused: false, pauseReason: undefined } : null));
+  }, []);
+
+  const handleCancelHelperSync = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_cancel_sync' },
+      window.location.origin
+    );
+    setHelperSyncProgress(prev => (prev ? { ...prev, active: false, paused: false } : null));
+  }, []);
+
+  const handleOpenHelperOptions = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_open_options' },
+      window.location.origin
+    );
+  }, []);
+
+  const handleRunHelperDiagnostics = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.postMessage(
+      { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_run_diagnostics' },
+      window.location.origin
+    );
+  }, []);
+
+  const handleRecapturePostWithHelper = useCallback(
+    (post: Post) => {
+      if (typeof window === 'undefined' || !post.canonicalUrl) return;
+      window.postMessage(
+        {
+          source: HELPER_APP_SOURCE,
+          version: HELPER_VERSION,
+          type: 'helper_recapture_post',
+          payload: { url: post.canonicalUrl },
+        },
+        window.location.origin
+      );
+      pushToast({ message: `Re-capturing ${post.shortcode || 'post'} in HD via Browser Helper…` });
+    },
+    [pushToast]
+  );
+
+  const handleMarkReelUnplayable = useCallback(
+    async (post: Post, options?: { clearCachedBlob?: boolean; triggerHelper?: boolean }) => {
+      if (options?.clearCachedBlob) {
+        try {
+          await localDb.deleteMediaBlob(post.id);
+        } catch {
+          // Best-effort cleanup of corrupt/unplayable video blob
+        }
+      }
+      const updated: Post = {
+        ...post,
+        hasVideoCache: options?.clearCachedBlob ? false : post.hasVideoCache,
+        mediaUrl: undefined,
+        mediaStatus: 'not_available',
+        mediaError: 'Reel video stream was unplayable — queued for re-fetch.',
+      };
+      await localDb.putBookmark(updated);
+      setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
+      setSelectedPost(curr => (curr?.id === updated.id ? updated : curr));
+      if (options?.triggerHelper && helperConnected) {
+        handleRecapturePostWithHelper(updated);
+      }
+    },
+    [helperConnected, handleRecapturePostWithHelper]
+  );
+
+  // Sync library shortcodes, collection names, unavailable URLs, and theme to Browser Helper
+  useEffect(() => {
+    if (!helperConnected || typeof window === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      window.postMessage(
+        {
+          source: HELPER_APP_SOURCE,
+          version: HELPER_VERSION,
+          type: 'helper_sync_library_meta',
+          payload: {
+            shortcodes: postsRef.current.map(p => p.shortcode).filter(Boolean).slice(0, 5000),
+            collectionNames: collections.map(c => c.name).filter(Boolean).slice(0, 100),
+            unavailableUrls: blockedPostsForHelper
+              .slice(0, HELPER_MAX_BATCH_SIZE)
+              .map(p => p.canonicalUrl),
+            theme,
+          },
+        },
+        window.location.origin
+      );
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [helperConnected, posts.length, collections, blockedPostsForHelper, theme]);
+
+  // Automatic zero-click fetching of unavailable posts using logged-in Instagram via Browser Helper
+  useEffect(() => {
+    if (
+      !helperConnected ||
+      !helperAutoFetch ||
+      !isDbReady ||
+      helperSyncProgress?.active ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+    const pendingUrls = blockedPostsForHelper
+      .map(p => p.canonicalUrl)
+      .filter((u): u is string => Boolean(u) && !autoAttemptedUrlsRef.current.has(u))
+      .slice(0, HELPER_MAX_BATCH_SIZE);
+    if (pendingUrls.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      if (helperSyncActiveRef.current) return;
+      for (const u of pendingUrls) autoAttemptedUrlsRef.current.add(u);
+      setHelperSyncProgress({
+        active: true,
+        paused: false,
+        total: pendingUrls.length,
+        completed: 0,
+        captured: 0,
+        failed: 0,
+      });
+      window.postMessage(
+        {
+          source: HELPER_APP_SOURCE,
+          version: HELPER_VERSION,
+          type: 'helper_start_sync',
+          payload: { urls: pendingUrls },
+        },
+        window.location.origin
+      );
+      pushToast({
+        message: `Auto-fetching ${pendingUrls.length} unavailable ${pendingUrls.length === 1 ? 'post' : 'posts'} via Browser Helper…`,
+      });
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    helperConnected,
+    helperAutoFetch,
+    isDbReady,
+    helperSyncProgress?.active,
+    blockedPostsForHelper,
+    pushToast,
+  ]);
+
+  const handleImportHelperLinks = useCallback(
+    async (rawLinks: unknown, collectionHint?: string) => {
+      const links = sanitizeCollectedLinks(rawLinks);
+      if (links.length === 0) return;
+      const hintCollectionId = collectionHint
+        ? await ensureCollectionByHint(collectionHint)
+        : null;
+      const existingSet = new Set(postsRef.current.map(p => p.canonicalUrl));
+      const now = Date.now();
+      const created: Post[] = [];
+      for (const link of links) {
+        if (existingSet.has(link)) continue;
+        const canon = canonicalizeInstagramUrl(link);
+        if (!canon.shortcode) continue;
+        const p: Post = {
+          id: `bm_${canon.shortcode}`,
+          instagramPostId: canon.shortcode,
+          canonicalUrl: canon.canonicalUrl,
+          postUrl: link,
+          shortcode: canon.shortcode,
+          mediaType: canon.isReel ? 'video' : 'image',
+          isReel: Boolean(canon.isReel),
+          creatorUsername: 'instagram_user',
+          caption: '',
+          tags: [],
+          collectionIds: hintCollectionId ? [hintCollectionId] : [],
+          mediaRefs: [],
+          createdAt: now,
+          importedAt: now,
+          lastAccessedAt: now,
+          bookmarkStatus: 'imported',
+          mediaStatus: 'pending',
+          thumbnailStatus: 'idle',
+        };
+        const ruled = autoRules.length > 0 ? applyAutoRulesToPost(p, autoRules).updated : p;
+        created.push(ruled);
+        existingSet.add(canon.canonicalUrl);
+      }
+      if (created.length > 0) {
+        await localDb.bulkPutBookmarks(created);
+        setPosts(prev => [...created, ...prev]);
+        for (const p of created) {
+          mediaPipeline.enqueuePost(p, 1);
+        }
+        pushToast({
+          message: `Imported ${created.length} new ${created.length === 1 ? 'link' : 'links'}${collectionHint ? ` into "${collectionHint}"` : ''} from Browser Helper.`,
+          tone: 'success',
+        });
+      } else {
+        pushToast({ message: `All ${links.length} collected links are already in your library.` });
+      }
+    },
+    [autoRules, ensureCollectionByHint, pushToast]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      const data = event.data as {
+        source?: string;
+        version?: number;
+        type?: string;
+        payload?: Record<string, unknown>;
+      };
+      if (!data || data.source !== HELPER_MSG_SOURCE || data.version !== HELPER_VERSION) return;
+
+      if (data.type === 'helper_pong') {
+        setHelperConnected(true);
+        if (typeof data.payload?.version === 'string') {
+          setHelperVersion(data.payload.version);
+        }
+        if (typeof data.payload?.pendingQueueCount === 'number') {
+          setHelperPendingQueueCount(data.payload.pendingQueueCount);
+        }
+        return;
+      }
+
+      if (data.type === 'helper_diagnostics_result' && data.payload) {
+        const p = data.payload;
+        const result: HelperDiagnosticsResult = {
+          extensionVersion: typeof p.extensionVersion === 'string' ? p.extensionVersion : helperVersion || '?',
+          appConnected: Boolean(p.appConnected),
+          instagramPermission: Boolean(p.instagramPermission),
+          clipboardReady: Boolean(p.clipboardReady),
+          pendingQueueCount: Number(p.pendingQueueCount) || 0,
+          knownOriginsCount: Number(p.knownOriginsCount) || 0,
+          checkedAt: Date.now(),
+        };
+        setHelperDiagnostics(result);
+        pushToast({
+          message: `Helper v${result.extensionVersion}: ${result.instagramPermission ? 'Instagram OK' : 'Check Instagram permission'}, ${result.knownOriginsCount} origin(s).`,
+          tone: result.instagramPermission ? 'success' : 'error',
+        });
+        return;
+      }
+
+      if (data.type === 'helper_progress' && data.payload) {
+        const reason = data.payload.pauseReason;
+        const pauseReason =
+          reason === 'user' || reason === 'checkpoint' || reason === 'rate_limit' || reason === 'login_required'
+            ? reason
+            : undefined;
+        const method = data.payload.fetchMethod;
+        const fetchMethod =
+          method === 'api' || method === 'html' || method === 'tab' ? method : undefined;
+        setHelperSyncProgress({
+          active: true,
+          paused: Boolean(data.payload.paused),
+          pauseReason,
+          fetchMethod,
+          total: Number(data.payload.total) || 0,
+          completed: Number(data.payload.completed) || 0,
+          captured: Number(data.payload.captured) || 0,
+          failed: Number(data.payload.failed) || 0,
+          currentShortcode:
+            typeof data.payload.currentShortcode === 'string'
+              ? data.payload.currentShortcode
+              : undefined,
+          currentThumbUrl:
+            typeof data.payload.currentThumbUrl === 'string' &&
+            data.payload.currentThumbUrl.startsWith('data:image/')
+              ? data.payload.currentThumbUrl
+              : undefined,
+        });
+        return;
+      }
+
+      if (data.type === 'helper_sync_paused_checkpoint' && data.payload) {
+        const reason = typeof data.payload.reason === 'string' ? data.payload.reason : 'checkpoint';
+        pushToast({
+          message:
+            reason === 'rate_limit'
+              ? 'Instagram asked us to slow down. Sync paused — resume in a minute.'
+              : reason === 'login_required'
+              ? 'Please sign in to Instagram in this browser, then resume sync.'
+              : 'Instagram security check detected. Complete it in the Instagram tab, then resume.',
+          tone: 'error',
+        });
+        return;
+      }
+
+      if (data.type === 'helper_links_collected' && data.payload?.links) {
+        const hint =
+          typeof data.payload.collectionHint === 'string' ? data.payload.collectionHint : undefined;
+        void handleImportHelperLinks(data.payload.links, hint);
+        return;
+      }
+
+      if (data.type === 'helper_post_captured' && data.payload?.post) {
+        const validated = validateHelperCapturedPost(data.payload.post);
+        if (validated) {
+          void handleImportHelperPosts([validated]).then(({ added, updated }) => {
+            if (added > 0) {
+              pushToast({ message: `Saved @${validated.creatorUsername || 'instagram'} post from Browser Helper.`, tone: 'success' });
+            } else if (updated > 0 && !helperSyncActiveRef.current) {
+              pushToast({ message: `Updated @${validated.creatorUsername || 'instagram'} post offline.`, tone: 'success' });
+            }
+          });
+        }
+        return;
+      }
+
+      if (data.type === 'helper_sync_done' && data.payload) {
+        const captured = Number(data.payload.captured) || 0;
+        const failed = Number(data.payload.failed) || 0;
+        const cancelled = Boolean(data.payload.cancelled);
+        const skipped = sanitizeSkippedItems(data.payload.skipped);
+        setHelperLastSkipped(skipped);
+        setHelperPendingQueueCount(0);
+        setHelperSyncProgress(null);
+        pushToast({
+          message: cancelled
+            ? `Helper sync stopped (${captured} saved).`
+            : `Helper sync finished: ${captured} saved${failed > 0 ? `, ${failed} skipped` : ''}.`,
+          tone: captured > 0 ? 'success' : 'default',
+        });
+        return;
+      }
+
+      if (data.type === 'helper_sync_error') {
+        setHelperSyncProgress(null);
+        const msg =
+          typeof data.payload?.error === 'string'
+            ? data.payload.error
+            : 'Browser Helper sync encountered an error.';
+        pushToast({ message: msg, tone: 'error' });
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    handlePingHelper();
+    const retryTimers = [600, 1800, 4000].map(ms =>
+      window.setTimeout(() => {
+        handlePingHelper();
+      }, ms)
+    );
+    return () => {
+      window.removeEventListener('message', onMessage);
+      for (const t of retryTimers) window.clearTimeout(t);
+    };
+  }, [handleImportHelperLinks, handleImportHelperPosts, handlePingHelper, helperVersion, pushToast]);
 
   const resetAddUrlModal = () => {
     setShowAddUrlModal(false);
@@ -794,9 +1799,10 @@ export function App() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({ url: canonicalUrl, forceRefresh: true }),
         },
-        10000
+        17000
       );
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -1227,9 +2233,6 @@ export function App() {
     if (selectedPost && idSet.has(selectedPost.id)) {
       setSelectedPost(null);
     }
-    if (inspectedPost && idSet.has(inspectedPost.id)) {
-      setInspectedPost(null);
-    }
     await localDb.bulkDeleteBookmarks(postIds);
     if (removed.length > 0) {
       pushToast({
@@ -1247,19 +2250,21 @@ export function App() {
     if (post.isPartialMetadata) {
       mediaPipeline.requestMetadataUpgrade(post.id);
     }
-    const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 1024;
-    if (isDesktop) {
-      setInspectedPost(post);
-      setSelectedPost(null);
-    } else {
-      setSelectedPost(post);
-      setInspectedPost(null);
-    }
+    setSelectedPost(post);
     setViewerPostIds(contextPosts ? contextPosts.map(p => p.id) : [post.id]);
     setViewerHighlightQuery(highlightQuery);
+    setRecentPostIds(prev => {
+      const next = [post.id, ...prev.filter(id => id !== post.id)].slice(0, 6);
+      try {
+        window.localStorage.setItem('instasorter:recent_post_ids', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   }, []);
 
-  const activeFocusPost = selectedPost || inspectedPost;
+  const activeFocusPost = selectedPost;
   const viewerIndex = activeFocusPost ? viewerPostIds.indexOf(activeFocusPost.id) : -1;
   const handlePrevViewerPost =
     viewerIndex > 0
@@ -1267,8 +2272,7 @@ export function App() {
           const prevId = viewerPostIds[viewerIndex - 1];
           const found = postsByIdMap.get(prevId);
           if (!found) return;
-          if (selectedPost) setSelectedPost(found);
-          else setInspectedPost(found);
+          setSelectedPost(found);
         }
       : undefined;
   const handleNextViewerPost =
@@ -1277,16 +2281,9 @@ export function App() {
           const nextId = viewerPostIds[viewerIndex + 1];
           const found = postsByIdMap.get(nextId);
           if (!found) return;
-          if (selectedPost) setSelectedPost(found);
-          else setInspectedPost(found);
+          setSelectedPost(found);
         }
       : undefined;
-  const prevPostPreview =
-    viewerIndex > 0 ? postsByIdMap.get(viewerPostIds[viewerIndex - 1]) || null : null;
-  const nextPostPreview =
-    viewerIndex >= 0 && viewerIndex < viewerPostIds.length - 1
-      ? postsByIdMap.get(viewerPostIds[viewerIndex + 1]) || null
-      : null;
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
@@ -1364,7 +2361,11 @@ export function App() {
 
   const handleUpdateSettings = async (next: Partial<StorageSettings>) => {
     const saved = await localDb.saveSettings(next);
-    setStorageSettings(saved);
+    if (next.darkSurface !== undefined && next.darkSurface !== storageSettings.darkSurface) {
+      applyWithViewTransition(() => setStorageSettings(saved));
+    } else {
+      setStorageSettings(saved);
+    }
     mediaPipeline.updateSettings(saved);
   };
 
@@ -1737,31 +2738,6 @@ export function App() {
     };
   };
 
-  // Compute full triage/resurface arrays only when the deck modal is actually open
-  const unsortedPosts = useMemo(
-    () => (deckMode === 'triage' ? getUnsortedPosts(posts) : []),
-    [deckMode, posts]
-  );
-  const resurfacePosts = useMemo(
-    () => (deckMode === 'resurface' ? getWeeklyResurfacePosts(posts) : []),
-    [deckMode, posts]
-  );
-
-  const handleOpenRediscover = useCallback(() => {
-    const currentPosts = postsRef.current;
-    if (currentPosts.length === 0) return;
-    const resurfaced = getWeeklyResurfacePosts(currentPosts);
-    if (resurfaced.length > 0) {
-      setDeckMode('resurface');
-      void handleUpdateSettings({ lastResurfacedAt: Date.now() });
-      return;
-    }
-    const pool = currentPosts.filter(p => p.mediaStatus === 'cached');
-    const source = pool.length > 0 ? pool : currentPosts;
-    const pick = source[Math.floor(Math.random() * source.length)];
-    if (pick) openPostViewer(pick, source);
-  }, [openPostViewer]);
-
   const relatedViewerPosts = useMemo(() => {
     if (!activeFocusPost) return [];
     return searchIndexRef.current.getRelatedPosts(activeFocusPost, 6);
@@ -1841,7 +2817,7 @@ export function App() {
       onSelectView={switchView}
       onOpenCommandPalette={() => setShowCommandPalette(true)}
       theme={theme}
-      onChangeTheme={setTheme}
+      onChangeTheme={handleChangeTheme}
       totalBookmarks={posts.length}
       offlineReadyCount={offlineReadyCount}
       activeQueueCount={mediaSnapshot.pending + mediaSnapshot.downloading}
@@ -1850,8 +2826,6 @@ export function App() {
       downloadEtaLabel={downloadEtaLabel}
       downloadSpeedLabel={downloadSpeedLabel}
       onToggleDownloadPause={handleToggleDownloadPause}
-      unsortedCount={indexStats.unsorted}
-      onOpenTriage={() => setDeckMode('triage')}
       onQuickAddUrl={() => setShowAddUrlModal(true)}
       onQuickImportArchive={() => setViewMode('import')}
       collections={collections}
@@ -1860,6 +2834,9 @@ export function App() {
         setPendingCollectionId(colId);
         setViewMode('collections');
       }}
+      igSession={igSession}
+      helperConnected={helperConnected}
+      onOpenInstagramLogin={() => setShowIgLoginModal(true)}
     >
       <input
         ref={attachCoverInputRef}
@@ -1877,6 +2854,77 @@ export function App() {
           });
         }}
       />
+      {helperSyncProgress?.active && (
+        <div
+          className="mb-3 rounded-[8px] px-3.5 py-2.5 border flex flex-wrap items-center justify-between gap-2.5"
+          style={{
+            backgroundColor: 'var(--ios-surface)',
+            borderColor: 'var(--ios-separator)',
+          }}
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            {helperSyncProgress.currentThumbUrl ? (
+              <img
+                src={helperSyncProgress.currentThumbUrl}
+                alt=""
+                className="w-7 h-7 rounded-[6px] object-cover shrink-0 border"
+                style={{ borderColor: 'var(--ios-separator)' }}
+              />
+            ) : helperSyncProgress.paused ? (
+              <Pause className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-orange)' }} />
+            ) : (
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" style={{ color: 'var(--ios-blue)' }} />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold" style={{ color: 'var(--ios-label)' }}>
+                <span className="truncate">
+                  {helperSyncProgress.paused
+                    ? helperSyncProgress.pauseReason === 'login_required'
+                      ? 'Paused — sign in to Instagram in this browser'
+                      : helperSyncProgress.pauseReason === 'checkpoint'
+                      ? 'Paused — complete Instagram security check'
+                      : helperSyncProgress.pauseReason === 'rate_limit'
+                      ? 'Paused — waiting for Instagram cooldown'
+                      : 'Auto-fetch paused'
+                    : `Auto-fetching unavailable posts (${helperSyncProgress.completed}/${helperSyncProgress.total})`}
+                  {helperSyncProgress.currentShortcode ? ` · ${helperSyncProgress.currentShortcode}` : ''}
+                  {helperSyncProgress.fetchMethod ? ` · ${helperSyncProgress.fetchMethod.toUpperCase()}` : ''}
+                </span>
+                <span className="tabular-nums shrink-0 font-normal" style={{ color: 'var(--ios-secondary-label)' }}>
+                  {helperSyncProgress.captured} saved
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full overflow-hidden mt-1.5" style={{ backgroundColor: 'var(--ios-fill)' }}>
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{
+                    width: `${helperSyncProgress.total > 0 ? Math.min(100, Math.round((helperSyncProgress.completed / helperSyncProgress.total) * 100)) : 0}%`,
+                    backgroundColor: helperSyncProgress.paused ? 'var(--ios-orange)' : 'var(--ios-blue)',
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={helperSyncProgress.paused ? handleResumeHelperSync : handlePauseHelperSync}
+              className="ios-btn-secondary px-2.5 min-h-[30px] rounded-[8px] text-[11.5px] font-semibold inline-flex items-center gap-1"
+            >
+              {helperSyncProgress.paused ? <Play className="w-3 h-3 fill-current" /> : <Pause className="w-3 h-3 fill-current" />}
+              <span>{helperSyncProgress.paused ? 'Resume' : 'Pause'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCancelHelperSync}
+              className="ios-btn-secondary px-2.5 min-h-[30px] rounded-[8px] text-[11.5px] font-semibold inline-flex items-center gap-1"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>Stop</span>
+            </button>
+          </div>
+        </div>
+      )}
       {!isDbReady ? (
         <div className="py-24 text-center text-sm" style={{ color: 'var(--ios-secondary-label)' }}>
           Opening your library…
@@ -1918,17 +2966,10 @@ export function App() {
               onBulkExport={handleBulkExport}
               onBulkDelete={postIds => void handleBulkDeletePosts(postIds)}
               onOpenTagManager={() => setShowTagManager(true)}
-              onOpenRediscover={handleOpenRediscover}
               externalTag={externalTagFilter}
               onConsumeExternalTag={() => setExternalTagFilter(null)}
-              defaultLayout={storageSettings.defaultLayout || 'grid'}
-              inspectedPostId={inspectedPost?.id ?? null}
-              unsortedCount={indexStats.unsorted}
-              onOpenTriage={() => setDeckMode('triage')}
-              onOpenResurface={() => {
-                setDeckMode('resurface');
-                void handleUpdateSettings({ lastResurfacedAt: Date.now() });
-              }}
+              defaultLayout={storageSettings.defaultLayout || 'feed'}
+              inspectedPostId={selectedPost?.id ?? null}
               onSaveSmartCollection={(name, rules) => void handleSaveSmartCollection(name, rules)}
               onOpenBulkImporter={() => setViewMode('import')}
               onOpenMediaQueue={() => setViewMode('media-queue')}
@@ -1967,7 +3008,7 @@ export function App() {
               onSelectPost={openPostViewer}
               onRefreshPost={handleRefreshPost}
               onRecheckCachedMedia={handleRecheckCachedMedia}
-              inspectedPostId={inspectedPost?.id ?? null}
+              inspectedPostId={selectedPost?.id ?? null}
               creatorProfiles={creatorProfiles}
               onUpdateCreatorProfile={(username, patch) => void handleUpdateCreatorProfile(username, patch)}
               onOpenReelsFeed={handleOpenReelsFeed}
@@ -2001,7 +3042,7 @@ export function App() {
               onRecheckCachedMedia={handleRecheckCachedMedia}
               initialActiveCollectionId={pendingCollectionId}
               onConsumeInitialCollectionId={() => setPendingCollectionId(null)}
-              inspectedPostId={inspectedPost?.id ?? null}
+              inspectedPostId={selectedPost?.id ?? null}
               onOpenReelsFeed={handleOpenReelsFeed}
             />
           )}
@@ -2024,6 +3065,9 @@ export function App() {
                 onUpdatePost={updated => void handleUpdatePost(updated)}
                 onClose={() => switchView('dashboard')}
                 onNotify={(message, tone) => pushToast({ message, tone: tone || 'default' })}
+                helperConnected={helperConnected}
+                onRequestHelperRecapture={handleRecapturePostWithHelper}
+                onMarkReelUnplayable={(p, opts) => void handleMarkReelUnplayable(p, opts)}
               />
             </React.Suspense>
           )}
@@ -2061,7 +3105,6 @@ export function App() {
                   setShowAddUrlModal(true);
                 }}
                 onOpenImport={() => switchView('import')}
-                onOpenTriage={() => setDeckMode('triage')}
                 onDrillDownLabel={label => {
                   switchView('dashboard');
                   pushToast({ message: `Showing library — activity period: ${label}` });
@@ -2089,7 +3132,7 @@ export function App() {
                 posts={posts}
                 onAttachManualMedia={handleAttachManualMedia}
                 theme={theme}
-                onChangeTheme={setTheme}
+                onChangeTheme={handleChangeTheme}
                 onUpdateSettings={next => void handleUpdateSettings(next)}
                 onCacheCleared={() => void reloadFromIndexedDb()}
                 onDeleteAllData={async () => {
@@ -2114,9 +3157,40 @@ export function App() {
                 autoRulesCount={autoRules.filter(r => r.enabled).length}
                 safetySnapshotMeta={safetySnapshotMeta}
                 onRestoreSafetySnapshot={handleRestoreSafetySnapshot}
+                igConnected={Boolean(igSession?.connected && !igSession?.needsReconnect)}
+                helperConnected={helperConnected}
+                helperSyncActive={Boolean(helperSyncProgress?.active)}
+                onStartHelperSync={handleStartHelperSync}
+                onOpenInstagramLogin={() => setShowIgLoginModal(true)}
                 instagramAccountNode={
-                  <InstagramAccountCard
-                    onImportItems={async (items: ImportedInstagramApiMediaItem[], defaultUsername: string) => {
+                  <div className="space-y-4">
+                    <BrowserHelperCard
+                      connected={helperConnected}
+                      helperVersion={helperVersion}
+                      blockedPostCount={blockedPostsForHelper.length}
+                      pendingQueueCount={helperPendingQueueCount}
+                      lastSkipped={helperLastSkipped}
+                      diagnostics={helperDiagnostics}
+                      syncProgress={helperSyncProgress}
+                      autoFetchUnavailable={helperAutoFetch}
+                      onToggleAutoFetch={handleToggleHelperAutoFetch}
+                      onPingHelper={handlePingHelper}
+                      onStartSync={handleStartHelperSync}
+                      onResumeSavedQueue={handleResumeSavedHelperQueue}
+                      onRetrySkipped={handleRetryHelperSkipped}
+                      onPauseSync={handlePauseHelperSync}
+                      onResumeSync={handleResumeHelperSync}
+                      onCancelSync={handleCancelHelperSync}
+                      onOpenOptions={handleOpenHelperOptions}
+                      onRunDiagnostics={handleRunHelperDiagnostics}
+                      onImportPosts={handleImportHelperPosts}
+                      onNotify={(message, tone) =>
+                        pushToast({ message, tone: tone || 'default' })
+                      }
+                    />
+                    <InstagramAccountCard
+                      onSessionChange={setIgSession}
+                      onImportItems={async (items: ImportedInstagramApiMediaItem[], defaultUsername: string) => {
                       const now = Date.now();
                       const existingByCanonical = new Map<string, Post>();
                       const existingByShortcode = new Map<string, Post>();
@@ -2214,10 +3288,16 @@ export function App() {
 
                       return { added: toCreate.length, updated: toUpdate.length };
                     }}
+                    onRetryRestrictedPosts={async () => {
+                      const ageCount = await mediaPipeline.retryByReason('age_restricted');
+                      const loginCount = await mediaPipeline.retryByReason('private_or_login');
+                      return ageCount + loginCount;
+                    }}
                     onNotify={(message, tone) =>
                       pushToast({ message, tone: tone || 'default' })
                     }
                   />
+                  </div>
                 }
                 driveSyncNode={
                   <GoogleDriveSyncCard
@@ -2402,14 +3482,26 @@ export function App() {
                     {previewError && (
                       <div
                         role="alert"
-                        className="rounded-[14px] p-3 text-xs flex items-start gap-2"
+                        className="rounded-[12px] p-3 text-xs flex flex-col gap-2"
                         style={{
                           backgroundColor: 'var(--ios-orange-tint)',
                           color: 'var(--ios-orange)',
                         }}
                       >
-                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                        <span>{previewError}</span>
+                        <div className="flex items-start gap-2">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span className="flex-1">{previewError}</span>
+                        </div>
+                        {/age-restricted|login|private|session|checkpoint|sign in|restricted/i.test(previewError) && (
+                          <button
+                            type="button"
+                            onClick={() => setShowIgLoginModal(true)}
+                            className="ios-pill-primary self-start px-3 min-h-[34px] rounded-[8px] text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <Instagram className="w-3.5 h-3.5" />
+                            <span>{helperConnected ? 'Sync with Browser Helper' : 'Unlock with Browser Helper'}</span>
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -2478,54 +3570,19 @@ export function App() {
         </div>
       )}
 
-      <PostInspectorDrawer
-        post={selectedPost ? null : inspectedPost}
-        collections={collections}
-        onClose={() => setInspectedPost(null)}
-        onExpandLightbox={() => {
-          if (inspectedPost) {
-            setSelectedPost(inspectedPost);
-            setInspectedPost(null);
-          }
-        }}
-        onUpdatePost={updated => void handleUpdatePost(updated)}
-        onDeletePost={id => void handleDeletePost(id)}
-        onSelectCreator={username => {
-          setSelectedCreatorFilter(username);
-          setInspectedPost(null);
-          setViewMode('creators');
-        }}
-        onRetryMedia={handleRefreshPost}
-        onTagClick={tag => {
-          setExternalTagFilter(tag);
-          setInspectedPost(null);
-          switchView('dashboard');
-        }}
-        highlightQuery={viewerHighlightQuery}
-        onPrevPost={handlePrevViewerPost}
-        onNextPost={handleNextViewerPost}
-        postPositionLabel={
-          viewerIndex >= 0 && viewerPostIds.length > 1
-            ? `${viewerIndex + 1} / ${viewerPostIds.length}`
-            : undefined
-        }
-        relatedPosts={relatedViewerPosts}
-        onSelectRelatedPost={rp => openPostViewer(rp, relatedViewerPosts)}
-        onNotify={message => pushToast({ message, tone: 'success' })}
-        widthPx={storageSettings.inspectorWidthPx ?? 390}
-        onResizeWidth={width => void handleUpdateSettings({ inspectorWidthPx: width })}
-        allTags={allTags}
-        allCreators={allCreators}
-      />
-
       <PostViewerModal
         post={selectedPost}
         collections={collections}
         onClose={() => setSelectedPost(null)}
         onUpdatePost={updated => void handleUpdatePost(updated)}
+        onDeletePost={id => void handleDeletePost(id)}
         onSelectCreator={username => {
           setSelectedCreatorFilter(username);
           setViewMode('creators');
+        }}
+        onTagClick={tag => {
+          setExternalTagFilter(tag);
+          switchView('dashboard');
         }}
         onRetryMedia={handleRefreshPost}
         highlightQuery={viewerHighlightQuery}
@@ -2541,8 +3598,11 @@ export function App() {
         onNotify={message => pushToast({ message, tone: 'success' })}
         autoAdvanceVideos={Boolean(storageSettings.videoAutoAdvance)}
         onVideoPrefsChange={prefs => void handleUpdateSettings(prefs)}
-        prevPostPreview={prevPostPreview}
-        nextPostPreview={nextPostPreview}
+        allTags={allTags}
+        allCreators={allCreators}
+        helperConnected={helperConnected}
+        onRecaptureWithHelper={handleRecapturePostWithHelper}
+        onMarkReelUnplayable={(p, opts) => void handleMarkReelUnplayable(p, opts)}
       />
 
       <CommandPaletteModal
@@ -2551,6 +3611,18 @@ export function App() {
         collections={collections}
         authors={searchIndexRef.current.getStats().authors}
         tags={searchIndexRef.current.getStats().tags}
+        recentPosts={recentPostIds
+          .map(id => postsByIdMap.get(id))
+          .filter((p): p is Post => Boolean(p))
+          .map(p => ({
+            id: p.id,
+            label: (p.caption || '').trim().slice(0, 48) || `Post by @${p.creatorUsername || 'instagram'}`,
+            hint: p.creatorUsername ? `@${p.creatorUsername}` : undefined,
+          }))}
+        onSelectRecentPost={id => {
+          const found = postsByIdMap.get(id);
+          if (found) openPostViewer(found, [found]);
+        }}
         theme={theme}
         onSelectView={switchView}
         onSelectCollection={colId => {
@@ -2566,10 +3638,8 @@ export function App() {
           switchView('dashboard');
         }}
         onQuickAddUrl={() => setShowAddUrlModal(true)}
-        onToggleTheme={() => setTheme(t => (t === 'light' ? 'dark' : 'light'))}
+        onToggleTheme={() => handleChangeTheme(t => (t === 'light' ? 'dark' : 'light'))}
         onOpenShortcuts={() => setShowShortcuts(true)}
-        onOpenRediscover={handleOpenRediscover}
-        onOpenTriage={() => setDeckMode('triage')}
       />
 
       <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
@@ -2584,22 +3654,6 @@ export function App() {
           setExternalTagFilter(tag);
           switchView('dashboard');
         }}
-      />
-
-      <TriageDeckModal
-        open={deckMode !== null}
-        mode={deckMode || 'triage'}
-        posts={deckMode === 'resurface' ? resurfacePosts : unsortedPosts}
-        collections={collections}
-        onClose={() => setDeckMode(null)}
-        onUpdatePost={updated => void handleUpdatePost(updated)}
-        onDeletePost={id => void handleDeletePost(id)}
-        onAddCollection={handleAddCollection}
-        onSelectCreator={username => {
-          setSelectedCreatorFilter(username);
-          setViewMode('creators');
-        }}
-        onNotify={message => pushToast({ message, tone: 'success' })}
       />
 
       <ExportLibrarySheet
@@ -2627,7 +3681,90 @@ export function App() {
         onApply={handleRestoreBackup}
       />
 
+      {viewMode !== 'dashboard' && viewMode !== 'offline' && viewMode !== 'reels' && (
+        <ScrollToTopButton />
+      )}
+
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
+
+      <IosSheet
+        open={showIgLoginModal}
+        onClose={() => setShowIgLoginModal(false)}
+        title="Connect Instagram"
+      >
+        <div className="space-y-3">
+          <BrowserHelperCard
+            compact
+            connected={helperConnected}
+            helperVersion={helperVersion}
+            blockedPostCount={blockedPostsForHelper.length}
+            pendingQueueCount={helperPendingQueueCount}
+            lastSkipped={helperLastSkipped}
+            diagnostics={helperDiagnostics}
+            syncProgress={helperSyncProgress}
+            autoFetchUnavailable={helperAutoFetch}
+            onToggleAutoFetch={handleToggleHelperAutoFetch}
+            onPingHelper={handlePingHelper}
+            onStartSync={handleStartHelperSync}
+            onResumeSavedQueue={handleResumeSavedHelperQueue}
+            onRetrySkipped={handleRetryHelperSkipped}
+            onPauseSync={handlePauseHelperSync}
+            onResumeSync={handleResumeHelperSync}
+            onCancelSync={handleCancelHelperSync}
+            onOpenOptions={handleOpenHelperOptions}
+            onRunDiagnostics={handleRunHelperDiagnostics}
+            onImportPosts={handleImportHelperPosts}
+            onNotify={(message, tone) =>
+              pushToast({ message, tone: tone || 'default' })
+            }
+          />
+
+          <div
+            className="rounded-[8px] border overflow-hidden"
+            style={{
+              backgroundColor: 'var(--ios-surface)',
+              borderColor: 'var(--ios-separator)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setShowLegacyWebLogin(prev => !prev)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-semibold"
+              style={{ color: 'var(--ios-secondary-label)' }}
+            >
+              <span>Alternative: Password / cookie sign-in</span>
+              {showLegacyWebLogin ? (
+                <ChevronUp className="w-4 h-4 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 shrink-0" />
+              )}
+            </button>
+            {showLegacyWebLogin && (
+              <div className="border-t" style={{ borderColor: 'var(--ios-separator)' }}>
+                <InstagramAccountCard
+                  compact
+                  onSessionChange={setIgSession}
+                  onConnected={() => {
+                    setShowIgLoginModal(false);
+                    if (showAddUrlModal && singleUrlInput.trim()) {
+                      setPreviewError(null);
+                      void handlePreviewSingleUrl();
+                    }
+                  }}
+                  onRetryRestrictedPosts={async () => {
+                    const ageCount = await mediaPipeline.retryByReason('age_restricted');
+                    const loginCount = await mediaPipeline.retryByReason('private_or_login');
+                    return ageCount + loginCount;
+                  }}
+                  onNotify={(message, tone) =>
+                    pushToast({ message, tone: tone || 'default' })
+                  }
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </IosSheet>
     </WorkspaceShell>
     </ErrorBoundary>
     </MotionConfig>

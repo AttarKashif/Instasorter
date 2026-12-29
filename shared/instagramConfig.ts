@@ -81,16 +81,16 @@ export const FETCH_CONFIG = {
   NEGATIVE_CACHE_TTL_MS: 45 * 1000,
   NOT_FOUND_CACHE_TTL_MS: 30 * 60 * 1000,
   RATE_LIMIT_CACHE_TTL_MS: 45 * 1000,
-  POST_FETCH_DEADLINE_MS: 11500,
+  POST_FETCH_DEADLINE_MS: 12500,
   EMBED_FIRST_TIMEOUT_MS: 3800,
-  GRAPHQL_TIMEOUT_MS: 2200,
-  MEDIA_INFO_TIMEOUT_MS: 2000,
+  GRAPHQL_TIMEOUT_MS: 2400,
+  MEDIA_INFO_TIMEOUT_MS: 2200,
   ANON_TOKEN_TTL_MS: 20 * 60 * 1000,
-  MAX_GRAPHQL_JSON_BYTES: 1_500_000,
-  POST_CACHE_MAX_ENTRIES: 1200,
-  MAX_BALANCED_SLICE_LEN: 1_200_000,
+  MAX_GRAPHQL_JSON_BYTES: 1_800_000,
+  POST_CACHE_MAX_ENTRIES: 1500,
+  MAX_BALANCED_SLICE_LEN: 1_500_000,
   MAX_CACHED_CAROUSEL_SLIDES: 20,
-  SLIDE_CACHE_CONCURRENCY: 3,
+  SLIDE_CACHE_CONCURRENCY: 4,
   UPSTREAM_MAX_CONCURRENCY: 3,
   UPSTREAM_MIN_SPACING_MS: 120,
   EMBED_UPSTREAM_CONCURRENCY: 3,
@@ -98,7 +98,9 @@ export const FETCH_CONFIG = {
   OTHER_UPSTREAM_CONCURRENCY: 2,
   OEMBED_HEDGE_DELAY_MS: 850,
   OE_CACHE_EXPIRY_BUFFER_MS: 120_000,
-  PROXY_UPSTREAM_RETRY_COUNT: 1,
+  PROXY_UPSTREAM_RETRY_COUNT: 2,
+  PROXY_CONNECT_TIMEOUT_MS: 10_000,
+  PROXY_STREAM_IDLE_TIMEOUT_MS: 25_000,
   CIRCUIT_BREAKER_THRESHOLD: 8,
   CIRCUIT_BREAKER_COOLDOWN_MS: 25_000,
   PLACEHOLDER_HASH_REPEAT_THRESHOLD: 3,
@@ -109,11 +111,15 @@ export const FETCH_CONFIG = {
 export function decodeBasicHtmlEntities(input: string): string {
   if (!input || typeof input !== 'string') return '';
   return input
+    .replace(/\\u0025/gi, '%')
     .replace(/\\u0026/gi, '&')
+    .replace(/\\u002B/gi, '+')
     .replace(/\\u002F/gi, '/')
+    .replace(/\\u003A/gi, ':')
     .replace(/\\u003C/gi, '<')
     .replace(/\\u003E/gi, '>')
     .replace(/\\u003D/gi, '=')
+    .replace(/\\u003F/gi, '?')
     .replace(/\\u0022/gi, '"')
     .replace(/\\u0027/gi, "'")
     .replace(/\\\//g, '/')
@@ -270,7 +276,7 @@ export function getMediaDedupeKey(rawUrl: string): string {
 }
 
 /**
- * Returns true if an Instagram CDN URL appears to be cropped/resized (e.g. s640x640, c0.123.640.640).
+ * Returns true if an Instagram CDN URL appears to be cropped/resized (e.g. s640x640, c0.123.640.640, p750x750).
  */
 export function isCroppedInstagramUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
@@ -280,11 +286,126 @@ export function isCroppedInstagramUrl(rawUrl: string): boolean {
     if (/\/(?:s\d{2,4}x\d{2,4}|p\d{2,4}x\d{2,4})\//i.test(p)) return true;
     if (/\/c\d+\.\d+\.\d+\.\d+[a-z]?\//i.test(p)) return true;
     const stp = u.searchParams.get('stp') || '';
-    if (/(?:_s\d+x\d+|_p\d+x\d+|c\d+\.\d+\.\d+\.\d+[a-z]?)/i.test(stp)) return true;
+    if (/(?:^|_)(?:s\d{2,4}x\d{2,4}|p\d{2,4}x\d{2,4}|c\d+\.\d+\.\d+\.\d+[a-z]?)(?:_|$)/i.test(stp)) {
+      return true;
+    }
     return false;
   } catch {
     return false;
   }
+}
+
+export interface UrlResolutionEstimate {
+  width: number;
+  height: number;
+  area: number;
+  isCropped: boolean;
+  isMicroThumb: boolean;
+  isOriginalHint: boolean;
+}
+
+/**
+ * Estimates image resolution and original-vs-cropped status directly from Instagram CDN URL tokens
+ * (path segments like `/p1080x1350/` or `stp=dst-jpg_e35_p640x640_sh0.08`).
+ */
+export function estimateInstagramUrlResolution(rawUrl?: string | null): UrlResolutionEstimate {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return { width: 0, height: 0, area: 0, isCropped: false, isMicroThumb: false, isOriginalHint: false };
+  }
+  try {
+    const u = new URL(decodeBasicHtmlEntities(rawUrl).trim());
+    const p = u.pathname;
+    const stp = u.searchParams.get('stp') || '';
+    const hasExplicitCrop =
+      /\/c\d+\.\d+\.\d+\.\d+[a-z]?\//i.test(p) ||
+      /(?:^|_)c\d+\.\d+\.\d+\.\d+[a-z]?(?:_|$)/i.test(stp);
+
+    let width = 0;
+    let height = 0;
+    const pathSize = p.match(/\/(?:s|p)(\d{2,4})x(\d{2,4})\//i);
+    const stpSize = stp.match(/(?:^|_)(?:s|p)(\d{2,4})x(\d{2,4})(?:_|$)/i);
+    const sizeMatch = stpSize || pathSize;
+    if (sizeMatch) {
+      width = parseInt(sizeMatch[1], 10) || 0;
+      height = parseInt(sizeMatch[2], 10) || 0;
+    }
+
+    const isCropped = hasExplicitCrop || Boolean(sizeMatch);
+    const isMicroThumb =
+      (width > 0 && height > 0 && Math.max(width, height) <= 320) ||
+      /\/(?:s150x150|s100x100|s240x240|s320x320|t51\.2885-19)\//i.test(p) ||
+      /(?:^|_)(?:s150x150|s100x100|s240x240|s320x320)(?:_|$)/i.test(stp);
+    // Explicit e35 / tt6 stp tokens without s/p/c resize tokens denote Instagram's full unscaled upload
+    const isOriginalHint =
+      !isCropped &&
+      !isMicroThumb &&
+      /(?:^|_)(?:e35|tt6|e35_tt6)(?:_|$)/i.test(stp);
+
+    return {
+      width,
+      height,
+      area: width * height,
+      isCropped,
+      isMicroThumb,
+      isOriginalHint,
+    };
+  } catch {
+    return { width: 0, height: 0, area: 0, isCropped: false, isMicroThumb: false, isOriginalHint: false };
+  }
+}
+
+/**
+ * Flags tiny profile avatars / micro-thumbnails that should not overwrite post media.
+ */
+export function isLikelyAvatarOrMicroThumb(rawUrl?: string | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  return estimateInstagramUrlResolution(rawUrl).isMicroThumb;
+}
+
+/**
+ * Scores an image candidate for original-resolution preference.
+ * Higher score = sharper, uncropped, non-thumbnail, closer to original upload quality.
+ */
+export function scoreInstagramImageCandidate(candidate: {
+  url: string;
+  width?: number;
+  height?: number;
+}): number {
+  const est = estimateInstagramUrlResolution(candidate.url);
+  if (est.isMicroThumb) return -1_000_000;
+
+  const explicitW = candidate.width && candidate.width > 0 ? candidate.width : 0;
+  const explicitH = candidate.height && candidate.height > 0 ? candidate.height : 0;
+  const effW = explicitW || est.width;
+  const effH = explicitH || est.height;
+  // Cap effective area calculation so bad metadata can't overflow
+  const area = effW > 0 && effH > 0 ? Math.min(effW * effH, 40_000_000) : 0;
+
+  let score = 0;
+  if (area > 0) {
+    // Normalize pixel area cleanly (1080x1350 ≈ 1.46M -> +1460, 640x640 ≈ 0.41M -> +410)
+    score += area / 1000;
+  } else {
+    // Unknown dimensions: strongly prefer explicit e35/tt6 originals, keep un-dimensioned fallbacks below verified HD images
+    score += est.isOriginalHint ? 1600 : est.isCropped ? 300 : 800;
+  }
+
+  // Reward uncropped originals and penalize cropped/downscaled variants
+  if (!est.isCropped) score += 350;
+  else score -= 180;
+
+  if (est.isOriginalHint) score += 250;
+
+  // Slightly prefer higher max dimension (e.g. 1080x1350 > 1080x1080)
+  if (effW > 0 && effH > 0) {
+    score += Math.max(effW, effH) * 0.1;
+  }
+
+  // Avoid known downscaled JPEG quality hint (e15 is lower quality than e35)
+  if (/[?&]stp=[^&]*_e15(?:_|$)/i.test(candidate.url)) score -= 90;
+  else if (/[?&]stp=[^&]*_e35(?:_|$)/i.test(candidate.url)) score += 60;
+
+  return score;
 }
 
 /**

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   ResponsiveContainer,
   PieChart,
@@ -16,6 +17,8 @@ import {
 import { Collection, Post, StorageSettings, StorageStats } from '../../types';
 import { localDb } from '../../storage/indexedDbStore';
 import { formatBytes } from '../../utils/instagram';
+import { EASE_SMOOTH } from '../../utils/motion';
+import { AnimatedNumber } from '../../components/ui/AnimatedNumber';
 import { IosSegmentedControl } from '../../components/ios/IosSegmentedControl';
 import {
   ArrowUpRight,
@@ -61,7 +64,6 @@ interface InsightsViewProps {
   onQuickAddUrl: () => void;
   onOpenImport: () => void;
   onExportFeedback?: (message: string) => void;
-  onOpenTriage?: () => void;
   onDrillDownLabel?: (label: string) => void;
 }
 
@@ -101,7 +103,10 @@ const ChartTooltip: React.FC<CustomTooltipProps> = ({
 }) => {
   if (!active || !payload || payload.length === 0) return null;
   return (
-    <div
+    <motion.div
+      initial={{ opacity: 0, scale: 0.96 }}
+      animate={{ opacity: 1, scale: 1 }}
+      transition={{ duration: 0.14, ease: EASE_SMOOTH }}
       className="rounded-[12px] px-3 py-2 text-[12px] space-y-1 max-w-[240px]"
       style={{
         backgroundColor: 'var(--ios-surface-solid)',
@@ -142,7 +147,7 @@ const ChartTooltip: React.FC<CustomTooltipProps> = ({
           </div>
         );
       })}
-    </div>
+    </motion.div>
   );
 };
 
@@ -160,7 +165,6 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   onQuickAddUrl,
   onOpenImport,
   onExportFeedback,
-  onOpenTriage,
   onDrillDownLabel,
 }) => {
   const [range, setRange] = useState<TimeRange>('all');
@@ -715,7 +719,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 className="text-[26px] font-bold tracking-tight font-mono tabular-nums mt-0.5"
                 style={{ color: 'var(--ios-label)' }}
               >
-                {summary.total.toLocaleString()}
+                <AnimatedNumber value={summary.total} />
               </div>
             </div>
             {activityData.length >= 2 && (
@@ -766,7 +770,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               className="text-[26px] font-bold tracking-tight font-mono tabular-nums mt-0.5"
               style={{ color: 'var(--ios-label)' }}
             >
-              {summary.cachedPct}%
+              <AnimatedNumber value={summary.cachedPct} formatter={v => `${Math.round(v)}%`} />
             </div>
           </div>
           <div className="space-y-1.5">
@@ -797,7 +801,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               className="text-[26px] font-bold tracking-tight font-mono tabular-nums mt-0.5"
               style={{ color: 'var(--ios-label)' }}
             >
-              {summary.uniqueCreators.toLocaleString()}
+              <AnimatedNumber value={summary.uniqueCreators} />
             </div>
           </div>
           <div>
@@ -820,7 +824,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               className="text-[26px] font-bold tracking-tight font-mono tabular-nums mt-0.5"
               style={{ color: 'var(--ios-label)' }}
             >
-              {summary.collectedPct}%
+              <AnimatedNumber value={summary.collectedPct} formatter={v => `${Math.round(v)}%`} />
             </div>
           </div>
           <div className="space-y-1.5">
@@ -837,16 +841,6 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               <span>
                 {collections.length.toLocaleString()} collections · {summary.uncollectedCount.toLocaleString()} unsorted
               </span>
-              {onOpenTriage && summary.uncollectedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={onOpenTriage}
-                  className="font-semibold hover:underline shrink-0"
-                  style={{ color: 'var(--ios-blue)' }}
-                >
-                  Triage
-                </button>
-              )}
             </div>
           </div>
         </div>
@@ -1178,7 +1172,16 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
           >
             No creator usernames recorded in this selection.
           </div>
-        ) : creatorMode === 'trend' ? (
+        ) : (
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={creatorMode}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+            >
+              {creatorMode === 'trend' ? (
           <>
             <div className="h-[260px] min-w-0">
               <ResponsiveContainer width="100%" height="100%">
@@ -1360,6 +1363,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             </table>
           </div>
         )}
+            </motion.div>
+          </AnimatePresence>
+        )}
       </section>
 
       {/* Row 4: Saving Activity (Periodic / Cumulative) + 12-Week Rhythm */}
@@ -1391,7 +1397,15 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             />
           </div>
 
-          <div className="h-[220px] min-w-0">
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={activityMode}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+              className="h-[220px] min-w-0"
+            >
             <ResponsiveContainer width="100%" height="100%">
               {activityMode === 'periodic' ? (
                 <BarChart data={activityData} margin={{ top: 6, right: 8, bottom: 0, left: -16 }}>
@@ -1464,7 +1478,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 </AreaChart>
               )}
             </ResponsiveContainer>
-          </div>
+            </motion.div>
+          </AnimatePresence>
         </section>
 
         {/* Saving Rhythm: 12-week heatmap & weekday bar chart */}
@@ -1497,6 +1512,14 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             />
           </div>
 
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={rhythmMode}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+            >
           {rhythmMode === 'heatmap' ? (
             <div className="space-y-3">
               <div className="overflow-x-auto no-scrollbar">
@@ -1542,6 +1565,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               </ResponsiveContainer>
             </div>
           )}
+            </motion.div>
+          </AnimatePresence>
 
           <div
             className="pt-3 border-t grid grid-cols-3 gap-2 text-left"

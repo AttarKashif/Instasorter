@@ -13,7 +13,7 @@ interface PostGalleryTileProps {
   selectionMode?: boolean;
   selected?: boolean;
   dragSelectedIds?: string[];
-  onToggleSelect?: (id: string) => void;
+  onToggleSelect?: (id: string, shiftKey?: boolean) => void;
   isInspected?: boolean;
   naturalAspect?: boolean;
   hoverVideoPreview?: boolean;
@@ -129,7 +129,7 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
   const handleClick = (e: React.MouseEvent) => {
     if (selectionMode || e.shiftKey) {
       e.preventDefault();
-      onToggleSelect?.(post.id);
+      onToggleSelect?.(post.id, e.shiftKey);
       return;
     }
     onSelect(post);
@@ -165,12 +165,12 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
       }}
       aria-label={`Open post by @${handle}`}
       className={`group relative ${
-        naturalAspect ? 'w-full' : 'aspect-[4/5] w-full'
-      } rounded-[12px] overflow-hidden cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ios-blue)] transition-[transform,box-shadow] duration-250 ease-[cubic-bezier(0.34,1.32,0.64,1)] hover:-translate-y-0.5 hover:shadow-[var(--ios-tile-shadow-hover)] active:scale-[0.965] ${
+        naturalAspect ? 'w-full rounded-[8px]' : 'aspect-[4/5] w-full rounded-none'
+      } overflow-hidden cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ios-blue)] transition-opacity duration-150 active:opacity-85 ${
         selected
-          ? 'ring-2 ring-[var(--ios-blue)] scale-[0.97]'
+          ? 'ring-2 ring-inset ring-[var(--ios-blue)]'
           : isInspected
-          ? 'ring-2 ring-[var(--ios-blue)]'
+          ? 'ring-2 ring-inset ring-[var(--ios-blue)]'
           : ''
       }`}
       style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
@@ -199,7 +199,7 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
           naturalAspect={naturalAspect}
           initialWidth={primaryRef?.width}
           initialHeight={primaryRef?.height}
-          className="w-full h-full object-cover transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-[1.04]"
+          className="w-full h-full object-cover"
         />
       )}
 
@@ -222,16 +222,16 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
         </div>
       )}
 
-      {/* Minimal monochrome top-right media type indicator */}
+      {/* Minimal borderless top-right media type indicator matching Instagram */}
       {(isCarousel || isVideo) && !selectionMode && (
         <div
           aria-hidden="true"
-          className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/45 backdrop-blur-sm text-white flex items-center justify-center pointer-events-none transition-transform duration-200 group-hover:scale-110"
+          className="absolute top-2 right-2 text-white flex items-center justify-center pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
         >
           {isCarousel ? (
-            <Layers className="w-3.5 h-3.5" />
+            <Layers className="w-[18px] h-[18px]" strokeWidth={2.2} />
           ) : (
-            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+            <Play className="w-[18px] h-[18px] fill-current" />
           )}
         </div>
       )}
@@ -252,7 +252,7 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
           type="button"
           onClick={e => {
             e.stopPropagation();
-            onToggleSelect?.(post.id);
+            onToggleSelect?.(post.id, e.shiftKey);
           }}
           aria-label={selected ? 'Deselect post' : 'Select post'}
           className={`absolute top-2 left-2 w-8 h-8 sm:w-6 sm:h-6 rounded-full flex items-center justify-center border transition-all duration-200 active:scale-90 ${

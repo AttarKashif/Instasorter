@@ -4,6 +4,7 @@ import { Collection, CreatorMeta, LayoutMode, Post, PostFilterType } from '../..
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
 import { SPRING_SOFT, creatorCardVariants, getViewportStaggerIndex } from '../../utils/motion';
 import { InstagramImage } from '../../components/ui/InstagramImage';
+import { CreatorAvatar } from '../../components/ui/CreatorAvatar';
 import {
   getPostDisplayUrl,
   isPostCarousel,
@@ -317,17 +318,16 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
               </button>
               <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="ig-avatar-ring shrink-0">
-                    <div
-                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-sm font-bold uppercase"
-                      style={{
-                        backgroundColor: 'var(--ios-surface-solid)',
-                        color: 'var(--ios-label)',
-                      }}
-                    >
-                      {activeCreatorEntry.username.charAt(0)}
-                    </div>
-                  </div>
+                  <CreatorAvatar
+                    username={activeCreatorEntry.username}
+                    avatarUrl={
+                      creatorProfiles[activeCreatorEntry.username.toLowerCase()]?.avatarUrl ||
+                      creatorProfiles[activeCreatorEntry.username]?.avatarUrl ||
+                      activeCreatorEntry.posts.find(p => p.creatorAvatarUrl)?.creatorAvatarUrl
+                    }
+                    sizeClass="w-10 h-10 sm:w-11 sm:h-11"
+                    textClass="text-sm"
+                  />
                   <div className="min-w-0 text-white">
                     <h2 className="ios-display text-base sm:text-lg font-bold truncate leading-tight">
                       @{activeCreatorEntry.username}
@@ -590,17 +590,16 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                   }}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="ig-avatar-ring shrink-0">
-                      <div
-                        className="w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold uppercase"
-                        style={{
-                          backgroundColor: 'var(--ios-surface-solid)',
-                          color: 'var(--ios-label)',
-                        }}
-                      >
-                        {creator.username.charAt(0)}
-                      </div>
-                    </div>
+                    <CreatorAvatar
+                      username={creator.username}
+                      avatarUrl={
+                        creatorProfiles[creator.username.toLowerCase()]?.avatarUrl ||
+                        creatorProfiles[creator.username]?.avatarUrl ||
+                        creator.posts.find(p => p.creatorAvatarUrl)?.creatorAvatarUrl
+                      }
+                      sizeClass="w-10 h-10"
+                      textClass="text-xs"
+                    />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="text-sm font-semibold truncate" style={{ color: 'var(--ios-label)' }}>

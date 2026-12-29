@@ -63,6 +63,7 @@ export interface Post {
   caption?: string;
   creatorUsername?: string;
   creatorFullName?: string;
+  creatorAvatarUrl?: string;
   timestamp?: string;
   originalTimestamp?: number;
   importedAt: number;
@@ -97,6 +98,12 @@ export interface Post {
   sourceImportId?: string;
   /** Optional OCR / extracted image text indexed in search */
   ocrText?: string;
+  /** Optional play count for Reels imported via Browser Helper */
+  playsCount?: number;
+  /** Optional location tag captured from Instagram */
+  locationName?: string;
+  /** Optional audio track label captured from Reels */
+  audioTitle?: string;
   /** Legacy compatibility status field */
   thumbnailStatus?: 'idle' | 'queued' | 'loading' | 'loaded' | 'failed';
   createdAt: number;
@@ -128,11 +135,14 @@ export interface SmartCollectionRules {
   offlineOnly?: boolean;
   uncollectedOnly?: boolean;
   hasNotesOnly?: boolean;
+  hasTagsOnly?: boolean;
+  untaggedOnly?: boolean;
+  minSlides?: number;
   actionStatus?: 'all' | 'to_try' | 'tried' | 'reference' | 'archived';
   mediaStatus?: 'all' | MediaCacheStatus;
   dateFrom?: string;
   dateTo?: string;
-  sortBy?: SearchFilters['sortBy'];
+  sortBy?: SortOption;
 }
 
 export interface SmartCollection {
@@ -148,6 +158,8 @@ export interface CreatorMeta {
   username: string;
   note?: string;
   isFavorite?: boolean;
+  avatarUrl?: string;
+  avatarUpdatedAt?: number;
   updatedAt: number;
 }
 
@@ -251,7 +263,6 @@ export interface StorageSettings {
   reducedMotion?: boolean;
   backupReminderDays?: number;
   lastBackupAt?: number;
-  lastResurfacedAt?: number;
   videoMutedDefault?: boolean;
   videoPlaybackRate?: number;
   videoAutoAdvance?: boolean;
@@ -267,6 +278,8 @@ export interface StorageSettings {
   inspectorWidthPx?: number;
   videoVolume?: number;
   hoverVideoPreview?: boolean;
+  backgroundFetchEnabled?: boolean;
+  keepAwakeWhileFetching?: boolean;
 }
 
 export interface StorageStats {
@@ -304,6 +317,19 @@ export type ViewMode =
 export type LayoutMode = 'grid' | 'feed' | 'list';
 export type PostFilterType = 'all' | 'image' | 'carousel' | 'video';
 
+export type SortOption =
+  | 'recently_added'
+  | 'oldest_added'
+  | 'newest'
+  | 'oldest'
+  | 'recent_access'
+  | 'author'
+  | 'author_desc'
+  | 'most_slides'
+  | 'longest_video'
+  | 'media_size'
+  | 'caption_length';
+
 export interface SearchFilters {
   query: string;
   mediaType: PostFilterType;
@@ -315,11 +341,13 @@ export interface SearchFilters {
   offlineOnly: boolean;
   uncollectedOnly?: boolean;
   hasNotesOnly?: boolean;
+  hasTagsOnly?: boolean;
+  untaggedOnly?: boolean;
   hasCustomCoverOnly?: boolean;
   actionStatus?: 'all' | 'to_try' | 'tried' | 'reference' | 'archived';
   minSlides?: number;
   mediaStatus: 'all' | MediaCacheStatus;
   dateFrom?: string;
   dateTo?: string;
-  sortBy: 'recently_added' | 'newest' | 'oldest' | 'recent_access' | 'author';
+  sortBy: SortOption;
 }

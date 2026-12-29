@@ -21,7 +21,11 @@ import {
   isVideoMediaUrl,
 } from '../utils/instagram';
 import { fetchWithTimeout } from '../utils/mediaStatus';
-import { FETCH_CONFIG } from '../../shared/instagramConfig';
+import {
+  FETCH_CONFIG,
+  isLikelyAvatarOrMicroThumb,
+  scoreInstagramImageCandidate,
+} from '../../shared/instagramConfig';
 
 export interface MediaQueueSnapshot {
   total: number;
@@ -51,6 +55,9 @@ export interface MediaQueueSnapshot {
   partialCount: number;
   followerTabActive: boolean;
   urgentCount: number;
+  backgroundStatus: 'idle' | 'background_tab' | 'enriching_avatars' | 'upgrading_partial' | 'refreshing_expiring' | 'recovering';
+  pendingAvatarCount: number;
+  activeAvatarUsername?: string;
 }
 
 export interface MediaCompletionEvent {
@@ -83,6 +90,7 @@ export interface MediaCompletionEvent {
   thumbnailUrl?: string;
   resolvedCanonicalUrl?: string;
   isPartialMetadata?: boolean;
+  authorAvatarUrl?: string;
 }
 
 export interface BatchStreamItem {
@@ -106,13 +114,22 @@ interface BinaryFetchResult {
 
 type SnapshotListener = (snapshot: MediaQueueSnapshot) => void;
 type CompleteListener = (event: MediaCompletionEvent) => void;
+export type AvatarUpdateEvent = { username: string; avatarUrl?: string };
+type AvatarUpdateListener = (event: AvatarUpdateEvent) => void;
 
 const RETRY_BACKOFF_MS = [2_000, 8_000, 30_000, 120_000];
 const MAX_TRANSIENT_RETRIES = RETRY_BACKOFF_MS.length;
 const QUIET_SWEEP_DELAY_MS = 120_000;
 const MAX_URGENT_POST_IDS = 40;
-const FETCH_POST_TIMEOUT_MS = 13000;
-const PROXY_MEDIA_TIMEOUT_MS = 10000;
+const FETCH_POST_TIMEOUT_MS = 18500;
+const PROXY_MEDIA_TIMEOUT_MS = 12000;
+const PROXY_VIDEO_TIMEOUT_MS = 45000;
+const STALLED_JOB_TIMEOUT_MS = 75_000;
+const WATCHDOG_INTERVAL_MS = 25_000;
+const AVATAR_RETRY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const EXPIRING_SOON_WINDOW_MS = 2 * 60 * 60 * 1000;
+const ENRICHMENT_IDLE_DELAY_MS = 2500;
+const ENRICHMENT_STEP_DELAY_MS = 900;
 const LOCAL_CHECK_TIMEOUT_MS = 1500;
 const RATE_LIMIT_COOLDOWN_MS = 30000;
 const AIMD_RECOVERY_SUCCESS_THRESHOLD = 8;
@@ -253,6 +270,21 @@ export class MediaRetrievalPipeline {
   private rateLimitCooldownMs: number;
   private retryBackoffMs: number[];
   private initialized = false;
+  private jobStartedAt = new Map<string, number>();
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private leaderHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private enrichmentTimer: ReturnType<typeof setTimeout> | null = null;
+  private isEnriching = false;
+  private backgroundStatus: MediaQueueSnapshot['backgroundStatus'] = 'idle';
+  private activeAvatarUsername: string | undefined;
+  private avatarQueue: string[] = [];
+  private avatarQueueSet = new Set<string>();
+  private avatarAttemptedAt = new Map<string, number>();
+  private avatarListeners = new Set<AvatarUpdateListener>();
+  private wakeLockSentinel: any = null;
+  private upgradedPartialIds = new Set<string>();
+  private refreshedExpiringIds = new Set<string>();
+  private lastLeaderHeartbeatAt = 0;
 
   constructor(options?: { rateLimitCooldownMs?: number; retryBackoffMs?: number[] }) {
     this.rateLimitCooldownMs = options?.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS;
@@ -262,21 +294,47 @@ export class MediaRetrievalPipeline {
         : RETRY_BACKOFF_MS;
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
+        this.resetTransientFailedRetriesOnReconnect();
         this.emitSnapshot();
         if (!this.isPaused) {
           void this.processLoop();
+          this.scheduleEnrichment(1500);
         }
       });
       window.addEventListener('offline', () => {
+        void this.syncWakeLock();
         this.emitSnapshot();
       });
+      const handleWakeSignal = () => {
+        this.checkStalledJobs();
+        void this.syncWakeLock();
+        if (typeof document !== 'undefined' && document.hidden) {
+          this.tryRegisterBackgroundSync();
+          this.emitSnapshot();
+          return;
+        }
+        if (this.backgroundStatus === 'background_tab') {
+          this.backgroundStatus = 'idle';
+        }
+        if (!this.isPaused && this.checkOnline()) {
+          void this.processLoop();
+          this.scheduleEnrichment(1500);
+        }
+        this.emitSnapshot();
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleWakeSignal);
+      }
+      window.addEventListener('focus', handleWakeSignal);
+      window.addEventListener('pageshow', handleWakeSignal);
       if (typeof BroadcastChannel !== 'undefined') {
         try {
           this.syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
           this.syncChannel.addEventListener('message', event => {
             const msg = event.data;
             if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'leader_active' && !this.hasLeaderLock) {
+            if ((msg.type === 'leader_active' || msg.type === 'leader_heartbeat') && !this.hasLeaderLock) {
+              this.lastLeaderHeartbeatAt = Date.now();
               if (!this.followerTabActive) {
                 this.followerTabActive = true;
                 this.emitSnapshot();
@@ -390,9 +448,14 @@ export class MediaRetrievalPipeline {
 
   public updateSettings(next: Partial<StorageSettings>): void {
     this.settings = { ...this.settings, ...next };
+    void this.syncWakeLock();
     this.emitSnapshot();
-    if (!this.isPaused && this.checkOnline() && this.hasRunnableJobs()) {
-      void this.processLoop();
+    if (!this.isPaused && this.checkOnline()) {
+      if (this.hasRunnableJobs()) {
+        void this.processLoop();
+      } else if (this.settings.backgroundFetchEnabled !== false) {
+        this.scheduleEnrichment(1500);
+      }
     }
   }
 
@@ -403,6 +466,335 @@ export class MediaRetrievalPipeline {
   private checkOnline(): boolean {
     if (typeof navigator === 'undefined') return true;
     return navigator.onLine !== false;
+  }
+
+  private isTabHidden(): boolean {
+    return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
+  private tryRegisterBackgroundSync(): void {
+    if (!this.hasRunnableJobs() && this.avatarQueue.length === 0) return;
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    try {
+      void navigator.serviceWorker.ready
+        .then(reg => {
+          const sync = (reg as any)?.sync;
+          if (sync && typeof sync.register === 'function') {
+            return sync.register('instasorter-bg-fetch');
+          }
+          return undefined;
+        })
+        .catch(() => {
+          // Unsupported or permission denied — safe no-op
+        });
+    } catch {
+      // safe no-op
+    }
+  }
+
+  private async syncWakeLock(): Promise<void> {
+    if (typeof navigator === 'undefined') return;
+    const shouldHold =
+      Boolean(this.settings.keepAwakeWhileFetching) &&
+      !this.isTabHidden() &&
+      !this.isPaused &&
+      this.checkOnline() &&
+      (this.inFlight.size > 0 || this.hasRunnableJobs());
+    if (!shouldHold) {
+      if (this.wakeLockSentinel) {
+        try {
+          await this.wakeLockSentinel.release();
+        } catch {
+          // ignore
+        }
+        this.wakeLockSentinel = null;
+      }
+      return;
+    }
+    if (this.wakeLockSentinel) return;
+    const wakeLockApi = (navigator as any).wakeLock;
+    if (!wakeLockApi || typeof wakeLockApi.request !== 'function') return;
+    try {
+      const sentinel = await wakeLockApi.request('screen');
+      this.wakeLockSentinel = sentinel;
+      sentinel.addEventListener?.('release', () => {
+        if (this.wakeLockSentinel === sentinel) {
+          this.wakeLockSentinel = null;
+        }
+      });
+    } catch {
+      // Browser declined wake lock (e.g. battery saver)
+    }
+  }
+
+  private resetTransientFailedRetriesOnReconnect(): void {
+    const now = Date.now();
+    let recovered = 0;
+    for (const job of this.jobs.values()) {
+      if (
+        job.status === 'failed' &&
+        !job.permanentFailure &&
+        (job.reasonCode === 'timeout' || job.reasonCode === 'network' || job.reasonCode === 'proxy_failed')
+      ) {
+        job.status = 'pending';
+        job.nextRetryAt = now;
+        job.updatedAt = now;
+        recovered += 1;
+        void localDb.putMediaJob(job);
+      }
+    }
+    if (recovered > 0) {
+      this.backgroundStatus = 'recovering';
+      setTimeout(() => {
+        if (this.backgroundStatus === 'recovering') {
+          this.backgroundStatus = 'idle';
+          this.emitSnapshot();
+        }
+      }, 3000);
+    }
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer || typeof setInterval === 'undefined') return;
+    this.watchdogTimer = setInterval(() => {
+      this.checkStalledJobs();
+      if (this.inFlight.size === 0 && !this.hasRunnableJobs() && !this.isEnriching) {
+        this.stopWatchdog();
+      }
+    }, WATCHDOG_INTERVAL_MS);
+    (this.watchdogTimer as any)?.unref?.();
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private checkStalledJobs(): void {
+    const now = Date.now();
+    let recovered = 0;
+    for (const [postId, startedAt] of Array.from(this.jobStartedAt.entries())) {
+      if (now - startedAt <= STALLED_JOB_TIMEOUT_MS) continue;
+      const controller = this.jobControllers.get(postId);
+      if (controller) {
+        try {
+          controller.abort(new DOMException('Stalled job watchdog abort', 'TimeoutError'));
+        } catch {
+          // ignore
+        }
+      }
+      this.jobStartedAt.delete(postId);
+      this.jobControllers.delete(postId);
+      this.inFlight.delete(postId);
+      this.inFlightHeavy.delete(postId);
+      const job = this.jobs.get(postId);
+      if (job && job.status === 'downloading') {
+        job.status = 'pending';
+        job.nextRetryAt = now + 1000;
+        job.updatedAt = now;
+        void localDb.putMediaJob(job);
+        recovered += 1;
+      }
+    }
+    if (recovered > 0) {
+      this.backgroundStatus = 'recovering';
+      this.emitSnapshot(true);
+      setTimeout(() => {
+        if (this.backgroundStatus === 'recovering') {
+          this.backgroundStatus = 'idle';
+          this.emitSnapshot();
+        }
+      }, 3000);
+      if (!this.isPaused && this.checkOnline()) {
+        void this.processLoop();
+      }
+    }
+  }
+
+  public onAvatarUpdated(listener: AvatarUpdateListener): () => void {
+    this.avatarListeners.add(listener);
+    return () => this.avatarListeners.delete(listener);
+  }
+
+  private emitAvatarUpdated(event: AvatarUpdateEvent): void {
+    for (const listener of this.avatarListeners) {
+      try {
+        listener(event);
+      } catch (e) {
+        console.error('Avatar listener error:', e);
+      }
+    }
+  }
+
+  public requestCreatorAvatar(username: string): void {
+    const clean = (username || '').trim().replace(/^@/, '').toLowerCase();
+    if (!clean || clean === 'instagram_user' || !/^[a-z0-9_.]{1,30}$/.test(clean)) return;
+    const lastAttempt = this.avatarAttemptedAt.get(clean) || 0;
+    if (Date.now() - lastAttempt < AVATAR_RETRY_COOLDOWN_MS) return;
+    if (this.avatarQueueSet.has(clean)) return;
+    this.avatarQueueSet.add(clean);
+    this.avatarQueue.push(clean);
+    this.scheduleEnrichment(1000);
+  }
+
+  public queueMissingCreatorAvatars(usernames: string[]): void {
+    if (this.settings.backgroundFetchEnabled === false) return;
+    let added = 0;
+    const now = Date.now();
+    for (const raw of usernames) {
+      const clean = (raw || '').trim().replace(/^@/, '').toLowerCase();
+      if (!clean || clean === 'instagram_user' || !/^[a-z0-9_.]{1,30}$/.test(clean)) continue;
+      if (this.avatarQueueSet.has(clean)) continue;
+      const lastAttempt = this.avatarAttemptedAt.get(clean) || 0;
+      if (now - lastAttempt < AVATAR_RETRY_COOLDOWN_MS) continue;
+      this.avatarQueueSet.add(clean);
+      this.avatarQueue.push(clean);
+      added += 1;
+    }
+    if (added > 0) {
+      this.emitSnapshot();
+      this.scheduleEnrichment(ENRICHMENT_IDLE_DELAY_MS);
+    }
+  }
+
+  private async cacheCreatorAvatarBlob(username: string, avatarUrl: string): Promise<void> {
+    const clean = username.trim().replace(/^@/, '').toLowerCase();
+    if (!clean || !isSafeHttpUrl(avatarUrl)) return;
+    try {
+      const existing = await localDb.getMediaBlob(`avatar__${clean}`);
+      if (existing && existing.byteSize > 64) return;
+      const proxied = `/api/proxy-image?url=${encodeURIComponent(avatarUrl)}`;
+      const blob = await this.tryFetchBinary(proxied, false, 9000);
+      if (blob && blob.size > 64) {
+        await localDb.saveCreatorAvatarBlob(clean, blob, blob.type || 'image/jpeg');
+      }
+    } catch {
+      // Non-fatal: remote proxy fallback still works
+    }
+  }
+
+  private scheduleEnrichment(delayMs = ENRICHMENT_IDLE_DELAY_MS): void {
+    if (this.settings.backgroundFetchEnabled === false) return;
+    if (this.enrichmentTimer || this.isEnriching) return;
+    if (typeof setTimeout === 'undefined') return;
+    this.enrichmentTimer = setTimeout(() => {
+      this.enrichmentTimer = null;
+      void this.runBackgroundEnrichment();
+    }, delayMs);
+    (this.enrichmentTimer as any)?.unref?.();
+  }
+
+  private async runBackgroundEnrichment(): Promise<void> {
+    if (this.isEnriching) return;
+    if (this.settings.backgroundFetchEnabled === false) return;
+    if (this.isPaused || !this.checkOnline() || Date.now() < this.cooldownUntil || this.circuitBreakerOpen) {
+      return;
+    }
+    if (this.inFlight.size > 0 || this.hasRunnableJobs()) {
+      return;
+    }
+    this.isEnriching = true;
+    try {
+      // 1. Gently fetch missing creator profile pictures one at a time
+      if (this.avatarQueue.length > 0) {
+        const username = this.avatarQueue.shift()!;
+        this.avatarQueueSet.delete(username);
+        const lastAttempt = this.avatarAttemptedAt.get(username) || 0;
+        if (Date.now() - lastAttempt >= AVATAR_RETRY_COOLDOWN_MS) {
+          this.avatarAttemptedAt.set(username, Date.now());
+          this.activeAvatarUsername = username;
+          this.backgroundStatus = 'enriching_avatars';
+          this.emitSnapshot();
+          try {
+            const res = await fetchWithTimeout(
+              '/api/fetch-creator-avatar',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ username }),
+              },
+              10000
+            );
+            if (res.status === 429) {
+              this.triggerRateLimitCooldown(undefined, true);
+              this.avatarQueue.unshift(username);
+              this.avatarQueueSet.add(username);
+              return;
+            }
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.success && typeof data.avatarUrl === 'string' && isSafeHttpUrl(data.avatarUrl)) {
+                await localDb.saveCreatorAvatarMeta(username, data.avatarUrl);
+                await this.cacheCreatorAvatarBlob(username, data.avatarUrl);
+                this.emitAvatarUpdated({ username, avatarUrl: data.avatarUrl });
+              }
+            }
+          } catch {
+            // Leave timestamp set to avoid hammering on offline/transient failures
+          } finally {
+            this.activeAvatarUsername = undefined;
+          }
+        }
+        return;
+      }
+
+      // 2. Gently upgrade a small batch of partial oEmbed posts when completely idle
+      const bookmarks = await localDb.getAllBookmarks();
+      const partialCandidates = bookmarks
+        .filter(
+          p =>
+            p.isPartialMetadata &&
+            !this.upgradedPartialIds.has(p.id) &&
+            isSafeHttpUrl(p.postUrl) &&
+            p.mediaStatus !== 'downloading'
+        )
+        .slice(0, 4);
+      if (partialCandidates.length > 0) {
+        this.backgroundStatus = 'upgrading_partial';
+        this.emitSnapshot();
+        for (const post of partialCandidates) {
+          this.upgradedPartialIds.add(post.id);
+          this.enqueuePost(post, 4, true);
+        }
+        return;
+      }
+
+      // 3. Gently refresh CDN URLs expiring within 2 hours
+      const now = Date.now();
+      const expiringCandidates = bookmarks
+        .filter(p => {
+          if (this.refreshedExpiringIds.has(p.id) || p.mediaStatus !== 'cached') return false;
+          const url = p.mediaUrl || p.thumbnailUrl;
+          if (!url) return false;
+          const exp = extractCdnExpiryMs(url);
+          return typeof exp === 'number' && exp > now && exp - now < EXPIRING_SOON_WINDOW_MS;
+        })
+        .slice(0, 4);
+      if (expiringCandidates.length > 0) {
+        this.backgroundStatus = 'refreshing_expiring';
+        this.emitSnapshot();
+        for (const post of expiringCandidates) {
+          this.refreshedExpiringIds.add(post.id);
+          this.enqueuePost(post, 4, true);
+        }
+      }
+    } finally {
+      this.isEnriching = false;
+      this.activeAvatarUsername = undefined;
+      if (this.avatarQueue.length > 0 && !this.isPaused && this.checkOnline() && Date.now() >= this.cooldownUntil) {
+        this.scheduleEnrichment(ENRICHMENT_STEP_DELAY_MS);
+      } else if (
+        this.backgroundStatus === 'enriching_avatars' ||
+        this.backgroundStatus === 'upgrading_partial' ||
+        this.backgroundStatus === 'refreshing_expiring'
+      ) {
+        this.backgroundStatus = this.isTabHidden() && this.inFlight.size > 0 ? 'background_tab' : 'idle';
+      }
+      this.emitSnapshot();
+    }
   }
 
   public subscribeSnapshot(listener: SnapshotListener): () => void {
@@ -517,6 +909,14 @@ export class MediaRetrievalPipeline {
       partialCount,
       followerTabActive: this.followerTabActive,
       urgentCount: this.urgentPostIds.size,
+      backgroundStatus:
+        this.backgroundStatus !== 'idle'
+          ? this.backgroundStatus
+          : this.isTabHidden() && (this.inFlight.size > 0 || pending > 0)
+          ? 'background_tab'
+          : 'idle',
+      pendingAvatarCount: this.avatarQueue.length,
+      activeAvatarUsername: this.activeAvatarUsername,
     };
   }
 
@@ -1246,6 +1646,7 @@ export class MediaRetrievalPipeline {
     const res = await fetch('/api/fetch-posts-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ urls, forceRefresh: Boolean(options?.forceRefresh) }),
       signal: options?.signal,
     });
@@ -1638,7 +2039,7 @@ export class MediaRetrievalPipeline {
                   if (!this.isPaused && this.checkOnline() && this.hasRunnableJobs()) {
                     void this.processLoop();
                   }
-                }, 8000);
+                }, 3500);
                 (this.leaderRecheckTimer as any)?.unref?.();
               }
               resolve(false);
@@ -1652,10 +2053,25 @@ export class MediaRetrievalPipeline {
           } catch {
             // ignore
           }
+          if (!this.leaderHeartbeatTimer && typeof setInterval !== 'undefined') {
+            this.leaderHeartbeatTimer = setInterval(() => {
+              if (!this.hasLeaderLock) return;
+              try {
+                this.syncChannel?.postMessage({ type: 'leader_heartbeat', ts: Date.now() });
+              } catch {
+                // ignore
+              }
+            }, 12_000);
+            (this.leaderHeartbeatTimer as any)?.unref?.();
+          }
           await new Promise<void>(release => {
             this.leaderLockRelease = () => {
               this.leaderLockRelease = null;
               this.hasLeaderLock = false;
+              if (this.leaderHeartbeatTimer) {
+                clearInterval(this.leaderHeartbeatTimer);
+                this.leaderHeartbeatTimer = null;
+              }
               try {
                 this.syncChannel?.postMessage({ type: 'leader_idle', ts: Date.now() });
               } catch {
@@ -1733,7 +2149,8 @@ export class MediaRetrievalPipeline {
 
   private getEffectiveConcurrencyLimit(): number {
     const baseLimit = Math.max(1, Math.min(8, this.settings.concurrencyLimit || 3));
-    const networkLimit = isDataSaverEnabled() ? Math.min(2, baseLimit) : baseLimit;
+    const tabLimit = this.isTabHidden() ? Math.min(2, baseLimit) : baseLimit;
+    const networkLimit = isDataSaverEnabled() ? Math.min(2, tabLimit) : tabLimit;
     if (this.aimdConcurrencyCap !== null) {
       return Math.max(1, Math.min(networkLimit, this.aimdConcurrencyCap));
     }
@@ -1810,6 +2227,7 @@ export class MediaRetrievalPipeline {
       for (const job of nextJobs) {
         const controller = new AbortController();
         this.jobControllers.set(job.postId, controller);
+        this.jobStartedAt.set(job.postId, Date.now());
         this.inFlight.add(job.postId);
         if (this.isHeavyJob(job)) {
           this.inFlightHeavy.add(job.postId);
@@ -1818,6 +2236,8 @@ export class MediaRetrievalPipeline {
         job.updatedAt = Date.now();
         void this.runWorker(job, controller.signal);
       }
+      this.startWatchdog();
+      void this.syncWakeLock();
       this.emitSnapshot();
     } finally {
       this.isDispatching = false;
@@ -1834,7 +2254,9 @@ export class MediaRetrievalPipeline {
       this.inFlightHeavy.delete(job.postId);
       this.urgentPostIds.delete(job.postId);
       this.jobControllers.delete(job.postId);
-      const delay = Math.max(0, Math.min(1000, this.settings.batchDelayMs || 0));
+      this.jobStartedAt.delete(job.postId);
+      const baseDelay = Math.max(0, Math.min(1000, this.settings.batchDelayMs || 0));
+      const delay = this.isTabHidden() ? Math.max(baseDelay, 600) : baseDelay;
       if (delay > 0 && !this.isPaused && this.checkOnline() && Date.now() >= this.cooldownUntil) {
         await new Promise(resolve => setTimeout(resolve, delay));
       }
@@ -1845,9 +2267,12 @@ export class MediaRetrievalPipeline {
         } else if (this.inFlight.size === 0) {
           this.releaseLeaderLock();
           this.scheduleRetryCheck();
+          this.scheduleEnrichment(ENRICHMENT_IDLE_DELAY_MS);
+          void this.syncWakeLock();
         }
       } else if (this.inFlight.size === 0) {
         this.releaseLeaderLock();
+        void this.syncWakeLock();
       }
     }
   }
@@ -1885,6 +2310,7 @@ export class MediaRetrievalPipeline {
       let captionUpdate: string | undefined;
       let authorUpdate: string | undefined;
       let authorFullNameUpdate: string | undefined;
+      let authorAvatarUrlUpdate: string | undefined;
       let takenAtUpdate: number | undefined;
       let mediaTypeUpdate: MediaType | undefined;
       let mediaWidth: number | undefined;
@@ -1907,12 +2333,30 @@ export class MediaRetrievalPipeline {
           !this.settings.lazyVideoCaching &&
           !isDataSaverEnabled());
 
-      // 1. Try export/prefetch-supplied candidate URLs (skipping placeholder & expired oe= URLs)
+      // 1. Try export/prefetch-supplied candidate URLs ranked by original resolution (skipping placeholder, micro-thumb when better exists, & expired oe= URLs)
       if (!resolvedBlob && !isForceRefresh && job.candidateUrls.length > 0 && this.checkOnline()) {
-        for (const rawCandidate of job.candidateUrls) {
+        const decodedCandidates = job.candidateUrls
+          .map(raw => decodeHtmlEntities(raw))
+          .filter(u => u && !isPlaceholderInstagramMediaUrl(u) && !isCdnUrlExpired(u));
+        const hasNonMicroCandidate = decodedCandidates.some(
+          u => u.startsWith('/thumbnails/') || isVideoMediaUrl(u) || !isLikelyAvatarOrMicroThumb(u)
+        );
+        const orderedCandidates = decodedCandidates
+          .filter(u => !hasNonMicroCandidate || u.startsWith('/thumbnails/') || isVideoMediaUrl(u) || !isLikelyAvatarOrMicroThumb(u))
+          .sort((a, b) => {
+            const aLocal = a.startsWith('/thumbnails/') ? 1 : 0;
+            const bLocal = b.startsWith('/thumbnails/') ? 1 : 0;
+            if (bLocal !== aLocal) return bLocal - aLocal;
+            if (shouldDownloadVideoBinary && job.mediaType === 'video') {
+              const aVid = isVideoMediaUrl(a) ? 1 : 0;
+              const bVid = isVideoMediaUrl(b) ? 1 : 0;
+              if (bVid !== aVid) return bVid - aVid;
+            }
+            return scoreInstagramImageCandidate({ url: b }) - scoreInstagramImageCandidate({ url: a });
+          });
+
+        for (const candidateUrl of orderedCandidates) {
           if (signal.aborted) return;
-          const candidateUrl = decodeHtmlEntities(rawCandidate);
-          if (isPlaceholderInstagramMediaUrl(candidateUrl) || isCdnUrlExpired(candidateUrl)) continue;
           if (candidateUrl.startsWith('/thumbnails/')) {
             const blob = await this.tryFetchBinary(candidateUrl, false, LOCAL_CHECK_TIMEOUT_MS, signal);
             if (blob) {
@@ -1937,7 +2381,8 @@ export class MediaRetrievalPipeline {
               continue;
             }
             const proxied = `/api/proxy-image?url=${encodeURIComponent(candidateUrl)}`;
-            const blob = await this.tryFetchBinary(proxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+            const timeoutMs = isVideoMediaUrl(candidateUrl) ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
+            const blob = await this.tryFetchBinary(proxied, true, timeoutMs, signal);
             if (blob) {
               resolvedBlob = blob;
               resolvedMime = blob.type || 'image/jpeg';
@@ -1973,6 +2418,7 @@ export class MediaRetrievalPipeline {
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
                 body: JSON.stringify({ url: job.postUrl, forceRefresh: forceRefreshFlag }),
                 signal,
               },
@@ -2027,6 +2473,9 @@ export class MediaRetrievalPipeline {
           captionUpdate = data.caption || data.title || data.description;
           authorUpdate = data.authorName;
           authorFullNameUpdate = data.authorFullName;
+          if (typeof data.authorAvatarUrl === 'string' && isSafeHttpUrl(data.authorAvatarUrl)) {
+            authorAvatarUrlUpdate = data.authorAvatarUrl;
+          }
           takenAtUpdate = typeof data.takenAt === 'number' ? data.takenAt : undefined;
           videoDurationSec =
             typeof data.videoDurationSec === 'number' && data.videoDurationSec > 0
@@ -2086,36 +2535,69 @@ export class MediaRetrievalPipeline {
               }
             } else {
               const targetUrl = safePrimaryUrl || safePosterUrl;
-              if (targetUrl) {
-                const proxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
-                const res = await this.tryFetchBinaryDetailed(proxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-                lastBinaryFailureReason = res.failureReason;
-                if (res.blob) {
-                  resolvedBlob = res.blob;
-                  resolvedMime = res.blob.type || 'image/jpeg';
+              const targetIsVideo = Boolean(targetUrl && isVideoMediaUrl(targetUrl));
+              const shouldFetchPosterInParallel = Boolean(
+                targetIsVideo &&
+                  safePosterUrl &&
+                  safePosterUrl !== targetUrl &&
+                  !isDataSaverEnabled()
+              );
+
+              if (targetUrl && shouldFetchPosterInParallel && safePosterUrl) {
+                const videoProxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
+                const posterProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
+                const [vidRes, pBlob] = await Promise.all([
+                  this.tryFetchBinaryDetailed(videoProxied, true, PROXY_VIDEO_TIMEOUT_MS, signal),
+                  this.tryFetchBinary(posterProxied, false, PROXY_MEDIA_TIMEOUT_MS, signal),
+                ]);
+                lastBinaryFailureReason = vidRes.failureReason;
+                if (vidRes.blob) {
+                  resolvedBlob = vidRes.blob;
+                  resolvedMime = vidRes.blob.type || 'video/mp4';
+                  if (pBlob && (pBlob.type || '').startsWith('image/')) {
+                    posterBlob = pBlob;
+                    posterMime = pBlob.type || 'image/jpeg';
+                  }
+                } else if (pBlob && (pBlob.type || '').startsWith('image/')) {
+                  // Gracefully fall back to the already-fetched poster if full video failed
+                  resolvedBlob = pBlob;
+                  resolvedMime = pBlob.type || 'image/jpeg';
+                  posterBlob = pBlob;
+                  posterMime = resolvedMime;
                 }
-              }
-              // Fallback to poster URL if full video failed
-              if (!resolvedBlob && safePosterUrl && safePosterUrl !== safePrimaryUrl) {
-                const thumbProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
-                const res = await this.tryFetchBinaryDetailed(thumbProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-                if (!lastBinaryFailureReason) lastBinaryFailureReason = res.failureReason;
-                if (res.blob) {
-                  resolvedBlob = res.blob;
-                  resolvedMime = res.blob.type || 'image/jpeg';
+              } else {
+                if (targetUrl) {
+                  const proxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
+                  const timeoutMs = targetIsVideo ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
+                  const res = await this.tryFetchBinaryDetailed(proxied, true, timeoutMs, signal);
+                  lastBinaryFailureReason = res.failureReason;
+                  if (res.blob) {
+                    resolvedBlob = res.blob;
+                    resolvedMime = res.blob.type || (targetIsVideo ? 'video/mp4' : 'image/jpeg');
+                  }
                 }
-              }
-              // If we downloaded a full MP4 video, also grab its lightweight poster blob for smooth grids!
-              if (resolvedBlob && resolvedMime.startsWith('video/') && safePosterUrl && !isDataSaverEnabled()) {
-                const pRes = await this.tryFetchBinary(
-                  `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`,
-                  false,
-                  PROXY_MEDIA_TIMEOUT_MS,
-                  signal
-                );
-                if (pRes && (pRes.type || '').startsWith('image/')) {
-                  posterBlob = pRes;
-                  posterMime = pRes.type || 'image/jpeg';
+                // Fallback to poster URL if full video failed
+                if (!resolvedBlob && safePosterUrl && safePosterUrl !== safePrimaryUrl) {
+                  const thumbProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
+                  const res = await this.tryFetchBinaryDetailed(thumbProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+                  if (!lastBinaryFailureReason) lastBinaryFailureReason = res.failureReason;
+                  if (res.blob) {
+                    resolvedBlob = res.blob;
+                    resolvedMime = res.blob.type || 'image/jpeg';
+                  }
+                }
+                // If we downloaded a full MP4 video, also grab its lightweight poster blob for smooth grids!
+                if (resolvedBlob && resolvedMime.startsWith('video/') && safePosterUrl && !isDataSaverEnabled()) {
+                  const pRes = await this.tryFetchBinary(
+                    `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`,
+                    false,
+                    PROXY_MEDIA_TIMEOUT_MS,
+                    signal
+                  );
+                  if (pRes && (pRes.type || '').startsWith('image/')) {
+                    posterBlob = pRes;
+                    posterMime = pRes.type || 'image/jpeg';
+                  }
                 }
               }
             }
@@ -2156,10 +2638,14 @@ export class MediaRetrievalPipeline {
               failReason
             );
           }
-          if (data?.statusType === 'transient') {
+          if (data?.statusType === 'transient' || data?.authErrorCode === 'rate_limited') {
             throw new TransientMediaError(
               data.message || 'Instagram did not return a preview in time — retrying automatically.',
-              serverDiag?.reasonCode === 'embed_blocked' ? 'embed_blocked' : 'timeout'
+              data?.authErrorCode === 'rate_limited'
+                ? 'rate_limited'
+                : serverDiag?.reasonCode === 'embed_blocked'
+                ? 'embed_blocked'
+                : 'timeout'
             );
           }
           const reason: FetchReasonCode =
@@ -2404,20 +2890,44 @@ export class MediaRetrievalPipeline {
           if (nextShortcode) post.shortcode = nextShortcode;
         }
         if (videoDurationSec) post.videoDurationSec = videoDurationSec;
+        const existingRefW = post.mediaRefs?.[0]?.width;
+        const existingRefH = post.mediaRefs?.[0]?.height;
         const hasFreshVideoUpgrade =
           Boolean(resolvedMediaUrl) &&
           isVideoMediaUrl(resolvedMediaUrl) &&
           !isVideoMediaUrl(post.mediaUrl);
+        const hasSharperImageMedia =
+          Boolean(resolvedMediaUrl) &&
+          !isVideoMediaUrl(resolvedMediaUrl) &&
+          Boolean(post.mediaUrl) &&
+          !isVideoMediaUrl(post.mediaUrl) &&
+          scoreInstagramImageCandidate({ url: resolvedMediaUrl!, width: mediaWidth, height: mediaHeight }) >
+            scoreInstagramImageCandidate({ url: post.mediaUrl!, width: existingRefW, height: existingRefH });
         if (
           resolvedMediaUrl &&
-          (isForceRefresh || !post.mediaUrl || isCdnUrlExpired(post.mediaUrl) || hasFreshVideoUpgrade)
+          (isForceRefresh ||
+            !post.mediaUrl ||
+            isCdnUrlExpired(post.mediaUrl) ||
+            hasFreshVideoUpgrade ||
+            hasSharperImageMedia)
         ) {
           post.mediaUrl = resolvedMediaUrl;
         }
+        const hasSharperThumb =
+          Boolean(resolvedThumbUrl) &&
+          !isVideoMediaUrl(resolvedThumbUrl) &&
+          Boolean(post.thumbnailUrl) &&
+          !isVideoMediaUrl(post.thumbnailUrl) &&
+          scoreInstagramImageCandidate({ url: resolvedThumbUrl!, width: mediaWidth, height: mediaHeight }) >
+            scoreInstagramImageCandidate({ url: post.thumbnailUrl!, width: existingRefW, height: existingRefH });
         if (
           resolvedThumbUrl &&
           !isVideoMediaUrl(resolvedThumbUrl) &&
-          (isForceRefresh || !post.thumbnailUrl || isCdnUrlExpired(post.thumbnailUrl) || isVideoMediaUrl(post.thumbnailUrl))
+          (isForceRefresh ||
+            !post.thumbnailUrl ||
+            isCdnUrlExpired(post.thumbnailUrl) ||
+            isVideoMediaUrl(post.thumbnailUrl) ||
+            hasSharperThumb)
         ) {
           post.thumbnailUrl = resolvedThumbUrl;
         } else if (resolvedThumbUrl && !post.thumbnailUrl) {
@@ -2473,6 +2983,17 @@ export class MediaRetrievalPipeline {
         if (authorFullNameUpdate) {
           post.creatorFullName = authorFullNameUpdate;
         }
+        if (authorAvatarUrlUpdate) {
+          post.creatorAvatarUrl = authorAvatarUrlUpdate;
+          const avatarHandle = authorUpdate || post.creatorUsername;
+          if (avatarHandle && avatarHandle !== 'instagram_user') {
+            void localDb
+              .saveCreatorAvatarMeta(avatarHandle, authorAvatarUrlUpdate)
+              .then(() => this.cacheCreatorAvatarBlob(avatarHandle, authorAvatarUrlUpdate!))
+              .then(() => this.emitAvatarUpdated({ username: avatarHandle.toLowerCase(), avatarUrl: authorAvatarUrlUpdate }))
+              .catch(() => undefined);
+          }
+        }
         if (takenAtUpdate && !post.originalTimestamp) {
           post.originalTimestamp = takenAtUpdate;
         }
@@ -2499,6 +3020,7 @@ export class MediaRetrievalPipeline {
         caption: captionUpdate,
         authorName: authorUpdate,
         authorFullName: authorFullNameUpdate,
+        authorAvatarUrl: authorAvatarUrlUpdate,
         takenAt: takenAtUpdate,
         mediaType: updatedSlidesArray && updatedSlidesArray.length > 1 ? 'carousel' : mediaTypeUpdate,
         additionalSlides: updatedSlidesArray,
@@ -2635,7 +3157,22 @@ export class MediaRetrievalPipeline {
             }
           }
           const proxied = `/api/proxy-image?url=${encodeURIComponent(decodeHtmlEntities(slide.url))}`;
-          const blob = await this.tryFetchBinary(proxied, false, PROXY_MEDIA_TIMEOUT_MS, signal);
+          const slideIsVideo = slide.type === 'video' || isVideoMediaUrl(slide.url);
+          const slideTimeoutMs = slideIsVideo ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
+          let slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal);
+          if (
+            !slideRes.blob &&
+            !signal?.aborted &&
+            (slideRes.failureReason === 'timeout' ||
+              slideRes.failureReason === 'proxy_failed' ||
+              (slideRes.status !== undefined && slideRes.status >= 500))
+          ) {
+            await new Promise(resolve => setTimeout(resolve, 350));
+            if (!signal?.aborted) {
+              slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal);
+            }
+          }
+          const blob = slideRes.blob;
           if (!blob) {
             failedSet.add(slideIdx);
             continue;

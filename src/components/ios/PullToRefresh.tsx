@@ -1,5 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { IosActivityIndicator } from './IosActivityIndicator';
+import { SPRING_SNAPPY } from '../../utils/motion';
 import { ArrowDown, CheckCircle2 } from 'lucide-react';
 
 export interface PullToRefreshResult {
@@ -188,50 +190,71 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
         className="flex items-center justify-center overflow-hidden transition-[height] duration-200 ease-out select-none"
         style={{ height: `${indicatorHeight}px` }}
       >
-        {isRefreshing ? (
-          <div
-            className="flex items-center gap-2 text-xs font-medium"
-            style={{ color: 'var(--ios-blue)' }}
-            role="status"
-            aria-live="polite"
-          >
-            <IosActivityIndicator spinning size={17} />
-            <span>Checking cached media status...</span>
-          </div>
-        ) : pullDistance > 6 ? (
-          <div
-            className="flex items-center gap-2 text-xs font-medium transition-colors"
-            style={{ color: readyToRelease ? 'var(--ios-blue)' : 'var(--ios-secondary-label)' }}
-          >
-            <IosActivityIndicator progress={progress} size={17} />
-            <span>
-              {readyToRelease ? 'Release to verify cached media' : 'Pull to verify cached media'}
-            </span>
-          </div>
-        ) : statusMessage ? (
-          <div
-            key={statusMessage}
-            className="flex items-center gap-1.5 text-xs font-medium tabular-nums animate-badge-pop"
-            style={{ color: 'var(--ios-green)' }}
-            role="status"
-            aria-live="polite"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 animate-check-pop" />
-            <span>{statusMessage}</span>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void runRefresh()}
-            disabled={disabled}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-colors hover:bg-[var(--ios-fill)] disabled:opacity-40"
-            style={{ color: 'var(--ios-tertiary-label)' }}
-            title="Pull down or tap to verify cached media status"
-          >
-            <ArrowDown className="w-3 h-3" />
-            <span>Pull to verify cached media</span>
-          </button>
-        )}
+        <AnimatePresence mode="wait" initial={false}>
+          {isRefreshing ? (
+            <motion.div
+              key="ptr-refreshing"
+              initial={{ opacity: 0, y: -4, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -4, scale: 0.94 }}
+              transition={{ duration: 0.16 }}
+              className="flex items-center gap-2 text-xs font-medium"
+              style={{ color: 'var(--ios-blue)' }}
+              role="status"
+              aria-live="polite"
+            >
+              <IosActivityIndicator spinning size={17} />
+              <span>Checking cached media status...</span>
+            </motion.div>
+          ) : pullDistance > 6 ? (
+            <motion.div
+              key={readyToRelease ? 'ptr-ready' : 'ptr-pull'}
+              initial={{ opacity: 0.7, scale: readyToRelease ? 1.1 : 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.94 }}
+              transition={SPRING_SNAPPY}
+              className="flex items-center gap-2 text-xs font-medium transition-colors"
+              style={{ color: readyToRelease ? 'var(--ios-blue)' : 'var(--ios-secondary-label)' }}
+            >
+              <IosActivityIndicator progress={progress} size={17} />
+              <span>
+                {readyToRelease ? 'Release to verify cached media' : 'Pull to verify cached media'}
+              </span>
+            </motion.div>
+          ) : statusMessage ? (
+            <motion.div
+              key={statusMessage}
+              initial={{ opacity: 0, y: 6, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.95 }}
+              transition={SPRING_SNAPPY}
+              className="flex items-center gap-1.5 text-xs font-medium tabular-nums"
+              style={{ color: 'var(--ios-green)' }}
+              role="status"
+              aria-live="polite"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 animate-check-pop" />
+              <span>{statusMessage}</span>
+            </motion.div>
+          ) : (
+            <motion.button
+              key="ptr-idle"
+              type="button"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={() => void runRefresh()}
+              disabled={disabled}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-colors hover:bg-[var(--ios-fill)] disabled:opacity-40"
+              style={{ color: 'var(--ios-tertiary-label)' }}
+              title="Pull down or tap to verify cached media status"
+            >
+              <ArrowDown className="w-3 h-3" />
+              <span>Pull to verify cached media</span>
+            </motion.button>
+          )}
+        </AnimatePresence>
       </div>
 
       {/* Smooth rubber-band translation during pull */}

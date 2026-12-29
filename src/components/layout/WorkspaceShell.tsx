@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
 import { Collection, ViewMode } from '../../types';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
 import { OfflineIndicator } from '../pwa/OfflineIndicator';
 import { isPostDragEvent, readDraggedPostIds } from '../../utils/dragDrop';
+import { SPRING_SNAPPY } from '../../utils/motion';
 import {
   Bookmark,
   Folder,
@@ -21,6 +23,8 @@ import {
   Search,
   BarChart3,
   Film,
+  Instagram,
+  Loader2,
 } from 'lucide-react';
 
 export type IosTheme = 'light' | 'dark';
@@ -55,8 +59,9 @@ interface WorkspaceShellProps {
   downloadEtaLabel?: string;
   downloadSpeedLabel?: string;
   onToggleDownloadPause?: () => void;
-  unsortedCount?: number;
-  onOpenTriage?: () => void;
+  igSession?: { connected: boolean; username?: string; needsReconnect?: boolean } | null;
+  helperConnected?: boolean;
+  onOpenInstagramLogin?: () => void;
   children: React.ReactNode;
 }
 
@@ -122,8 +127,9 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   downloadEtaLabel,
   downloadSpeedLabel,
   onToggleDownloadPause,
-  unsortedCount = 0,
-  onOpenTriage,
+  igSession,
+  helperConnected = false,
+  onOpenInstagramLogin,
   children,
 }) => {
   const isOnline = useOnlineStatus();
@@ -280,7 +286,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           activeMatch: ['dashboard'],
           label: 'Library',
           icon: <Bookmark className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Bookmark className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+          activeIcon: <Bookmark className="w-[17px] h-[17px] fill-current" strokeWidth={2} />,
           count: totalBookmarks,
         },
         {
@@ -289,7 +295,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           activeMatch: ['offline'],
           label: 'Offline',
           icon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+          activeIcon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={2.35} />,
           count: offlineReadyCount > 0 ? offlineReadyCount : undefined,
         },
         {
@@ -298,7 +304,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           activeMatch: ['creators'],
           label: 'Creators',
           icon: <Users className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Users className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+          activeIcon: <Users className="w-[17px] h-[17px]" strokeWidth={2.35} />,
         },
         {
           id: 'collections',
@@ -306,7 +312,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           activeMatch: ['collections'],
           label: 'Collections',
           icon: <Folder className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+          activeIcon: <Folder className="w-[17px] h-[17px] fill-current" strokeWidth={2} />,
           count: collections.length > 0 ? collections.length : undefined,
         },
         {
@@ -361,31 +367,31 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       id: 'library',
       targetView: 'dashboard',
       label: 'Library',
-      renderIcon: active => <Bookmark className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.85} />,
+      renderIcon: active => <Bookmark className={`w-[22px] h-[22px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
     },
     {
       id: 'collections',
       targetView: 'collections',
       label: 'Saved',
-      renderIcon: active => <Folder className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.85} />,
+      renderIcon: active => <Folder className={`w-[22px] h-[22px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
     },
     {
       id: 'reels',
       targetView: 'reels',
       label: 'Reels',
-      renderIcon: active => <Film className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.85} />,
+      renderIcon: active => <Film className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
     },
     {
       id: 'insights',
       targetView: 'insights',
       label: 'Insights',
-      renderIcon: active => <BarChart3 className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.85} />,
+      renderIcon: active => <BarChart3 className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
     },
     {
       id: 'settings',
       targetView: 'settings',
       label: 'Settings',
-      renderIcon: active => <Settings className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.85} />,
+      renderIcon: active => <Settings className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
     },
   ];
 
@@ -404,14 +410,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         <aside
           aria-label="Sidebar"
           className={`hidden lg:flex lg:flex-col lg:shrink-0 ios-glass-rail transition-[width] duration-200 ease-out ${
-            collapsed ? 'lg:w-[68px]' : 'lg:w-[232px]'
+            collapsed ? 'lg:w-[62px]' : 'lg:w-[204px]'
           }`}
         >
           <div className="sticky top-0 h-screen flex flex-col">
             {/* Brand Header */}
             <div
-              className={`h-[56px] flex items-center shrink-0 ${
-                collapsed ? 'justify-center px-2' : 'justify-between px-4'
+              className={`h-[48px] flex items-center shrink-0 ${
+                collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
               }`}
             >
               <button
@@ -422,7 +428,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 title="Instasorter"
               >
                 <div
-                  className="brand-mark-animated w-7 h-7 rounded-[9px] flex items-center justify-center shrink-0 text-white shadow-sm cursor-pointer"
+                  className="brand-mark-animated w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 text-white cursor-pointer"
                   style={{ background: 'var(--ig-gradient)' }}
                 >
                   <Bookmark className="w-3.5 h-3.5 fill-current" />
@@ -457,8 +463,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             <nav
               id="sidebar-nav"
               aria-label="Primary navigation"
-              className={`flex-1 py-2 overflow-y-auto no-scrollbar ${
-                collapsed ? 'px-2.5 space-y-2' : 'px-3 space-y-5'
+              className={`flex-1 py-2 no-scrollbar ${
+                collapsed ? 'px-2.5 space-y-2 overflow-visible' : 'px-3 space-y-5 overflow-y-auto'
               }`}
             >
               {navGroups.map((group, groupIdx) => (
@@ -483,9 +489,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   {group.items.map(item => {
                     const active = item.activeMatch.includes(viewMode);
                     const isDownloadsWithActive = item.id === 'downloads' && activeQueueCount > 0;
-                    const ringRadius = 11;
-                    const ringCirc = 2 * Math.PI * ringRadius;
-                    const ringOffset = ringCirc * (1 - Math.max(0.06, Math.min(1, downloadProgressPct / 100)));
                     return (
                       <div key={item.id} className="relative group/dl">
                         <button
@@ -495,51 +498,45 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                           aria-current={active ? 'page' : undefined}
                           aria-label={collapsed ? item.label : undefined}
                           title={collapsed ? item.label : undefined}
-                          className={`group w-full flex items-center rounded-[11px] text-[13.5px] transition-all duration-200 ease-out whitespace-nowrap min-h-[38px] active:scale-[0.97] ${
-                            collapsed ? 'justify-center px-0' : 'justify-between gap-2.5 px-3 hover:translate-x-[2px]'
+                          className={`group relative w-full flex items-center rounded-[8px] text-[14px] transition-colors duration-150 ease-out whitespace-nowrap min-h-[40px] hover:bg-[var(--ios-fill)] active:opacity-70 ${
+                            collapsed ? 'justify-center px-0' : 'justify-between gap-2.5 px-3'
                           }`}
                           style={{
-                            backgroundColor: active ? 'var(--ios-blue-tint)' : 'transparent',
-                            color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)',
-                            fontWeight: active ? 600 : 500,
+                            color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
+                            fontWeight: active ? 700 : 400,
                           }}
                         >
-                          <span className={`flex items-center min-w-0 ${collapsed ? '' : 'gap-2.5'}`}>
+                          {active && (
+                            <motion.span
+                              layoutId="sidebar-active-pill"
+                              transition={SPRING_SNAPPY}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 rounded-[8px] -z-10"
+                              style={{ backgroundColor: 'var(--ios-fill)' }}
+                            />
+                          )}
+                          <span className={`flex items-center min-w-0 ${collapsed ? '' : 'gap-3'}`}>
                             <span
                               key={active ? `${item.id}-on` : `${item.id}-off`}
-                              className={`relative shrink-0 flex items-center justify-center transition-transform duration-200 ${
-                                active ? 'animate-nav-bounce' : 'group-hover:scale-110'
+                              className={`relative shrink-0 flex items-center justify-center transition-transform duration-150 ${
+                                active ? 'scale-[1.03]' : 'group-hover:scale-105'
                               }`}
                             >
                               {isDownloadsWithActive ? (
-                                <span className="relative inline-flex items-center justify-center w-[26px] h-[26px]">
-                                  <svg
-                                    viewBox="0 0 26 26"
-                                    className="w-[26px] h-[26px] -rotate-90"
-                                    aria-hidden="true"
-                                  >
-                                    <circle
-                                      cx="13"
-                                      cy="13"
-                                      r={ringRadius}
-                                      fill="none"
-                                      stroke="var(--ios-fill-secondary)"
-                                      strokeWidth="2.2"
-                                    />
-                                    <circle
-                                      cx="13"
-                                      cy="13"
-                                      r={ringRadius}
-                                      fill="none"
-                                      stroke="var(--ios-blue)"
-                                      strokeWidth="2.2"
-                                      strokeLinecap="round"
-                                      strokeDasharray={ringCirc}
-                                      strokeDashoffset={ringOffset}
-                                      className="transition-[stroke-dashoffset] duration-300"
-                                    />
-                                  </svg>
-                                  <Download className="w-[12px] h-[12px] absolute" style={{ color: 'var(--ios-blue)' }} />
+                                <span
+                                  className="relative inline-flex items-center justify-center w-[20px] h-[20px]"
+                                  title={`${Math.round(downloadProgressPct)}%`}
+                                >
+                                  <Loader2
+                                    className="w-[20px] h-[20px] animate-spin"
+                                    style={{ color: 'var(--ios-label)' }}
+                                    strokeWidth={1.75}
+                                  />
+                                  <Download
+                                    className="w-[9px] h-[9px] absolute"
+                                    style={{ color: 'var(--ios-label)' }}
+                                    strokeWidth={2.5}
+                                  />
                                 </span>
                               ) : (
                                 <>
@@ -551,15 +548,30 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                           </span>
                           {!collapsed && typeof item.count === 'number' && item.count > 0 && (
                             <span
-                              className="text-[11px] font-mono tabular-nums shrink-0 transition-transform duration-200 group-hover:scale-105"
+                              className="text-[11px] font-mono tabular-nums shrink-0"
                               style={{
-                                color: active ? 'var(--ios-blue)' : 'var(--ios-tertiary-label)',
+                                color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
                               }}
                             >
                               {item.count.toLocaleString()}
                             </span>
                           )}
                         </button>
+
+                        {/* Floating label tooltip when rail is collapsed */}
+                        {collapsed && !isDownloadsWithActive && (
+                          <div
+                            role="tooltip"
+                            className="pointer-events-none opacity-0 -translate-x-1 group-hover/dl:opacity-100 group-hover/dl:translate-x-0 transition-[opacity,transform] duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1.5 rounded-[9px] text-[12px] font-medium whitespace-nowrap z-50 ios-glass border"
+                            style={{
+                              borderColor: 'var(--ios-separator)',
+                              color: 'var(--ios-label)',
+                              boxShadow: 'var(--ios-shadow-sm)',
+                            }}
+                          >
+                            {item.label}
+                          </div>
+                        )}
 
                         {/* Hover popover for live downloads (#34) */}
                         {isDownloadsWithActive && (
@@ -607,43 +619,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   })}
                 </div>
               ))}
-
-              {/* Unsorted Completion Progress Indicator + One-Click Triage (#32) */}
-              {!collapsed && totalBookmarks > 0 && unsortedCount > 0 && onOpenTriage && (
-                <div
-                  className="mx-1 rounded-[12px] p-2.5 border space-y-1.5"
-                  style={{
-                    backgroundColor: 'var(--ios-surface-solid)',
-                    borderColor: 'var(--ios-separator)',
-                  }}
-                >
-                  <div className="flex items-center justify-between text-[11.5px]">
-                    <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
-                      {unsortedCount.toLocaleString()} unsorted
-                    </span>
-                    <span className="font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-                      {Math.round(((totalBookmarks - unsortedCount) / Math.max(1, totalBookmarks)) * 100)}%
-                    </span>
-                  </div>
-                  <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ios-fill)' }}>
-                    <div
-                      className="h-full rounded-full transition-[width] duration-300"
-                      style={{
-                        width: `${Math.round(((totalBookmarks - unsortedCount) / Math.max(1, totalBookmarks)) * 100)}%`,
-                        backgroundColor: 'var(--ios-blue)',
-                      }}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onOpenTriage}
-                    className="text-[11px] font-semibold hover:underline"
-                    style={{ color: 'var(--ios-blue)' }}
-                  >
-                    Launch Triage →
-                  </button>
-                </div>
-              )}
 
               {/* Pinned Collections & Live Drop Targets */}
               {sidebarCollections.length > 0 && (
@@ -765,21 +740,21 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 headerFocusRef.current = false;
               }
             }}
-            className={`pt-safe border-b ios-material-nav sticky top-0 z-30 shrink-0 transition-[transform,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
+            className={`pt-safe border-b ios-material-nav sticky top-0 z-30 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
               headerHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
             }`}
             style={{
               borderColor: 'var(--ios-separator)',
-              boxShadow: scrolled && !headerHidden ? 'var(--ios-glass-shadow)' : 'none',
+              boxShadow: 'none',
             }}
           >
-            <div className="h-[48px] lg:h-[52px] px-3 sm:px-5 lg:px-6 flex items-center justify-between gap-3">
+            <div className="h-[44px] lg:h-[46px] px-3 sm:px-4 lg:px-5 flex items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 min-w-0">
                 {collapsed && (
                   <button
                     type="button"
                     onClick={toggleCollapsed}
-                    className="hidden lg:flex w-9 h-9 rounded-[10px] items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
+                    className="hidden lg:flex w-9 h-9 rounded-[8px] items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
                     style={{ color: 'var(--ios-secondary-label)' }}
                     aria-label="Expand sidebar"
                     aria-expanded={!collapsed}
@@ -791,7 +766,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 )}
 
                 <div
-                  className="brand-mark-animated lg:hidden w-6 h-6 rounded-[7px] flex items-center justify-center shrink-0 text-white shadow-sm"
+                  className="brand-mark-animated lg:hidden w-6 h-6 rounded-[7px] flex items-center justify-center shrink-0 text-white"
                   style={{ background: 'var(--ig-gradient)' }}
                   aria-hidden="true"
                 >
@@ -814,11 +789,52 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                     onClick={onOpenCommandPalette}
                     aria-label="Open quick jump search"
                     title="Quick jump (⌘K)"
-                    className="ios-pill-action w-11 h-11 sm:w-auto sm:h-9 sm:px-3 rounded-full flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap animate-pop-in"
-                    style={{ color: 'var(--ios-secondary-label)' }}
+                    className="ios-pill-action w-10 h-10 sm:w-auto sm:h-8 sm:px-2.5 rounded-[8px] flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                    style={{ color: 'var(--ios-label)' }}
                   >
-                    <Search className="w-[17px] h-[17px] sm:w-[15px] sm:h-[15px]" />
+                    <Search className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
                     <span className="hidden sm:inline text-xs font-medium">Search</span>
+                  </button>
+                )}
+
+                {onOpenInstagramLogin && (
+                  <button
+                    type="button"
+                    data-testid="header-ig-login-btn"
+                    onClick={onOpenInstagramLogin}
+                    aria-label={
+                      helperConnected
+                        ? 'Instagram Browser Helper connected'
+                        : igSession?.connected && !igSession.needsReconnect
+                        ? `Instagram signed in${igSession.username ? ` as @${igSession.username}` : ''}`
+                        : igSession?.needsReconnect
+                        ? 'Reconnect Instagram account'
+                        : 'Connect Instagram'
+                    }
+                    title={
+                      helperConnected
+                        ? 'Browser Helper connected'
+                        : igSession?.connected && !igSession.needsReconnect
+                        ? `Signed in${igSession.username ? ` as @${igSession.username}` : ''}`
+                        : igSession?.needsReconnect
+                        ? 'Reconnect Instagram'
+                        : 'Connect Instagram'
+                    }
+                    className="ios-pill-action relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0"
+                    style={{ color: 'var(--ios-label)' }}
+                  >
+                    <Instagram className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
+                    {(helperConnected || igSession?.connected) && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1.5 right-1.5 sm:top-1 sm:right-1 w-2 h-2 rounded-full ring-2"
+                        style={{
+                          backgroundColor:
+                            !helperConnected && igSession?.needsReconnect ? '#f59e0b' : '#22c55e',
+                          ['--tw-ring-color' as string]: 'var(--ios-surface)',
+                        }}
+                      />
+                    )}
                   </button>
                 )}
 
@@ -827,14 +843,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onClick={() => onChangeTheme(theme === 'light' ? 'dark' : 'light')}
                   aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
                   title={theme === 'light' ? 'Dark mode' : 'Light mode'}
-                  className="ios-pill-action w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shrink-0"
-                  style={{ color: 'var(--ios-secondary-label)' }}
+                  className="ios-pill-action w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0"
+                  style={{ color: 'var(--ios-label)' }}
                 >
                   <span key={theme} className="inline-flex animate-theme-swap">
                     {theme === 'light' ? (
-                      <Moon className="w-[17px] h-[17px] sm:w-[15px] sm:h-[15px]" />
+                      <Moon className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
                     ) : (
-                      <Sun className="w-[17px] h-[17px] sm:w-[15px] sm:h-[15px]" />
+                      <Sun className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
                     )}
                   </span>
                 </button>
@@ -844,9 +860,9 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   data-testid="header-save-btn"
                   onClick={onQuickAddUrl}
                   aria-label="Save new Instagram post"
-                  className="group ios-pill-primary px-3.5 sm:px-3.5 rounded-full text-[13px] font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 min-h-[40px] sm:min-h-[34px] shadow-sm"
+                  className="ios-pill-primary px-3 rounded-[8px] text-[13px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0 min-h-[34px] sm:min-h-[32px]"
                 >
-                  <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5 transition-transform duration-200 group-hover:rotate-90" />
+                  <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" strokeWidth={2.5} />
                   <span>Save</span>
                 </button>
               </div>
@@ -859,10 +875,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           <main
             id="main-content"
             tabIndex={-1}
-            className={`flex-1 w-full pb-[calc(94px+env(safe-area-inset-bottom,0px))] lg:pb-10 focus:outline-none ${
+            className={`flex-1 w-full pb-[calc(54px+env(safe-area-inset-bottom,0px))] lg:pb-6 focus:outline-none ${
               isFullBleedView
-                ? 'max-w-[1560px] mx-auto px-2.5 sm:px-5 lg:px-6 pt-2 sm:pt-3'
-                : 'max-w-[980px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4'
+                ? 'max-w-[1680px] mx-auto px-0 sm:px-3 lg:px-4 pt-0 sm:pt-1.5'
+                : 'max-w-[980px] mx-auto px-3 sm:px-6 lg:px-8 pt-2.5 sm:pt-4'
             }`}
           >
             {children}
@@ -870,72 +886,48 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         </div>
       </div>
 
-      {/* Compact 5-Tab Floating Frosted-Glass Mobile Dock */}
-      <div className="lg:hidden fixed inset-x-0 bottom-0 z-40 pointer-events-none px-3 pb-[calc(10px+env(safe-area-inset-bottom,0px))] flex justify-center">
-        <nav
-          aria-label="Primary mobile navigation"
-          className="pointer-events-auto ios-bottom-nav w-full max-w-[388px] rounded-full p-1"
-        >
-          <div className="relative grid grid-cols-5 h-[52px] items-center">
-            {/* Fluid sliding active frosted thumb with soft spring overshoot */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-0 w-1/5 p-0.5 transition-transform duration-300 ease-[cubic-bezier(0.34,1.35,0.64,1)]"
-              style={{
-                transform: `translate3d(${Math.max(0, mobileTabs.findIndex(t => t.id === activeMobileTab)) * 100}%, 0, 0)`,
-              }}
-            >
-              <span
-                className="block w-full h-full rounded-full"
-                style={{ backgroundColor: 'var(--ios-blue-tint)' }}
-              />
-            </div>
-            {mobileTabs.map(tab => {
-              const active = activeMobileTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  data-testid={`mobile-nav-${tab.id}`}
-                  aria-current={active ? 'page' : undefined}
-                  aria-label={tab.label}
-                  onClick={() => onSelectView(tab.targetView)}
-                  className="relative z-10 min-h-[44px] h-full flex flex-col items-center justify-center gap-0.5 rounded-full transition-all duration-150 active:scale-90"
-                  style={{
-                    color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)',
-                  }}
+      {/* Flat Edge-to-Edge Instagram Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Primary mobile navigation"
+        className="lg:hidden fixed inset-x-0 bottom-0 z-40 ios-bottom-nav pb-safe"
+      >
+        <div className="grid grid-cols-5 h-[50px] items-center">
+          {mobileTabs.map(tab => {
+            const active = activeMobileTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`mobile-nav-${tab.id}`}
+                aria-current={active ? 'page' : undefined}
+                aria-label={tab.label}
+                onClick={() => onSelectView(tab.targetView)}
+                className="relative h-full min-h-[44px] flex flex-col items-center justify-center transition-opacity duration-150 active:opacity-60"
+                style={{
+                  color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
+                }}
+              >
+                <span
+                  key={active ? `${tab.id}-active` : `${tab.id}-idle`}
+                  className={`relative flex items-center justify-center ${active ? 'animate-nav-bounce' : ''}`}
                 >
-                  <span
-                    key={active ? `${tab.id}-active` : `${tab.id}-idle`}
-                    className={`relative flex items-center justify-center ${active ? 'animate-nav-bounce' : ''}`}
-                  >
-                    {tab.renderIcon(active)}
-                    {tab.id === 'settings' && activeQueueCount > 0 && (
-                      <span
-                        aria-label={`${activeQueueCount} active downloads`}
-                        className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full animate-soft-pulse"
-                        style={{
-                          backgroundColor: 'var(--ios-blue)',
-                          boxShadow: '0 0 0 1.5px var(--ios-surface-solid)',
-                        }}
-                      />
-                    )}
-                  </span>
-                  <span
-                    className="text-[10px] tracking-tight leading-none transition-transform duration-200"
-                    style={{
-                      fontWeight: active ? 600 : 500,
-                      transform: active ? 'translateY(-0.5px)' : 'none',
-                    }}
-                  >
-                    {tab.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </nav>
-      </div>
+                  {tab.renderIcon(active)}
+                  {tab.id === 'settings' && activeQueueCount > 0 && (
+                    <span
+                      aria-label={`${activeQueueCount} active downloads`}
+                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full animate-soft-pulse"
+                      style={{
+                        backgroundColor: 'var(--ios-red)',
+                        boxShadow: '0 0 0 1.5px var(--ios-bg)',
+                      }}
+                    />
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 };

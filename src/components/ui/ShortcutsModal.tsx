@@ -28,17 +28,6 @@ const SHORTCUT_GROUPS = [
     ],
   },
   {
-    title: 'Triage & Weekly Deck',
-    items: [
-      { keys: '1–9', label: 'Toggle assigned collections' },
-      { keys: 'F', label: 'Like / favorite current save' },
-      { keys: 'A', label: 'Archive and advance' },
-      { keys: 'D', label: 'Delete and advance' },
-      { keys: '→ / Space / S', label: 'Keep and go to next' },
-      { keys: '←', label: 'Previous card' },
-    ],
-  },
-  {
     title: 'Selection',
     items: [
       { keys: 'Shift + Click', label: 'Select a range of posts' },

@@ -13,6 +13,11 @@ export function matchesSmartRules(post: Post, rules: SmartCollectionRules): bool
   }
   if (rules.uncollectedOnly && (post.collectionIds?.length || 0) > 0) return false;
   if (rules.hasNotesOnly && !(post.notes && post.notes.trim().length > 0)) return false;
+  if (rules.hasTagsOnly && (post.tags?.length || 0) === 0) return false;
+  if (rules.untaggedOnly && (post.tags?.length || 0) > 0) return false;
+  if (rules.minSlides && rules.minSlides > 1 && (post.additionalSlides?.length || 0) < rules.minSlides) {
+    return false;
+  }
 
   if (rules.mediaType && rules.mediaType !== 'all') {
     if (rules.mediaType === 'image' && !isPostSinglePic(post)) return false;
@@ -68,22 +73,42 @@ export function matchesSmartRules(post: Post, rules: SmartCollectionRules): bool
 export function evaluateSmartCollection(sc: SmartCollection, posts: Post[]): Post[] {
   const matched = posts.filter(p => matchesSmartRules(p, sc.rules));
   const sortBy = sc.rules.sortBy || 'recently_added';
+  const getTs = (p: Post) => p.originalTimestamp || p.createdAt || 0;
   return [...matched].sort((a, b) => {
     switch (sortBy) {
+      case 'oldest_added':
+        return (a.importedAt || a.createdAt || 0) - (b.importedAt || b.createdAt || 0);
       case 'oldest':
-        return (a.importedAt || a.createdAt) - (b.importedAt || b.createdAt);
+        return getTs(a) - getTs(b);
       case 'newest':
-        return (
-          (b.originalTimestamp || b.importedAt || b.createdAt) -
-          (a.originalTimestamp || a.importedAt || a.createdAt)
-        );
-      case 'author':
-        return (a.creatorUsername || '').localeCompare(b.creatorUsername || '');
+        return getTs(b) - getTs(a);
+      case 'author': {
+        const aa = (a.creatorUsername || '').toLowerCase();
+        const bb = (b.creatorUsername || '').toLowerCase();
+        if (!aa && bb) return 1;
+        if (aa && !bb) return -1;
+        return aa < bb ? -1 : aa > bb ? 1 : getTs(b) - getTs(a);
+      }
+      case 'author_desc': {
+        const aa = (a.creatorUsername || '').toLowerCase();
+        const bb = (b.creatorUsername || '').toLowerCase();
+        if (!aa && bb) return 1;
+        if (aa && !bb) return -1;
+        return aa > bb ? -1 : aa < bb ? 1 : getTs(b) - getTs(a);
+      }
+      case 'most_slides':
+        return (b.additionalSlides?.length || 0) - (a.additionalSlides?.length || 0) || getTs(b) - getTs(a);
+      case 'longest_video':
+        return (b.videoDurationSec || 0) - (a.videoDurationSec || 0) || getTs(b) - getTs(a);
+      case 'media_size':
+        return (b.mediaSizeBytes || 0) - (a.mediaSizeBytes || 0) || getTs(b) - getTs(a);
+      case 'caption_length':
+        return (b.caption?.length || 0) - (a.caption?.length || 0) || getTs(b) - getTs(a);
       case 'recent_access':
         return (b.lastAccessedAt || 0) - (a.lastAccessedAt || 0);
       case 'recently_added':
       default:
-        return (b.createdAt || 0) - (a.createdAt || 0);
+        return (b.importedAt || b.createdAt || 0) - (a.importedAt || a.createdAt || 0);
     }
   });
 }
@@ -94,6 +119,9 @@ export function describeSmartRules(rules: SmartCollectionRules): string {
   if (rules.uncollectedOnly) parts.push('Unsorted');
   if (rules.offlineOnly) parts.push('Offline');
   if (rules.hasNotesOnly) parts.push('Has notes');
+  if (rules.hasTagsOnly) parts.push('Has tags');
+  if (rules.untaggedOnly) parts.push('Untagged');
+  if (rules.minSlides && rules.minSlides > 1) parts.push(`${rules.minSlides}+ slides`);
   if (rules.reelsOnly || rules.mediaType === 'video') parts.push('Reels');
   else if (rules.mediaType === 'image') parts.push('Photos');
   else if (rules.mediaType === 'carousel') parts.push('Carousels');
@@ -105,25 +133,4 @@ export function describeSmartRules(rules: SmartCollectionRules): string {
   if (rules.query?.trim()) parts.push(`"${rules.query.trim()}"`);
   if (rules.dateFrom || rules.dateTo) parts.push('Date range');
   return parts.length > 0 ? parts.join(' · ') : 'All saved posts';
-}
-
-export function getUnsortedPosts(posts: Post[]): Post[] {
-  return posts.filter(
-    p =>
-      (p.collectionIds?.length || 0) === 0 &&
-      !p.isArchived &&
-      p.actionStatus !== 'archived'
-  );
-}
-
-export function getWeeklyResurfacePosts(posts: Post[], limit = 12): Post[] {
-  const now = Date.now();
-  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-  const active = posts.filter(p => !p.isArchived && p.actionStatus !== 'archived');
-  if (active.length === 0) return [];
-  const older = active.filter(p => now - (p.lastAccessedAt || p.createdAt) >= sevenDaysMs);
-  const pool = older.length >= 4 ? older : active;
-  return [...pool]
-    .sort((a, b) => (a.lastAccessedAt || a.createdAt) - (b.lastAccessedAt || b.createdAt))
-    .slice(0, limit);
 }

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Collection, ViewMode } from '../../types';
-import { backdropVariants, dialogDesktopVariants } from '../../utils/motion';
+import { backdropVariants, dialogDesktopVariants, SPRING_SNAPPY } from '../../utils/motion';
 import {
   Search,
   Folder,
@@ -16,9 +16,8 @@ import {
   Keyboard,
   Sun,
   Moon,
-  Sparkles,
   BarChart3,
-  Inbox,
+  Clock,
 } from 'lucide-react';
 
 interface CommandItem {
@@ -36,6 +35,8 @@ interface CommandPaletteModalProps {
   collections: Collection[];
   authors: { name: string; count: number }[];
   tags: { name: string; count: number }[];
+  recentPosts?: { id: string; label: string; hint?: string }[];
+  onSelectRecentPost?: (id: string) => void;
   theme: 'light' | 'dark';
   onSelectView: (view: ViewMode) => void;
   onSelectCollection: (collectionId: string) => void;
@@ -44,8 +45,6 @@ interface CommandPaletteModalProps {
   onQuickAddUrl: () => void;
   onToggleTheme: () => void;
   onOpenShortcuts: () => void;
-  onOpenRediscover: () => void;
-  onOpenTriage?: () => void;
 }
 
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
@@ -54,6 +53,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   collections,
   authors,
   tags,
+  recentPosts = [],
+  onSelectRecentPost,
   theme,
   onSelectView,
   onSelectCollection,
@@ -62,8 +63,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onQuickAddUrl,
   onToggleTheme,
   onOpenShortcuts,
-  onOpenRediscover,
-  onOpenTriage,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -90,24 +89,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         hint: 'Add',
         icon: <Plus className="w-4 h-4" />,
         onSelect: onQuickAddUrl,
-      },
-      ...(onOpenTriage
-        ? [
-            {
-              id: 'act-triage',
-              group: 'Actions',
-              label: 'Open Triage Inbox for unsorted posts',
-              icon: <Inbox className="w-4 h-4" />,
-              onSelect: onOpenTriage,
-            },
-          ]
-        : []),
-      {
-        id: 'act-rediscover',
-        group: 'Actions',
-        label: 'Open Weekly Resurface Deck',
-        icon: <Sparkles className="w-4 h-4" />,
-        onSelect: onOpenRediscover,
       },
       {
         id: 'act-theme',
@@ -208,17 +189,28 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       onSelect: () => onSelectTag(t.name),
     }));
 
-    return [...actions, ...colItems, ...creatorItems, ...tagItems];
+    const recentItems: CommandItem[] = onSelectRecentPost
+      ? recentPosts.slice(0, 6).map(rp => ({
+          id: `recent-${rp.id}`,
+          group: 'Recent posts',
+          label: rp.label,
+          hint: rp.hint,
+          icon: <Clock className="w-4 h-4" />,
+          onSelect: () => onSelectRecentPost(rp.id),
+        }))
+      : [];
+
+    return [...recentItems, ...actions, ...colItems, ...creatorItems, ...tagItems];
   }, [
+    recentPosts,
+    onSelectRecentPost,
     collections,
     authors,
     tags,
     theme,
     onQuickAddUrl,
-    onOpenRediscover,
     onToggleTheme,
     onOpenShortcuts,
-    onOpenTriage,
     onSelectView,
     onSelectCollection,
     onSelectCreator,
@@ -368,20 +360,26 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                       item.onSelect();
                       onClose();
                     }}
-                    className="w-full px-4 py-2 min-h-[40px] flex items-center justify-between gap-3 text-left text-[13px] transition-all duration-150 animate-stagger-item active:scale-[0.99]"
+                    className="relative w-full px-4 py-2 min-h-[40px] flex items-center justify-between gap-3 text-left text-[13px] transition-colors duration-150 active:scale-[0.99]"
                     style={{
-                      backgroundColor: active ? 'var(--ios-blue-tint)' : 'transparent',
                       color: active ? 'var(--ios-blue)' : 'var(--ios-label)',
-                      ['--stagger-i' as string]: Math.min(idx, 10),
                     }}
                   >
-                    <span className={`flex items-center gap-2.5 min-w-0 transition-transform duration-150 ${active ? 'translate-x-0.5' : ''}`}>
+                    {active && (
+                      <motion.span
+                        layoutId="cmd-active-row"
+                        transition={SPRING_SNAPPY}
+                        className="absolute inset-x-1.5 inset-y-0.5 rounded-[10px] pointer-events-none"
+                        style={{ backgroundColor: 'var(--ios-blue-tint)' }}
+                      />
+                    )}
+                    <span className={`relative z-10 flex items-center gap-2.5 min-w-0 transition-transform duration-150 ${active ? 'translate-x-0.5' : ''}`}>
                       <span className="shrink-0 opacity-75">{item.icon}</span>
                       <span className="truncate font-medium">{item.label}</span>
                     </span>
                     {item.hint && (
                       <span
-                        className="text-[11px] font-mono tabular-nums shrink-0"
+                        className="relative z-10 text-[11px] font-mono tabular-nums shrink-0"
                         style={{ color: 'var(--ios-tertiary-label)' }}
                       >
                         {item.hint}

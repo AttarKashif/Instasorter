@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Post, Collection } from '../../types';
+import { popoverUpVariants, popoverVariants } from '../../utils/motion';
 import { InstagramImage } from './InstagramImage';
+import { CreatorAvatar } from './CreatorAvatar';
 import { HighlightedText } from './HighlightedText';
 import { hasHiddenCaptionMatch } from '../../utils/highlightText';
 import { writeDraggedPostIds } from '../../utils/dragDrop';
@@ -37,7 +40,7 @@ interface PostRowProps {
   selectionMode?: boolean;
   selected?: boolean;
   dragSelectedIds?: string[];
-  onToggleSelect?: (id: string) => void;
+  onToggleSelect?: (id: string, shiftKey?: boolean) => void;
 }
 
 interface SlideItem {
@@ -69,6 +72,8 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
 
   const [showCollectionMenu, setShowCollectionMenu] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const confirmDeleteTimerRef = useRef<number | null>(null);
   const [activeSlide, setActiveSlide] = useState(0);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [playingInline, setPlayingInline] = useState(false);
@@ -147,7 +152,6 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
 
   const safeExternalUrl = isSafeHttpUrl(post.postUrl) ? post.postUrl : undefined;
   const creatorHandle = post.creatorUsername || 'instagram_user';
-  const avatarInitial = creatorHandle.charAt(0).toUpperCase();
   const hasLongCaption = (post.caption?.length || 0) > 130;
 
   const remoteVideoSrc =
@@ -196,8 +200,21 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
       if (singleTapTimerRef.current !== null) {
         window.clearTimeout(singleTapTimerRef.current);
       }
+      if (confirmDeleteTimerRef.current !== null) {
+        window.clearTimeout(confirmDeleteTimerRef.current);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!showMoreMenu) {
+      setConfirmDelete(false);
+      if (confirmDeleteTimerRef.current !== null) {
+        window.clearTimeout(confirmDeleteTimerRef.current);
+        confirmDeleteTimerRef.current = null;
+      }
+    }
+  }, [showMoreMenu]);
 
   const handleMediaClick = () => {
     if (swipedRef.current) {
@@ -267,7 +284,7 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
               type="button"
               onClick={e => {
                 e.stopPropagation();
-                onToggleSelect(post.id);
+                onToggleSelect(post.id, e.shiftKey);
               }}
               aria-label={selected ? 'Deselect post' : 'Select post'}
               className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 border transition-colors"
@@ -293,11 +310,12 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
             }}
             className="flex items-center gap-2.5 min-w-0 text-left group/creator"
           >
-          <div className="ig-avatar-ring w-9 h-9 shrink-0">
-            <div className="ig-avatar-inner w-full h-full flex items-center justify-center text-xs font-bold">
-              {avatarInitial}
-            </div>
-          </div>
+          <CreatorAvatar
+            username={post.creatorUsername || creatorHandle}
+            avatarUrl={post.creatorAvatarUrl}
+            sizeClass="w-9 h-9"
+            textClass="text-xs"
+          />
           <div className="min-w-0">
             <div className="text-[13.5px] font-semibold truncate leading-tight group-hover/creator:underline" style={{ color: 'var(--ios-label)' }}>
               {creatorHandle}
@@ -327,73 +345,92 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
             <MoreHorizontal className="w-4 h-4" />
           </button>
 
-          {showMoreMenu && (
-            <>
-              <div
-                className="fixed inset-0 z-20"
-                onClick={() => setShowMoreMenu(false)}
-              />
-              <div
-                className="ios-glass animate-popover-in absolute right-0 top-full mt-1 w-48 rounded-[14px] py-1 z-30"
-                style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-              >
-                {onSelect && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      onSelect(post);
-                    }}
-                    className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
-                    style={{ color: 'var(--ios-label)' }}
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
-                    <span>Open details</span>
-                  </button>
-                )}
-                {onRefreshPost && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      onRefreshPost(post);
-                    }}
-                    className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
-                    style={{ color: 'var(--ios-label)' }}
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${post.mediaStatus === 'downloading' ? 'animate-spin' : ''}`} style={{ color: 'var(--ios-secondary-label)' }} />
-                    <span>Refresh preview</span>
-                  </button>
-                )}
-                {safeExternalUrl && (
-                  <a
-                    href={safeExternalUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setShowMoreMenu(false)}
-                    className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
-                    style={{ color: 'var(--ios-label)' }}
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
-                    <span>View on Instagram</span>
-                  </a>
-                )}
-                <div className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowMoreMenu(false);
-                    onDelete(post.id);
-                  }}
-                  className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-red-tint)] flex items-center gap-2.5"
-                  style={{ color: 'var(--ios-red)' }}
+          <AnimatePresence>
+            {showMoreMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-20"
+                  onClick={() => setShowMoreMenu(false)}
+                />
+                <motion.div
+                  variants={popoverVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="ios-glass origin-top-right absolute right-0 top-full mt-1 w-48 rounded-[14px] py-1 z-30 will-change-transform"
+                  style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete post</span>
-                </button>
-              </div>
-            </>
-          )}
+                  {onSelect && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        onSelect(post);
+                      }}
+                      className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
+                      <span>Open details</span>
+                    </button>
+                  )}
+                  {onRefreshPost && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        onRefreshPost(post);
+                      }}
+                      className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${post.mediaStatus === 'downloading' ? 'animate-spin' : ''}`} style={{ color: 'var(--ios-secondary-label)' }} />
+                      <span>Refresh preview</span>
+                    </button>
+                  )}
+                  {safeExternalUrl && (
+                    <a
+                      href={safeExternalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setShowMoreMenu(false)}
+                      className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center gap-2.5"
+                      style={{ color: 'var(--ios-label)' }}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
+                      <span>View on Instagram</span>
+                    </a>
+                  )}
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!confirmDelete) {
+                        setConfirmDelete(true);
+                        if (confirmDeleteTimerRef.current !== null) {
+                          window.clearTimeout(confirmDeleteTimerRef.current);
+                        }
+                        confirmDeleteTimerRef.current = window.setTimeout(() => {
+                          setConfirmDelete(false);
+                        }, 3000);
+                        return;
+                      }
+                      setShowMoreMenu(false);
+                      onDelete(post.id);
+                    }}
+                    className="w-full px-3.5 min-h-[42px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2.5 transition-colors"
+                    style={{
+                      color: confirmDelete ? '#ffffff' : 'var(--ios-red)',
+                      backgroundColor: confirmDelete ? 'var(--ios-red)' : 'transparent',
+                    }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{confirmDelete ? 'Confirm delete?' : 'Delete post'}</span>
+                  </button>
+                </motion.div>
+              </>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 
@@ -576,42 +613,48 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
             />
           </button>
 
-          {showCollectionMenu && (
-            <>
-              <div
-                className="fixed inset-0 z-20"
-                onClick={() => setShowCollectionMenu(false)}
-              />
-              <div
-                className="ios-glass animate-popover-in origin-bottom-right absolute right-0 bottom-full mb-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl py-1.5 z-30"
-                style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-              >
+          <AnimatePresence>
+            {showCollectionMenu && (
+              <>
                 <div
-                  className="px-3.5 py-1.5 text-[11px] font-semibold border-b"
-                  style={{ color: 'var(--ios-tertiary-label)', borderColor: 'var(--ios-separator)' }}
+                  className="fixed inset-0 z-20"
+                  onClick={() => setShowCollectionMenu(false)}
+                />
+                <motion.div
+                  variants={popoverUpVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="ios-glass origin-bottom-right absolute right-0 bottom-full mb-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl py-1.5 z-30 will-change-transform"
+                  style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
                 >
-                  Collections
-                </div>
-                <div className="max-h-48 overflow-y-auto divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
-                  {collections.map(col => {
-                    const inCol = post.collectionIds?.includes(col.id);
-                    return (
-                      <button
-                        key={col.id}
-                        type="button"
-                        onClick={() => toggleCollection(col.id)}
-                        className="w-full px-3.5 min-h-[44px] py-2.5 text-left text-xs hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2"
-                        style={{ color: 'var(--ios-label)', borderColor: 'var(--ios-separator)' }}
-                      >
-                        <span className="truncate font-medium">{col.name}</span>
-                        {inCol && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-blue)' }} />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </>
-          )}
+                  <div
+                    className="px-3.5 py-1.5 text-[11px] font-semibold border-b"
+                    style={{ color: 'var(--ios-tertiary-label)', borderColor: 'var(--ios-separator)' }}
+                  >
+                    Collections
+                  </div>
+                  <div className="max-h-48 overflow-y-auto divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
+                    {collections.map(col => {
+                      const inCol = post.collectionIds?.includes(col.id);
+                      return (
+                        <button
+                          key={col.id}
+                          type="button"
+                          onClick={() => toggleCollection(col.id)}
+                          className="w-full px-3.5 min-h-[44px] py-2.5 text-left text-xs hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2"
+                          style={{ color: 'var(--ios-label)', borderColor: 'var(--ios-separator)' }}
+                        >
+                          <span className="truncate font-medium">{col.name}</span>
+                          {inCol && <Check className="w-4 h-4 shrink-0 animate-check-pop" style={{ color: 'var(--ios-blue)' }} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </motion.div>
+              </>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 

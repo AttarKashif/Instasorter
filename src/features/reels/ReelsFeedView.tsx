@@ -1,4 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  SPRING_BOUNCE,
+  SPRING_SNAPPY,
+  drawerSlideOverVariants,
+  popoverVariants,
+  EASE_EXIT,
+} from '../../utils/motion';
 import {
   Play,
   Heart,
@@ -39,6 +47,9 @@ interface ReelsFeedViewProps {
   onNotify?: (message: string, tone?: 'default' | 'success' | 'warning' | 'error') => void;
   contextLabel?: string;
   onClearContext?: () => void;
+  helperConnected?: boolean;
+  onRequestHelperRecapture?: (post: Post) => void;
+  onMarkReelUnplayable?: (post: Post, options?: { clearCachedBlob?: boolean; triggerHelper?: boolean }) => void;
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
@@ -61,6 +72,9 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   onNotify,
   contextLabel,
   onClearContext,
+  helperConnected = false,
+  onRequestHelperRecapture,
+  onMarkReelUnplayable,
 }) => {
   const reelPosts = useMemo(
     () => posts.filter(p => isPostVideo(p) || p.isReel),
@@ -70,7 +84,9 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [cachedUrls, setCachedUrls] = useState<Record<string, string>>({});
+  const [cachedPosterUrls, setCachedPosterUrls] = useState<Record<string, string>>({});
   const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
+  const [unavailableReasons, setUnavailableReasons] = useState<Record<string, string>>({});
   const [showCollectionsFor, setShowCollectionsFor] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [holdingFast, setHoldingFast] = useState(false);
@@ -82,6 +98,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   const [progress, setProgress] = useState({ current: 0, duration: 0 });
   const [scrubHover, setScrubHover] = useState<{ ratio: number; time: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [expandedCaptionId, setExpandedCaptionId] = useState<string | null>(null);
 
   const isMuted = settings.videoMutedDefault ?? true;
   const volume = settings.videoVolume ?? 0.8;
@@ -91,8 +108,12 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoElsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const resolvingRef = useRef<Set<string>>(new Set());
+  const videoErrorRetriedRef = useRef<Set<string>>(new Set());
+  const helperRequestedRef = useRef<Set<string>>(new Set());
   const cachedUrlsRef = useRef<Record<string, string>>({});
   cachedUrlsRef.current = cachedUrls;
+  const cachedPosterUrlsRef = useRef<Record<string, string>>({});
+  cachedPosterUrlsRef.current = cachedPosterUrls;
   const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({ time: 0, side: 'center' });
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdActivatedRef = useRef(false);
@@ -142,12 +163,31 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
           // ignore
         }
       }
+      for (const u of Object.values(cachedPosterUrlsRef.current)) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      }
     };
   }, []);
 
   const ensurePlayableUrl = useCallback(
-    async (post: Post) => {
-      if (!cachedUrlsRef.current[post.id]) {
+    async (post: Post, forceRefresh = false) => {
+      if (!cachedPosterUrlsRef.current[post.id]) {
+        try {
+          const posterEntry = await localDb.getMediaBlob(`${post.id}__poster`);
+          if (posterEntry && posterEntry.blob && posterEntry.blob.size > 0) {
+            const pUrl = URL.createObjectURL(posterEntry.blob);
+            setCachedPosterUrls(prev => (prev[post.id] ? prev : { ...prev, [post.id]: pUrl }));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!forceRefresh && !cachedUrlsRef.current[post.id]) {
         try {
           const entry = await localDb.getMediaBlob(post.id);
           if (entry && (entry.mediaKind === 'video' || entry.mimeType?.startsWith('video/'))) {
@@ -161,6 +201,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
       }
 
       if (
+        !forceRefresh &&
         post.mediaUrl &&
         isSafeHttpUrl(post.mediaUrl) &&
         isVideoMediaUrl(post.mediaUrl) &&
@@ -169,7 +210,11 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         return;
       }
 
-      if (resolvedUrls[post.id] || resolvingRef.current.has(post.id) || !isSafeHttpUrl(post.postUrl)) {
+      if (
+        (!forceRefresh && resolvedUrls[post.id]) ||
+        resolvingRef.current.has(post.id) ||
+        !isSafeHttpUrl(post.postUrl)
+      ) {
         return;
       }
 
@@ -179,7 +224,8 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         const res = await fetch('/api/fetch-post', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: post.postUrl }),
+          credentials: 'include',
+          body: JSON.stringify({ url: post.postUrl, forceRefresh }),
         });
         const data = res.ok ? await res.json() : null;
         if (
@@ -188,6 +234,12 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
           isSafeHttpUrl(data.mediaUrl) &&
           isVideoMediaUrl(data.mediaUrl)
         ) {
+          setUnavailableReasons(prev => {
+            if (!(post.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[post.id];
+            return next;
+          });
           setResolvedUrls(prev => ({ ...prev, [post.id]: data.mediaUrl }));
           onUpdatePost({
             ...post,
@@ -197,9 +249,35 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                 ? data.thumbnailUrl
                 : post.thumbnailUrl,
           });
+        } else {
+          if (helperConnected && onRequestHelperRecapture && !helperRequestedRef.current.has(post.id)) {
+            helperRequestedRef.current.add(post.id);
+            onRequestHelperRecapture(post);
+            setUnavailableReasons(prev => ({
+              ...prev,
+              [post.id]: 'Fetching playable Reel via Browser Helper…',
+            }));
+          } else {
+            const msg =
+              data?.diagnostic?.reasonCode === 'age_restricted' || data?.reasonCode === 'age_restricted'
+                ? 'Age-restricted on Instagram — connect Browser Helper or open on IG.'
+                : data?.diagnostic?.reasonCode === 'login_required' || data?.statusType === 'private_or_login'
+                ? 'Instagram requires login to play this Reel.'
+                : 'Video stream unavailable from Instagram.';
+            setUnavailableReasons(prev => ({ ...prev, [post.id]: msg }));
+          }
         }
       } catch {
-        // leave poster
+        if (helperConnected && onRequestHelperRecapture && !helperRequestedRef.current.has(post.id)) {
+          helperRequestedRef.current.add(post.id);
+          onRequestHelperRecapture(post);
+          setUnavailableReasons(prev => ({
+            ...prev,
+            [post.id]: 'Fetching playable Reel via Browser Helper…',
+          }));
+        } else {
+          setUnavailableReasons(prev => ({ ...prev, [post.id]: 'Could not fetch Reel video right now.' }));
+        }
       } finally {
         resolvingRef.current.delete(post.id);
         setLoadingIds(prev => {
@@ -209,7 +287,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         });
       }
     },
-    [resolvedUrls, onUpdatePost]
+    [resolvedUrls, onUpdatePost, helperConnected, onRequestHelperRecapture]
   );
 
   useEffect(() => {
@@ -240,7 +318,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         el.pause();
       }
     }
-  }, [activeIndex, reelPosts, isMuted, volume, playbackRate, onUpdateSettings]);
+  }, [activeIndex, reelPosts, isMuted, volume, playbackRate, onUpdateSettings, resolvedUrls, cachedUrls]);
 
   const scrollToIndex = useCallback(
     (nextIdx: number) => {
@@ -458,26 +536,35 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
               <Gauge className="w-3.5 h-3.5" />
               <span>{playbackRate}×</span>
             </button>
-            {showSpeedMenu && (
-              <div className="absolute right-0 top-12 w-24 rounded-2xl bg-neutral-900/95 border border-white/15 p-1 shadow-2xl z-30">
-                {SPEED_OPTIONS.map(rate => (
-                  <button
-                    key={rate}
-                    type="button"
-                    onClick={() => {
-                      onUpdateSettings({ videoPlaybackRate: rate });
-                      setShowSpeedMenu(false);
-                    }}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-xs font-mono flex items-center justify-between hover:bg-white/10 ${
-                      playbackRate === rate ? 'text-sky-400 font-semibold' : 'text-white/85'
-                    }`}
-                  >
-                    <span>{rate}×</span>
-                    {playbackRate === rate && <Check className="w-3 h-3" />}
-                  </button>
-                ))}
-              </div>
-            )}
+            <AnimatePresence>
+              {showSpeedMenu && (
+                <motion.div
+                  key="reel-speed-menu"
+                  variants={popoverVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="absolute right-0 top-12 w-24 origin-top-right rounded-2xl bg-neutral-900/95 border border-white/15 p-1 shadow-2xl z-30"
+                >
+                  {SPEED_OPTIONS.map(rate => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => {
+                        onUpdateSettings({ videoPlaybackRate: rate });
+                        setShowSpeedMenu(false);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-xl text-xs font-mono flex items-center justify-between hover:bg-white/10 transition-colors ${
+                        playbackRate === rate ? 'text-sky-400 font-semibold' : 'text-white/85'
+                      }`}
+                    >
+                      <span>{rate}×</span>
+                      {playbackRate === rate && <Check className="w-3 h-3 animate-check-pop" />}
+                    </button>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
 
           {/* Picture-in-Picture (#26) */}
@@ -520,37 +607,59 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
             onMouseEnter={() => setShowVolumePopover(true)}
             onMouseLeave={() => setShowVolumePopover(false)}
           >
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.88 }}
               onClick={() => onUpdateSettings({ videoMutedDefault: !isMuted })}
               aria-label={isMuted ? 'Unmute Reels' : 'Mute Reels'}
-              className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-sm flex items-center justify-center"
+              title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
+              className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-sm flex items-center justify-center transition-colors"
             >
-              {isMuted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-            {showVolumePopover && (
-              <div className="hidden sm:flex flex-col items-center gap-2 absolute right-0 top-12 w-10 py-3 px-2 rounded-2xl bg-neutral-900/95 border border-white/15 shadow-2xl z-30">
-                <span className="text-[10px] font-mono tabular-nums text-white/75">
-                  {Math.round((isMuted ? 0 : volume) * 100)}
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  aria-label="Reel volume"
-                  onChange={e => {
-                    const nextVol = Number(e.target.value);
-                    onUpdateSettings({
-                      videoVolume: nextVol,
-                      videoMutedDefault: nextVol === 0,
-                    });
-                  }}
-                  className="w-20 -rotate-90 my-7 accent-white cursor-pointer"
-                />
-              </div>
-            )}
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.span
+                  key={isMuted || volume === 0 ? 'muted' : 'unmuted'}
+                  initial={{ scale: 0.65, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  exit={{ scale: 0.65, opacity: 0 }}
+                  transition={{ duration: 0.14 }}
+                  className="inline-flex"
+                >
+                  {isMuted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </motion.span>
+              </AnimatePresence>
+            </motion.button>
+            <AnimatePresence>
+              {showVolumePopover && (
+                <motion.div
+                  key="reel-vol-pop"
+                  variants={popoverVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  className="hidden sm:flex flex-col items-center gap-2 absolute right-0 top-12 w-10 py-3 px-2 origin-top rounded-2xl bg-neutral-900/95 border border-white/15 shadow-2xl z-30"
+                >
+                  <span className="text-[10px] font-mono tabular-nums text-white/75">
+                    {Math.round((isMuted ? 0 : volume) * 100)}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={isMuted ? 0 : volume}
+                    aria-label="Reel volume"
+                    onChange={e => {
+                      const nextVol = Number(e.target.value);
+                      onUpdateSettings({
+                        videoVolume: nextVol,
+                        videoMutedDefault: nextVol === 0,
+                      });
+                    }}
+                    className="w-20 -rotate-90 my-7 accent-white cursor-pointer"
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </div>
@@ -571,9 +680,10 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
               : null);
           const videoSrc = localSrc || (remoteUrl ? `/api/proxy-image?url=${encodeURIComponent(remoteUrl)}` : null);
           const posterSrc =
-            post.thumbnailUrl && isSafeHttpUrl(post.thumbnailUrl) && !isVideoMediaUrl(post.thumbnailUrl)
+            cachedPosterUrls[post.id] ||
+            (post.thumbnailUrl && isSafeHttpUrl(post.thumbnailUrl) && !isVideoMediaUrl(post.thumbnailUrl)
               ? `/api/proxy-image?url=${encodeURIComponent(post.thumbnailUrl)}`
-              : undefined;
+              : undefined);
           const isLoading = loadingIds.has(post.id);
 
           return (
@@ -593,11 +703,51 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                   loop={!autoAdvance}
                   muted={isMuted}
                   preload={idx === activeIndex ? 'auto' : 'metadata'}
+                  autoPlay={idx === activeIndex}
+                  onCanPlay={e => {
+                    if (idx === activeIndex && !paused) {
+                      const v = e.currentTarget;
+                      v.muted = isMuted;
+                      v.playbackRate = playbackRate;
+                      if (v.paused) {
+                        v.play().catch(() => {
+                          if (!v.muted) {
+                            v.muted = true;
+                            onUpdateSettings({ videoMutedDefault: true });
+                            v.play().catch(() => {});
+                          }
+                        });
+                      }
+                    }
+                  }}
                   onLoadedMetadata={e => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth === 0 && v.readyState >= 1) {
+                      if (localSrc) {
+                        try {
+                          URL.revokeObjectURL(localSrc);
+                        } catch {
+                          // ignore
+                        }
+                        setCachedUrls(prev => {
+                          const next = { ...prev };
+                          delete next[post.id];
+                          return next;
+                        });
+                        const triggerHelper = Boolean(helperConnected && !helperRequestedRef.current.has(post.id));
+                        if (triggerHelper) helperRequestedRef.current.add(post.id);
+                        onMarkReelUnplayable?.(post, { clearCachedBlob: true, triggerHelper });
+                      }
+                      if (!videoErrorRetriedRef.current.has(post.id)) {
+                        videoErrorRetriedRef.current.add(post.id);
+                        void ensurePlayableUrl(post, true);
+                      }
+                      return;
+                    }
                     if (idx === activeIndex) {
                       setProgress({
-                        current: e.currentTarget.currentTime,
-                        duration: e.currentTarget.duration || 0,
+                        current: v.currentTime,
+                        duration: v.duration || 0,
                       });
                     }
                   }}
@@ -612,6 +762,39 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                   onEnded={() => {
                     if (autoAdvance && idx < reelPosts.length - 1) {
                       scrollToIndex(idx + 1);
+                    }
+                  }}
+                  onError={() => {
+                    if (localSrc) {
+                      try {
+                        URL.revokeObjectURL(localSrc);
+                      } catch {
+                        // ignore
+                      }
+                      setCachedUrls(prev => {
+                        const next = { ...prev };
+                        delete next[post.id];
+                        return next;
+                      });
+                      const triggerHelper = Boolean(helperConnected && !helperRequestedRef.current.has(post.id));
+                      if (triggerHelper) helperRequestedRef.current.add(post.id);
+                      onMarkReelUnplayable?.(post, { clearCachedBlob: true, triggerHelper });
+                    }
+                    if (!videoErrorRetriedRef.current.has(post.id)) {
+                      videoErrorRetriedRef.current.add(post.id);
+                      void ensurePlayableUrl(post, true);
+                    } else if (helperConnected && onRequestHelperRecapture && !helperRequestedRef.current.has(post.id)) {
+                      helperRequestedRef.current.add(post.id);
+                      onRequestHelperRecapture(post);
+                      setUnavailableReasons(prev => ({
+                        ...prev,
+                        [post.id]: 'Re-fetching playable Reel via Browser Helper…',
+                      }));
+                    } else {
+                      setUnavailableReasons(prev => ({
+                        ...prev,
+                        [post.id]: 'Video stream failed to load — tap Retry.',
+                      }));
                     }
                   }}
                   onPointerDown={e => {
@@ -674,7 +857,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                         if (!post.isFavorite) {
                           onUpdatePost({ ...post, isFavorite: true });
                         }
-                        showSeekFeedback('♥', 'heart');
+                        showSeekFeedback('', 'heart');
                       } else {
                         const delta = zone === 'left' ? -5 : 5;
                         v.currentTime = Math.max(0, Math.min(v.duration || Infinity, v.currentTime + delta));
@@ -698,11 +881,48 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                   className="h-full w-auto max-w-full object-contain cursor-pointer select-none touch-manipulation"
                 />
               ) : posterSrc ? (
-                <img
-                  src={posterSrc}
-                  alt={post.caption || `Reel by @${post.creatorUsername}`}
-                  className="h-full w-auto max-w-full object-contain opacity-80"
-                />
+                <div className="relative h-full w-full flex items-center justify-center">
+                  <img
+                    src={posterSrc}
+                    alt={post.caption || `Reel by @${post.creatorUsername}`}
+                    className="h-full w-auto max-w-full object-contain opacity-80"
+                  />
+                  {idx === activeIndex && !isLoading && unavailableReasons[post.id] && (
+                    <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
+                      <div className="pointer-events-auto max-w-[260px] rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 px-4 py-3 text-center space-y-2.5">
+                        <p className="text-xs text-white/90 leading-snug">{unavailableReasons[post.id]}</p>
+                        <div className="flex items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              videoErrorRetriedRef.current.delete(post.id);
+                              helperRequestedRef.current.delete(post.id);
+                              setUnavailableReasons(prev => {
+                                const next = { ...prev };
+                                delete next[post.id];
+                                return next;
+                              });
+                              void ensurePlayableUrl(post, true);
+                            }}
+                            className="px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-semibold text-white"
+                          >
+                            Retry
+                          </button>
+                          {isSafeHttpUrl(post.postUrl) && (
+                            <a
+                              href={post.postUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 rounded-full bg-white text-black text-[11px] font-semibold"
+                            >
+                              Open on IG
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="flex flex-col items-center gap-2 text-white/60 text-xs">
                   <Film className="w-8 h-8" />
@@ -710,33 +930,47 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                 </div>
               )}
 
-              {idx === activeIndex && holdingFast && (
-                <div className="absolute top-20 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/65 backdrop-blur-sm text-xs font-semibold pointer-events-none">
-                  2x speed
-                </div>
-              )}
+              <AnimatePresence>
+                {idx === activeIndex && holdingFast && (
+                  <motion.div
+                    key="holding-2x"
+                    initial={{ opacity: 0, scale: 0.86, y: -8 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.9, y: -6 }}
+                    transition={SPRING_SNAPPY}
+                    className="absolute top-20 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/65 backdrop-blur-sm text-xs font-semibold pointer-events-none"
+                  >
+                    2x speed
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {/* Double-tap seek & heart burst overlays (#23) */}
-              {idx === activeIndex && seekBadge && (
-                <div
-                  key={seekBadge.key}
-                  className={`absolute inset-y-0 flex items-center pointer-events-none ${
-                    seekBadge.side === 'left'
-                      ? 'left-6 sm:left-16'
-                      : seekBadge.side === 'right'
-                      ? 'right-6 sm:right-16'
-                      : 'inset-x-0 justify-center'
-                  }`}
-                >
-                  {seekBadge.side === 'heart' ? (
-                    <Heart className="w-24 h-24 fill-[#ff3b5c] text-[#ff3b5c] drop-shadow-2xl animate-heart-pop" />
-                  ) : (
-                    <div className="px-4 py-2 rounded-full bg-black/65 backdrop-blur-sm text-sm font-bold font-mono">
-                      {seekBadge.label}
-                    </div>
-                  )}
-                </div>
-              )}
+              <AnimatePresence>
+                {idx === activeIndex && seekBadge && (
+                  <motion.div
+                    key={seekBadge.key}
+                    initial={{ opacity: 0, scale: 0.65 }}
+                    animate={{ opacity: [0, 1, 1, 0], scale: [0.65, 1.08, 1, 1.18] }}
+                    transition={{ duration: 0.68, times: [0, 0.22, 0.72, 1], ease: 'easeOut' }}
+                    className={`absolute inset-y-0 flex items-center pointer-events-none ${
+                      seekBadge.side === 'left'
+                        ? 'left-6 sm:left-16'
+                        : seekBadge.side === 'right'
+                        ? 'right-6 sm:right-16'
+                        : 'inset-x-0 justify-center'
+                    }`}
+                  >
+                    {seekBadge.side === 'heart' ? (
+                      <Heart className="w-24 h-24 fill-[#ff3b5c] text-[#ff3b5c] drop-shadow-2xl" />
+                    ) : (
+                      <div className="px-4 py-2 rounded-full bg-black/65 backdrop-blur-sm text-sm font-bold font-mono">
+                        {seekBadge.label}
+                      </div>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {idx === activeIndex && isLoading && (
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -746,26 +980,45 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                 </div>
               )}
 
-              {idx === activeIndex && paused && !isLoading && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <div className="w-14 h-14 rounded-full bg-black/55 backdrop-blur-sm flex items-center justify-center">
-                    <Play className="w-6 h-6 fill-current ml-0.5" />
-                  </div>
-                </div>
-              )}
+              <AnimatePresence>
+                {idx === activeIndex && paused && !isLoading && (
+                  <motion.div
+                    key="reel-paused"
+                    initial={{ opacity: 0, scale: 0.68 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 1.18 }}
+                    transition={SPRING_BOUNCE}
+                    className="absolute inset-0 flex items-center justify-center pointer-events-none"
+                  >
+                    <div className="w-14 h-14 rounded-full bg-black/55 backdrop-blur-sm flex items-center justify-center shadow-lg">
+                      <Play className="w-6 h-6 fill-current ml-0.5" />
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
-              {/* Bottom Caption Overlay */}
+              {/* Bottom Caption Overlay (tap caption to expand/collapse) */}
               <div
-                className={`absolute inset-x-0 bottom-0 pb-safe px-4 pb-8 pt-16 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none ${chromeOpacityClass}`}
+                className={`absolute inset-x-0 bottom-0 pb-safe px-4 pb-8 pt-16 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none transition-[opacity,transform] duration-250 ${chromeOpacityClass}`}
               >
                 <div className="max-w-lg pr-16 space-y-1.5 pointer-events-auto">
                   <div className="text-sm font-bold">
                     @{post.creatorUsername || 'instagram_user'}
                   </div>
                   {post.caption && (
-                    <p className="text-xs text-white/85 line-clamp-3 leading-relaxed">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedCaptionId(prev => (prev === post.id ? null : post.id))
+                      }
+                      aria-expanded={expandedCaptionId === post.id}
+                      title={expandedCaptionId === post.id ? 'Collapse caption' : 'Expand caption'}
+                      className={`text-left text-xs text-white/85 leading-relaxed transition-all hover:text-white ${
+                        expandedCaptionId === post.id ? 'max-h-[42dvh] overflow-y-auto pr-1' : 'line-clamp-3'
+                      }`}
+                    >
                       {post.caption}
-                    </p>
+                    </button>
                   )}
                 </div>
               </div>
@@ -796,40 +1049,52 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                       className={`w-5 h-5 ${(post.collectionIds?.length || 0) > 0 ? 'fill-white' : ''}`}
                     />
                   </button>
-                  {showCollectionsFor === post.id && (
-                    <div className="absolute right-13 bottom-0 w-48 rounded-2xl bg-neutral-900/95 border border-white/15 p-1.5 shadow-2xl max-h-56 overflow-y-auto">
-                      {collections.length === 0 ? (
-                        <div className="text-[11px] text-white/60 p-2 text-center">No collections</div>
-                      ) : (
-                        collections.map(col => {
-                          const inCol = post.collectionIds?.includes(col.id);
-                          return (
-                            <button
-                              key={col.id}
-                              type="button"
-                              onClick={() => {
-                                const current = post.collectionIds || [];
-                                const next = inCol
-                                  ? current.filter(id => id !== col.id)
-                                  : [...current, col.id];
-                                onUpdatePost({ ...post, collectionIds: next });
-                              }}
-                              className="w-full px-2.5 py-2 rounded-xl text-left text-xs hover:bg-white/10 flex items-center justify-between gap-2"
-                            >
-                              <span className="truncate">{col.name}</span>
-                              {inCol && <Check className="w-3.5 h-3.5 text-sky-400 shrink-0" />}
-                            </button>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
+                  <AnimatePresence>
+                    {showCollectionsFor === post.id && (
+                      <motion.div
+                        key={`reel-col-${post.id}`}
+                        variants={popoverVariants}
+                        initial="hidden"
+                        animate="visible"
+                        exit="exit"
+                        className="absolute right-13 bottom-0 w-48 origin-bottom-right rounded-2xl bg-neutral-900/95 border border-white/15 p-1.5 shadow-2xl max-h-56 overflow-y-auto"
+                      >
+                        {collections.length === 0 ? (
+                          <div className="text-[11px] text-white/60 p-2 text-center">No collections</div>
+                        ) : (
+                          collections.map(col => {
+                            const inCol = post.collectionIds?.includes(col.id);
+                            return (
+                              <button
+                                key={col.id}
+                                type="button"
+                                onClick={() => {
+                                  const current = post.collectionIds || [];
+                                  const next = inCol
+                                    ? current.filter(id => id !== col.id)
+                                    : [...current, col.id];
+                                  onUpdatePost({ ...post, collectionIds: next });
+                                }}
+                                className="w-full px-2.5 py-2 rounded-xl text-left text-xs hover:bg-white/10 flex items-center justify-between gap-2 transition-colors"
+                              >
+                                <span className="truncate">{col.name}</span>
+                                {inCol && <Check className="w-3.5 h-3.5 text-sky-400 shrink-0 animate-check-pop" />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
 
                 <button
                   type="button"
                   onClick={async () => {
-                    const res = await downloadPostMediaToDevice(post, remoteUrl || undefined);
+                    const res = await downloadPostMediaToDevice(post, remoteUrl || undefined, {
+                      mediaKind: 'video',
+                      forceVideo: true,
+                    });
                     onNotify?.(res.message, res.ok ? 'success' : 'warning');
                   }}
                   aria-label="Download Reel MP4"
@@ -899,14 +1164,21 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         }}
         className="group absolute inset-x-0 bottom-0 pb-safe h-6 flex items-end z-20 cursor-pointer select-none px-3"
       >
-        {scrubHover && progress.duration > 0 && (
-          <div
-            style={{ left: `${Math.max(4, Math.min(96, scrubHover.ratio * 100))}%` }}
-            className="absolute bottom-6 -translate-x-1/2 px-2 py-0.5 rounded-md bg-black/80 text-white text-[10.5px] font-mono tabular-nums pointer-events-none border border-white/15"
-          >
-            {formatSec(scrubHover.time)} / {formatSec(progress.duration)}
-          </div>
-        )}
+        <AnimatePresence>
+          {scrubHover && progress.duration > 0 && (
+            <motion.div
+              key="scrub-tooltip"
+              initial={{ opacity: 0, y: 4, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 3, scale: 0.92 }}
+              transition={{ duration: 0.14 }}
+              style={{ left: `${Math.max(4, Math.min(96, scrubHover.ratio * 100))}%` }}
+              className="absolute bottom-6 -translate-x-1/2 px-2 py-0.5 rounded-md bg-black/80 text-white text-[10.5px] font-mono tabular-nums pointer-events-none border border-white/15"
+            >
+              {formatSec(scrubHover.time)} / {formatSec(progress.duration)}
+            </motion.div>
+          )}
+        </AnimatePresence>
         <div
           className={`w-full rounded-full bg-white/25 overflow-hidden transition-[height] duration-150 ${
             isScrubbing || scrubHover ? 'h-2' : 'h-1 group-hover:h-2'
@@ -920,69 +1192,79 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
       </div>
 
       {/* Up-Next Queue Drawer (#25) */}
-      {showQueue && (
-        <>
-          <div
-            className="fixed inset-0 z-30 bg-black/45"
-            onClick={() => setShowQueue(false)}
-          />
-          <aside
-            aria-label="Up next Reels queue"
-            className="fixed right-0 top-0 bottom-0 z-40 w-[300px] max-w-[85vw] bg-neutral-950/95 backdrop-blur-xl border-l border-white/12 flex flex-col pt-safe pb-safe"
-          >
-            <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between">
-              <div className="text-sm font-bold">Up next ({reelPosts.length})</div>
-              <button
-                type="button"
-                onClick={() => setShowQueue(false)}
-                aria-label="Close queue"
-                className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto divide-y divide-white/8">
-              {reelPosts.slice(0, 60).map((item, qIdx) => {
-                const isCurrent = qIdx === activeIndex;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      scrollToIndex(qIdx);
-                      setShowQueue(false);
-                    }}
-                    className={`w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors ${
-                      isCurrent ? 'bg-white/14' : 'hover:bg-white/8'
-                    }`}
-                  >
-                    <div className="w-11 h-14 rounded-[8px] overflow-hidden bg-white/10 shrink-0">
-                      <InstagramImage
-                        postId={item.id}
-                        src={getPostDisplayUrl(item)}
-                        alt=""
-                        preferThumb
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold truncate">
-                        @{item.creatorUsername || 'instagram_user'}
+      <AnimatePresence>
+        {showQueue && (
+          <React.Fragment key="reel-queue-wrap">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2, ease: EASE_EXIT }}
+              className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[2px]"
+              onClick={() => setShowQueue(false)}
+            />
+            <motion.aside
+              variants={drawerSlideOverVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              aria-label="Up next Reels queue"
+              className="fixed right-0 top-0 bottom-0 z-40 w-[300px] max-w-[85vw] bg-neutral-950/95 backdrop-blur-xl border-l border-white/12 flex flex-col pt-safe pb-safe"
+            >
+              <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between">
+                <div className="text-sm font-bold">Up next ({reelPosts.length})</div>
+                <button
+                  type="button"
+                  onClick={() => setShowQueue(false)}
+                  aria-label="Close queue"
+                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-white/8">
+                {reelPosts.slice(0, 60).map((item, qIdx) => {
+                  const isCurrent = qIdx === activeIndex;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        scrollToIndex(qIdx);
+                        setShowQueue(false);
+                      }}
+                      className={`w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors ${
+                        isCurrent ? 'bg-white/14' : 'hover:bg-white/8'
+                      }`}
+                    >
+                      <div className="w-11 h-14 rounded-[8px] overflow-hidden bg-white/10 shrink-0">
+                        <InstagramImage
+                          postId={item.id}
+                          src={getPostDisplayUrl(item)}
+                          alt=""
+                          preferThumb
+                          className="w-full h-full object-cover"
+                        />
                       </div>
-                      <div className="text-[11px] text-white/60 truncate">
-                        {item.caption || 'Saved Reel'}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold truncate">
+                          @{item.creatorUsername || 'instagram_user'}
+                        </div>
+                        <div className="text-[11px] text-white/60 truncate">
+                          {item.caption || 'Saved Reel'}
+                        </div>
+                        <div className="text-[10.5px] font-mono text-white/45 mt-0.5">
+                          {isCurrent ? 'Playing' : item.videoDurationSec ? formatSec(item.videoDurationSec) : `#${qIdx + 1}`}
+                        </div>
                       </div>
-                      <div className="text-[10.5px] font-mono text-white/45 mt-0.5">
-                        {isCurrent ? 'Playing' : item.videoDurationSec ? formatSec(item.videoDurationSec) : `#${qIdx + 1}`}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </aside>
-        </>
-      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </motion.aside>
+          </React.Fragment>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

@@ -1,7 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Post, Collection } from '../../types';
+import { mobileSheetVariants, popoverVariants, popoverUpVariants } from '../../utils/motion';
 import { InstagramImage } from './InstagramImage';
+import { CreatorAvatar } from './CreatorAvatar';
 import { HighlightedText } from './HighlightedText';
 import { hasHiddenCaptionMatch } from '../../utils/highlightText';
 import { writeDraggedPostIds } from '../../utils/dragDrop';
@@ -28,6 +31,10 @@ import {
   MoreHorizontal,
   Maximize2,
   ImagePlus,
+  Share2,
+  Volume2,
+  VolumeX,
+  StickyNote,
 } from 'lucide-react';
 
 interface PostCardProps {
@@ -78,9 +85,13 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
 
   const [showCollectionMenu, setShowCollectionMenu] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const confirmDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeSlide, setActiveSlide] = useState(0);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [playingInline, setPlayingInline] = useState(false);
+  const [mutedInline, setMutedInline] = useState(true);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [cachedVideoUrl, setCachedVideoUrl] = useState<string | null>(null);
   const [showHeartPop, setShowHeartPop] = useState(false);
   const [heartBounceKey, setHeartBounceKey] = useState(0);
@@ -223,9 +234,37 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   const safeExternalUrl = isSafeHttpUrl(post.postUrl) ? post.postUrl : undefined;
   const isFetching = post.mediaStatus === 'downloading';
   const creatorHandle = post.creatorUsername || 'instagram_user';
-  const avatarInitial = creatorHandle.charAt(0).toUpperCase();
   const hasLongCaption = (post.caption?.length || 0) > 110;
   const inCollection = (post.collectionIds?.length || 0) > 0;
+
+  const postTimeLabel = (() => {
+    const rawTs = post.originalTimestamp || post.importedAt || post.createdAt;
+    if (!rawTs) return '';
+    const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+    const diffSec = Math.floor((Date.now() - ms) / 1000);
+    if (diffSec < 60) return 'now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h`;
+    const diffDay = Math.floor(diffHr / 24);
+    if (diffDay < 7) return `${diffDay}d`;
+    const diffWk = Math.floor(diffDay / 7);
+    if (diffWk < 5) return `${diffWk}w`;
+    return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  })();
+
+  const handleCopyLink = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!safeExternalUrl || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard
+      .writeText(safeExternalUrl)
+      .then(() => {
+        setLinkCopied(true);
+        setTimeout(() => setLinkCopied(false), 1600);
+      })
+      .catch(() => {});
+  };
 
   const remoteVideoSrc =
     currentSlide?.type === 'video' &&
@@ -329,19 +368,24 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
       onDragStart={handleDragStart}
       onContextMenu={onContextMenu ? e => onContextMenu(e, post) : undefined}
       onClick={selectionMode && onToggleSelect ? () => onToggleSelect(post.id) : undefined}
-      className={`ios-card ios-card-spring card-hover-lift rounded-[16px] overflow-hidden flex flex-col relative ${
+      className={`flex flex-col relative transition-colors sm:rounded-[8px] sm:border sm:overflow-hidden sm:ios-card ${
         selectionMode ? 'cursor-pointer select-none' : ''
-      } ${showCollectionMenu || showMoreMenu ? 'z-20' : ''}`}
+      } ${showCollectionMenu || showMoreMenu ? 'z-20' : ''} border-b sm:border-b`}
       style={
         selected
           ? {
-              boxShadow: '0 0 0 2px var(--ios-blue), var(--ios-shadow-sm)',
+              borderColor: 'var(--ios-blue)',
+              boxShadow: '0 0 0 2px var(--ios-blue)',
+              backgroundColor: 'var(--ios-bg)',
             }
-          : undefined
+          : {
+              borderColor: 'var(--ios-separator)',
+              backgroundColor: 'var(--ios-bg)',
+            }
       }
     >
       {/* Authentic Instagram Post Header */}
-      <div className="px-3 py-2.5 flex items-center justify-between gap-2">
+      <div className="px-3 py-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {selectionMode && onToggleSelect && (
             <button
@@ -375,24 +419,39 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             }}
             className="flex items-center gap-2.5 min-w-0 text-left group/creator"
           >
-            <div className="ig-avatar-ring w-8 h-8 shrink-0">
-              <div className="ig-avatar-inner text-[11px] font-bold">
-                {avatarInitial}
-              </div>
-            </div>
+            <CreatorAvatar
+              username={post.creatorUsername || creatorHandle}
+              avatarUrl={post.creatorAvatarUrl}
+              sizeClass="w-[34px] h-[34px]"
+              textClass="text-[11px]"
+            />
 
             <div className="min-w-0">
-              <span
-                className="text-[13.5px] font-semibold truncate block leading-tight group-hover/creator:underline"
-                style={{ color: 'var(--ios-label)' }}
-              >
-                {creatorHandle}
-              </span>
-              {post.isPartialMetadata && (
-                <span className="text-[10.5px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="text-[13.5px] font-semibold truncate leading-tight group-hover/creator:underline"
+                  style={{ color: 'var(--ios-label)' }}
+                >
+                  {creatorHandle}
+                </span>
+                {postTimeLabel && (
+                  <span
+                    className="text-[12px] shrink-0 tabular-nums"
+                    style={{ color: 'var(--ios-tertiary-label)' }}
+                  >
+                    · {postTimeLabel}
+                  </span>
+                )}
+              </div>
+              {post.isPartialMetadata ? (
+                <span className="text-[11px] block leading-tight" style={{ color: 'var(--ios-tertiary-label)' }}>
                   Partial preview
                 </span>
-              )}
+              ) : post.creatorFullName && post.creatorFullName.toLowerCase() !== creatorHandle.toLowerCase() ? (
+                <span className="text-[11px] truncate block leading-tight" style={{ color: 'var(--ios-tertiary-label)' }}>
+                  {post.creatorFullName}
+                </span>
+              ) : null}
             </div>
           </button>
         </div>
@@ -413,103 +472,132 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             <MoreHorizontal className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
           </button>
 
-          {showMoreMenu && (() => {
+          {(() => {
             const isMobileSheet = typeof window !== 'undefined' && window.innerWidth < 640;
             const node = (
-              <>
-                <div
-                  className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] sm:bg-transparent sm:backdrop-blur-none sm:z-20"
-                  onClick={e => {
-                    e.stopPropagation();
-                    setShowMoreMenu(false);
-                  }}
-                />
-                <div
-                  role="menu"
-                  aria-label="Post actions"
-                  className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] animate-sheet-in sm:animate-popover-in sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-1 sm:w-48 sm:rounded-[14px] sm:p-0 sm:py-1 sm:z-30"
-                  style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-                  onClick={e => e.stopPropagation()}
-                >
-                  <div className="sm:hidden flex justify-center pt-1 pb-2">
-                    <div className="w-9 h-1 rounded-full" style={{ backgroundColor: 'var(--ios-separator-strong)' }} />
-                  </div>
-                  {onSelect && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
+              <AnimatePresence>
+                {showMoreMenu && (
+                  <React.Fragment key="more-menu-wrap">
+                    <motion.div
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] sm:bg-transparent sm:backdrop-blur-none sm:z-20"
+                      onClick={e => {
+                        e.stopPropagation();
                         setShowMoreMenu(false);
-                        onSelect(post);
+                        setConfirmDelete(false);
                       }}
-                      className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5"
-                      style={{ color: 'var(--ios-label)' }}
+                    />
+                    <motion.div
+                      role="menu"
+                      aria-label="Post actions"
+                      variants={isMobileSheet ? mobileSheetVariants : popoverVariants}
+                      initial="hidden"
+                      animate="visible"
+                      exit="exit"
+                      className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-1 sm:w-48 sm:rounded-[14px] sm:p-0 sm:py-1 sm:z-30 origin-top-right"
+                      style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
+                      onClick={e => e.stopPropagation()}
                     >
-                      <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
-                      <span>Open viewer</span>
-                    </button>
-                  )}
-                  {onRefreshPost && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        onRefreshPost(post);
-                      }}
-                      className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <RefreshCw
-                        className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${isFetching ? 'animate-spin' : ''}`}
-                        style={{ color: 'var(--ios-secondary-label)' }}
-                      />
-                      <span>Refresh preview</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      coverInputRef.current?.click();
-                    }}
-                    className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5"
-                    style={{ color: 'var(--ios-label)' }}
-                  >
-                    <ImagePlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
-                    <span>Upload custom cover</span>
-                  </button>
-                  {safeExternalUrl && (
-                    <a
-                      href={safeExternalUrl}
-                      role="menuitem"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setShowMoreMenu(false)}
-                      className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <ExternalLink className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
-                      <span>View on Instagram</span>
-                    </a>
-                  )}
-                  <div role="separator" className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      onDelete(post.id);
-                    }}
-                    className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-red-tint)] flex items-center gap-3 sm:gap-2.5"
-                    style={{ color: 'var(--ios-red)' }}
-                  >
-                    <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    <span>Delete post</span>
-                  </button>
-                </div>
-              </>
+                      <div className="sm:hidden flex justify-center pt-1 pb-2">
+                        <div className="w-9 h-1 rounded-full" style={{ backgroundColor: 'var(--ios-separator-strong)' }} />
+                      </div>
+                      {onSelect && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            setConfirmDelete(false);
+                            onSelect(post);
+                          }}
+                          className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5 transition-colors"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
+                          <span>Open viewer</span>
+                        </button>
+                      )}
+                      {onRefreshPost && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            setConfirmDelete(false);
+                            onRefreshPost(post);
+                          }}
+                          className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5 transition-colors"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <RefreshCw
+                            className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${isFetching ? 'animate-spin' : ''}`}
+                            style={{ color: 'var(--ios-secondary-label)' }}
+                          />
+                          <span>Refresh preview</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setShowMoreMenu(false);
+                          setConfirmDelete(false);
+                          coverInputRef.current?.click();
+                        }}
+                        className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5 transition-colors"
+                        style={{ color: 'var(--ios-label)' }}
+                      >
+                        <ImagePlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
+                        <span>Upload custom cover</span>
+                      </button>
+                      {safeExternalUrl && (
+                        <a
+                          href={safeExternalUrl}
+                          role="menuitem"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            setConfirmDelete(false);
+                          }}
+                          className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)] flex items-center gap-3 sm:gap-2.5 transition-colors"
+                          style={{ color: 'var(--ios-label)' }}
+                        >
+                          <ExternalLink className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-secondary-label)' }} />
+                          <span>View on Instagram</span>
+                        </a>
+                      )}
+                      <div role="separator" className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          if (!confirmDelete) {
+                            setConfirmDelete(true);
+                            if (confirmDeleteTimerRef.current) clearTimeout(confirmDeleteTimerRef.current);
+                            confirmDeleteTimerRef.current = setTimeout(() => setConfirmDelete(false), 3000);
+                            return;
+                          }
+                          setShowMoreMenu(false);
+                          setConfirmDelete(false);
+                          onDelete(post.id);
+                        }}
+                        className="w-full px-3.5 min-h-[48px] sm:min-h-[38px] text-left text-[14px] sm:text-xs font-medium rounded-[10px] sm:rounded-none hover:bg-[var(--ios-red-tint)] flex items-center gap-3 sm:gap-2.5 transition-colors"
+                        style={{
+                          color: confirmDelete ? '#ffffff' : 'var(--ios-red)',
+                          backgroundColor: confirmDelete ? 'var(--ios-red)' : undefined,
+                        }}
+                      >
+                        <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>{confirmDelete ? 'Confirm delete?' : 'Delete post'}</span>
+                      </button>
+                    </motion.div>
+                  </React.Fragment>
+                )}
+              </AnimatePresence>
             );
             return isMobileSheet && typeof document !== 'undefined'
               ? createPortal(node, document.body)
@@ -537,15 +625,29 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         onTouchEnd={handleTouchEnd}
       >
         {playingInline && playableVideoSrc ? (
-          <video
-            key={playableVideoSrc}
-            src={playableVideoSrc}
-            controls
-            autoPlay
-            playsInline
-            onClick={e => e.stopPropagation()}
-            className="w-full h-auto max-h-[82vh] block object-contain bg-black"
-          />
+          <div className="relative bg-black" onClick={e => e.stopPropagation()}>
+            <video
+              key={playableVideoSrc}
+              src={playableVideoSrc}
+              controls
+              autoPlay
+              muted={mutedInline}
+              loop
+              playsInline
+              className="w-full h-auto max-h-[82vh] block object-contain bg-black"
+            />
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                setMutedInline(prev => !prev);
+              }}
+              aria-label={mutedInline ? 'Unmute video' : 'Mute video'}
+              className="absolute bottom-3 right-3 w-8 h-8 rounded-full bg-black/65 text-white flex items-center justify-center backdrop-blur-sm transition-transform active:scale-90"
+            >
+              {mutedInline ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+          </div>
         ) : (
           <div
             key={slides.length > 1 ? currentSlide.cacheKey : undefined}
@@ -618,14 +720,14 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
                 </span>
               )}
             </div>
-            <div className="hidden sm:flex absolute inset-x-2 top-1/2 -translate-y-1/2 justify-between pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity">
+            <div className="hidden sm:flex absolute inset-x-2 top-1/2 -translate-y-1/2 justify-between pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-200">
               <button
                 type="button"
                 onClick={e => {
                   e.stopPropagation();
                   setActiveSlide(prev => (prev > 0 ? prev - 1 : slides.length - 1));
                 }}
-                className="w-10 h-10 sm:w-8 sm:h-8 rounded-full bg-black/62 text-white flex items-center justify-center pointer-events-auto active:scale-95 transition-transform"
+                className="w-10 h-10 sm:w-8 sm:h-8 rounded-full bg-black/62 text-white flex items-center justify-center pointer-events-auto -translate-x-1.5 group-hover:translate-x-0 active:scale-95 transition-[transform,background-color] duration-200 ease-out hover:bg-black/80"
                 aria-label="Previous slide"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -636,7 +738,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
                   e.stopPropagation();
                   setActiveSlide(prev => (prev < slides.length - 1 ? prev + 1 : 0));
                 }}
-                className="w-10 h-10 sm:w-8 sm:h-8 rounded-full bg-black/62 text-white flex items-center justify-center pointer-events-auto active:scale-95 transition-transform"
+                className="w-10 h-10 sm:w-8 sm:h-8 rounded-full bg-black/62 text-white flex items-center justify-center pointer-events-auto translate-x-1.5 group-hover:translate-x-0 active:scale-95 transition-[transform,background-color] duration-200 ease-out hover:bg-black/80"
                 aria-label="Next slide"
               >
                 <ChevronRight className="w-4 h-4" />
@@ -646,7 +748,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         )}
       </div>
 
-      {/* Minimal Instagram Action Bar (Favorite & Save) */}
+      {/* Classic Instagram Action Bar (Favorite, Expand/Details, Copy Link, External, Bookmark) */}
       <div className="px-2 sm:px-2.5 pt-1 pb-0.5 flex items-center justify-between">
         <div className="flex items-center gap-0.5">
           <button
@@ -656,7 +758,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
               if (!post.isFavorite) setHeartBounceKey(k => k + 1);
               onToggleFavorite(post.id);
             }}
-            className="relative w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-transform active:scale-90 hover:bg-[var(--ios-fill)]"
+            className="relative w-10 h-10 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-[transform,opacity] active:scale-90 hover:opacity-60"
             style={{ color: post.isFavorite ? '#ff3040' : 'var(--ios-label)' }}
             title="Favorite"
             aria-label={post.isFavorite ? 'Remove favorite' : 'Favorite post'}
@@ -667,11 +769,60 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             )}
             <Heart
               key={heartBounceKey}
-              className={`w-[23px] h-[23px] sm:w-[21px] sm:h-[21px] ${post.isFavorite ? 'fill-current' : ''} ${
+              className={`w-[22px] h-[22px] sm:w-[22px] sm:h-[22px] ${post.isFavorite ? 'fill-current' : ''} ${
                 heartBounceKey > 0 && post.isFavorite ? 'animate-heart-bounce' : ''
               }`}
+              strokeWidth={post.isFavorite ? 2 : 1.85}
             />
           </button>
+
+          {onSelect && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                onSelect(post);
+              }}
+              className="w-10 h-10 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-[transform,opacity] active:scale-90 hover:opacity-60"
+              style={{ color: 'var(--ios-label)' }}
+              title="Open full view & details"
+              aria-label="Open full view and details"
+            >
+              <Maximize2 className="w-[19px] h-[19px] sm:w-[19px] sm:h-[19px]" strokeWidth={1.85} />
+            </button>
+          )}
+
+          {safeExternalUrl && (
+            <button
+              type="button"
+              onClick={handleCopyLink}
+              className="w-10 h-10 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-[transform,opacity] active:scale-90 hover:opacity-60"
+              style={{ color: linkCopied ? 'var(--ios-blue)' : 'var(--ios-label)' }}
+              title={linkCopied ? 'Link copied' : 'Copy Instagram link'}
+              aria-label={linkCopied ? 'Link copied' : 'Copy Instagram link'}
+            >
+              {linkCopied ? (
+                <Check className="w-[19px] h-[19px]" strokeWidth={2.25} />
+              ) : (
+                <Share2 className="w-[19px] h-[19px]" strokeWidth={1.85} />
+              )}
+            </button>
+          )}
+
+          {safeExternalUrl && (
+            <a
+              href={safeExternalUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={e => e.stopPropagation()}
+              className="hidden sm:flex w-9 h-9 rounded-full items-center justify-center transition-[transform,opacity] active:scale-90 hover:opacity-60"
+              style={{ color: 'var(--ios-secondary-label)' }}
+              title="Open on Instagram"
+              aria-label="Open on Instagram"
+            >
+              <ExternalLink className="w-[17px] h-[17px]" strokeWidth={1.85} />
+            </a>
+          )}
         </div>
 
         {/* Centered Carousel Pagination Dots */}
@@ -680,9 +831,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             {slides.slice(0, 7).map((_, idx) => (
               <span
                 key={idx}
-                className={`h-1.5 rounded-full transition-all duration-300 ease-[cubic-bezier(0.34,1.32,0.64,1)] ${
-                  idx === activeSlide ? 'w-3.5' : 'w-1.5'
-                }`}
+                className="w-1.5 h-1.5 rounded-full transition-colors duration-200"
                 style={{
                   backgroundColor:
                     idx === activeSlide ? 'var(--ios-blue)' : 'var(--ios-separator-strong)',
@@ -700,8 +849,8 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
               setShowMoreMenu(false);
               setShowCollectionMenu(prev => !prev);
             }}
-            className="w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-[colors,transform] active:scale-90 hover:bg-[var(--ios-fill)]"
-            style={{ color: inCollection ? 'var(--ios-blue)' : 'var(--ios-label)' }}
+            className="w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-[transform,opacity] active:scale-90 hover:opacity-60"
+            style={{ color: 'var(--ios-label)' }}
             title="Save to collection"
             aria-label="Save to collection"
             aria-haspopup="dialog"
@@ -709,60 +858,73 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           >
             <Bookmark
               key={inCollection ? 'saved' : 'unsaved'}
-              className={`w-[21px] h-[21px] sm:w-[19px] sm:h-[19px] ${inCollection ? 'fill-current animate-check-pop' : ''}`}
+              className={`w-[22px] h-[22px] sm:w-[20px] sm:h-[20px] ${inCollection ? 'fill-current animate-check-pop' : ''}`}
+              strokeWidth={1.85}
             />
           </button>
 
-          {showCollectionMenu && (() => {
+          {(() => {
             const isMobileSheet = typeof window !== 'undefined' && window.innerWidth < 640;
             const node = (
-              <>
-                <div
-                  className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] sm:bg-transparent sm:backdrop-blur-none sm:z-20"
-                  onClick={e => {
-                    e.stopPropagation();
-                    setShowCollectionMenu(false);
-                  }}
-                />
-                <div
-                  className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] animate-sheet-in sm:animate-popover-in sm:origin-bottom-right sm:inset-auto sm:absolute sm:right-0 sm:bottom-full sm:mb-1.5 sm:w-52 sm:max-w-[calc(100vw-24px)] sm:rounded-2xl sm:p-0 sm:py-1.5 sm:z-30"
-                  style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-                  onClick={e => e.stopPropagation()}
-                >
-                  <div className="sm:hidden flex justify-center pt-1 pb-2">
-                    <div className="w-9 h-1 rounded-full" style={{ backgroundColor: 'var(--ios-separator-strong)' }} />
-                  </div>
-                  <div
-                    className="px-3.5 py-2 sm:py-1.5 text-xs sm:text-[11px] font-semibold border-b"
-                    style={{ color: 'var(--ios-tertiary-label)', borderColor: 'var(--ios-separator)' }}
-                  >
-                    Save to Collection
-                  </div>
-                  <div className="max-h-60 sm:max-h-48 overflow-y-auto divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
-                    {collections.length === 0 ? (
-                      <div className="px-3 py-4 text-xs text-center" style={{ color: 'var(--ios-tertiary-label)' }}>
-                        No collections yet
+              <AnimatePresence>
+                {showCollectionMenu && (
+                  <React.Fragment key="col-menu-wrap">
+                    <motion.div
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[2px] sm:bg-transparent sm:backdrop-blur-none sm:z-20"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setShowCollectionMenu(false);
+                      }}
+                    />
+                    <motion.div
+                      variants={isMobileSheet ? mobileSheetVariants : popoverUpVariants}
+                      initial="hidden"
+                      animate="visible"
+                      exit="exit"
+                      className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] sm:origin-bottom-right sm:inset-auto sm:absolute sm:right-0 sm:bottom-full sm:mb-1.5 sm:w-52 sm:max-w-[calc(100vw-24px)] sm:rounded-2xl sm:p-0 sm:py-1.5 sm:z-30"
+                      style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
+                      onClick={e => e.stopPropagation()}
+                    >
+                      <div className="sm:hidden flex justify-center pt-1 pb-2">
+                        <div className="w-9 h-1 rounded-full" style={{ backgroundColor: 'var(--ios-separator-strong)' }} />
                       </div>
-                    ) : (
-                      collections.map(col => {
-                        const inCol = post.collectionIds?.includes(col.id);
-                        return (
-                          <button
-                            key={col.id}
-                            type="button"
-                            onClick={() => toggleCollection(col.id)}
-                            className="w-full px-3.5 min-h-[48px] sm:min-h-[40px] py-2 text-left text-[14px] sm:text-xs hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2"
-                            style={{ color: 'var(--ios-label)', borderColor: 'var(--ios-separator)' }}
-                          >
-                            <span className="truncate font-medium">{col.name}</span>
-                            {inCol && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-blue)' }} />}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              </>
+                      <div
+                        className="px-3.5 py-2 sm:py-1.5 text-xs sm:text-[11px] font-semibold border-b"
+                        style={{ color: 'var(--ios-tertiary-label)', borderColor: 'var(--ios-separator)' }}
+                      >
+                        Save to Collection
+                      </div>
+                      <div className="max-h-60 sm:max-h-48 overflow-y-auto divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
+                        {collections.length === 0 ? (
+                          <div className="px-3 py-4 text-xs text-center" style={{ color: 'var(--ios-tertiary-label)' }}>
+                            No collections yet
+                          </div>
+                        ) : (
+                          collections.map(col => {
+                            const inCol = post.collectionIds?.includes(col.id);
+                            return (
+                              <button
+                                key={col.id}
+                                type="button"
+                                onClick={() => toggleCollection(col.id)}
+                                className="w-full px-3.5 min-h-[48px] sm:min-h-[40px] py-2 text-left text-[14px] sm:text-xs hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2 transition-colors"
+                                style={{ color: 'var(--ios-label)', borderColor: 'var(--ios-separator)' }}
+                              >
+                                <span className="truncate font-medium">{col.name}</span>
+                                {inCol && <Check className="w-4 h-4 shrink-0 animate-check-pop" style={{ color: 'var(--ios-blue)' }} />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </motion.div>
+                  </React.Fragment>
+                )}
+              </AnimatePresence>
             );
             return isMobileSheet && typeof document !== 'undefined'
               ? createPortal(node, document.body)
@@ -771,9 +933,9 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         </div>
       </div>
 
-      {/* Clean Instagram Caption (Creator Name + Caption Only) */}
-      <div className="px-3.5 pb-3.5 space-y-1">
-        <p className="text-[13.5px] leading-[1.45]" style={{ color: 'var(--ios-label)' }}>
+      {/* Clean Instagram Caption (Creator Name + Caption + Optional Note Preview) */}
+      <div className="px-3 pb-3 space-y-1">
+        <p className="text-[13.5px] leading-[1.42]" style={{ color: 'var(--ios-label)' }}>
           <button
             type="button"
             onClick={e => {
@@ -790,7 +952,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             {creatorHandle}
           </button>
           <span
-            className={effectiveExpanded ? 'whitespace-pre-wrap' : 'line-clamp-3'}
+            className={effectiveExpanded ? 'whitespace-pre-wrap' : 'line-clamp-2'}
             style={{ color: 'var(--ios-label)' }}
           >
             <HighlightedText
@@ -808,10 +970,25 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
               e.stopPropagation();
               setCaptionExpanded(prev => !prev);
             }}
-            className="text-xs font-medium py-1.5 -my-1 pr-3"
+            className="text-xs font-medium py-0.5 pr-3"
             style={{ color: 'var(--ios-tertiary-label)' }}
           >
             {captionExpanded ? 'less' : 'more'}
+          </button>
+        )}
+
+        {post.notes && post.notes.trim() && (
+          <button
+            type="button"
+            onClick={e => {
+              e.stopPropagation();
+              onSelect?.(post);
+            }}
+            className="flex items-center gap-1.5 text-[12px] text-left truncate max-w-full hover:underline pt-0.5"
+            style={{ color: 'var(--ios-secondary-label)' }}
+          >
+            <StickyNote className="w-3 h-3 shrink-0 opacity-75" />
+            <span className="truncate">{post.notes.trim()}</span>
           </button>
         )}
       </div>

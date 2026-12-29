@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { FetchReasonCode, MediaJob, Post, StorageSettings } from '../../types';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { formatBytes } from '../../utils/instagram';
 import { getFriendlyMediaError, getFriendlyMediaStatusLabel } from '../../utils/mediaStatus';
+import { collapseVariants, popoverVariants } from '../../utils/motion';
 import { IosInsetGroup, IosListRow, IosSwitch } from '../../components/ios/IosInsetGroup';
 import { IosSegmentedControl } from '../../components/ios/IosSegmentedControl';
 import {
@@ -25,6 +27,8 @@ import {
   Activity,
   ExternalLink,
   Upload,
+  Instagram,
+  Puzzle,
 } from 'lucide-react';
 
 interface FetchHealthPayload {
@@ -58,6 +62,11 @@ interface MediaManagerViewProps {
   onUpdateSettings: (next: Partial<StorageSettings>) => void;
   posts?: Post[];
   onAttachManualMedia?: (postId: string, file: File) => Promise<void>;
+  igConnected?: boolean;
+  helperConnected?: boolean;
+  helperSyncActive?: boolean;
+  onStartHelperSync?: () => void;
+  onOpenInstagramLogin?: () => void;
 }
 
 function formatEta(seconds: number | null): string {
@@ -91,6 +100,11 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   onUpdateSettings,
   posts,
   onAttachManualMedia,
+  igConnected = false,
+  helperConnected = false,
+  helperSyncActive = false,
+  onStartHelperSync,
+  onOpenInstagramLogin,
 }) => {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
@@ -286,6 +300,18 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             <p className="text-xs tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
               {snapshot.isPaused
                 ? 'Paused'
+                : snapshot.backgroundStatus === 'recovering'
+                ? 'Recovering stalled jobs…'
+                : snapshot.backgroundStatus === 'enriching_avatars'
+                ? snapshot.activeAvatarUsername
+                  ? `Updating @${snapshot.activeAvatarUsername} avatar…`
+                  : 'Updating creator avatars…'
+                : snapshot.backgroundStatus === 'upgrading_partial'
+                ? 'Upgrading partial previews…'
+                : snapshot.backgroundStatus === 'refreshing_expiring'
+                ? 'Refreshing expiring links…'
+                : snapshot.backgroundStatus === 'background_tab'
+                ? `Fetching in background${snapshot.downloading > 0 ? ` (${snapshot.downloading})` : ''}`
                 : snapshot.downloading > 0
                 ? `Fetching ${snapshot.downloading} now`
                 : 'Idle'}
@@ -329,13 +355,18 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                 <MoreHorizontal className="w-4 h-4" />
               </button>
 
-              {showActionsMenu && (
-                <>
-                  <div className="fixed inset-0 z-20" onClick={() => setShowActionsMenu(false)} />
-                  <div
-                    className="ios-glass animate-popover-in absolute right-0 top-11 w-56 rounded-[16px] py-1.5 z-30"
-                    style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-                  >
+              <AnimatePresence>
+                {showActionsMenu && (
+                  <>
+                    <div className="fixed inset-0 z-20" onClick={() => setShowActionsMenu(false)} />
+                    <motion.div
+                      variants={popoverVariants}
+                      initial="hidden"
+                      animate="visible"
+                      exit="exit"
+                      className="ios-glass origin-top-right absolute right-0 top-11 w-56 rounded-[16px] py-1.5 z-30 will-change-transform"
+                      style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
+                    >
                     <div
                       className="px-3 py-1 text-[11px] font-semibold"
                       style={{ color: 'var(--ios-tertiary-label)' }}
@@ -528,9 +559,10 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       <XCircle className="w-3.5 h-3.5" />
                       <span>Skip queued</span>
                     </button>
-                  </div>
+                  </motion.div>
                 </>
-              )}
+                )}
+              </AnimatePresence>
             </div>
           </div>
         </div>
@@ -780,6 +812,28 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             />
           }
         />
+        <IosListRow
+          label="Background fetch & enrichment"
+          subtitle="Fetch creator avatars, upgrade partial previews, and refresh expiring links when idle"
+          trailing={
+            <IosSwitch
+              checked={settings.backgroundFetchEnabled ?? true}
+              onChange={next => onUpdateSettings({ backgroundFetchEnabled: next })}
+              ariaLabel="Background fetch & enrichment"
+            />
+          }
+        />
+        <IosListRow
+          label="Keep screen awake while downloading"
+          subtitle="Prevent sleep during large active queues on mobile"
+          trailing={
+            <IosSwitch
+              checked={Boolean(settings.keepAwakeWhileFetching)}
+              onChange={next => onUpdateSettings({ keepAwakeWhileFetching: next })}
+              ariaLabel="Keep screen awake while downloading"
+            />
+          }
+        />
       </IosInsetGroup>
 
       {/* Itemized Queue List with Expandable Diagnostics */}
@@ -809,17 +863,45 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           >
             <span style={{ color: 'var(--ios-secondary-label)' }}>
               {statusFilter === 'needs_instagram'
-                ? 'Private, age-restricted, login-gated, embed-blocked, or web-unavailable posts. Open in Instagram to view or attach a local cover image/video directly.'
+                ? helperConnected
+                  ? 'Browser Helper is connected. Sync these posts straight from your own logged-in browser — no password needed.'
+                  : igConnected
+                  ? 'Signed in to Instagram. Re-check to retry age-restricted and login-only posts, or attach a local cover image/video directly.'
+                  : 'Use the Browser Helper extension to unlock age-restricted and login-only posts from your own browser — zero checkpoints.'
                 : 'Some public posts may have been temporarily blocked or embed-restricted. Re-check bypasses cached results.'}
             </span>
-            <button
-              type="button"
-              onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
-              className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap self-start sm:self-auto flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Re-check all</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+              {statusFilter === 'needs_instagram' && helperConnected && onStartHelperSync ? (
+                <button
+                  type="button"
+                  disabled={helperSyncActive}
+                  onClick={onStartHelperSync}
+                  className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Puzzle className="w-3.5 h-3.5" />
+                  <span>{helperSyncActive ? 'Syncing…' : 'Sync with Helper'}</span>
+                </button>
+              ) : (
+                statusFilter === 'needs_instagram' && !igConnected && onOpenInstagramLogin && (
+                  <button
+                    type="button"
+                    onClick={onOpenInstagramLogin}
+                    className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
+                  >
+                    <Instagram className="w-3.5 h-3.5" />
+                    <span>Unlock posts</span>
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
+                className="ios-btn-secondary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Re-check all</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -829,7 +911,8 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           </div>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
-            {filteredJobs.map((job, idx) => {
+            <AnimatePresence initial={false}>
+            {filteredJobs.map(job => {
               const isExpanded = expandedJobId === job.postId;
               const diag = job.diagnostic;
               const statusColor =
@@ -844,10 +927,14 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                   : 'var(--ios-secondary-label)';
 
               return (
-                <div
+                <motion.div
                   key={job.postId}
-                  className="py-2.5 first:pt-1 last:pb-1 text-xs animate-stagger-item"
-                  style={{ ['--stagger-i' as string]: Math.min(idx, 10) }}
+                  layout="position"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, height: 0, overflow: 'hidden' }}
+                  transition={{ duration: 0.2 }}
+                  className="py-2.5 first:pt-1 last:pb-1 text-xs"
                 >
                   <button
                     type="button"
@@ -887,7 +974,15 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     </div>
                   </button>
 
+                  <AnimatePresence initial={false}>
                   {isExpanded && (
+                    <motion.div
+                      variants={collapseVariants}
+                      initial="hidden"
+                      animate="visible"
+                      exit="exit"
+                      className="overflow-hidden"
+                    >
                     <div
                       className="mt-2 rounded-[10px] p-3 text-[11px] font-mono grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5"
                       style={{
@@ -959,10 +1054,13 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                         )}
                       </div>
                     </div>
+                    </motion.div>
                   )}
-                </div>
+                  </AnimatePresence>
+                </motion.div>
               );
             })}
+            </AnimatePresence>
           </div>
         )}
       </section>

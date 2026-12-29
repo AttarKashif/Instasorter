@@ -29,7 +29,7 @@ interface VirtualizedBookmarkFeedProps {
   onTagClick?: (tag: string) => void;
   selectionMode?: boolean;
   selectedIds?: Set<string>;
-  onToggleSelect?: (id: string) => void;
+  onToggleSelect?: (id: string, shiftKey?: boolean) => void;
   onMarqueeSelect?: (ids: string[]) => void;
   inspectedPostId?: string | null;
 }
@@ -256,19 +256,19 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
   };
 
   const feedBody = (
-    <div className="relative space-y-5">
+    <div className="relative space-y-3 sm:space-y-4">
       {layoutMode === 'grid' && (
         <div
           ref={gridContainerRef}
           onMouseDown={startMarquee}
           className={
             gridStyle === 'masonry'
-              ? 'w-full'
-              : 'grid gap-1.5 sm:gap-2.5 lg:gap-3'
+              ? 'w-full px-1 sm:px-0'
+              : 'grid gap-[2px] sm:gap-1 px-0'
           }
           style={
             gridStyle === 'masonry'
-              ? { columnCount: activeCols, columnGap: '10px' }
+              ? { columnCount: activeCols, columnGap: '8px' }
               : { gridTemplateColumns: `repeat(${activeCols}, minmax(0, 1fr))` }
           }
         >
@@ -276,7 +276,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
             <div
               key={post.id}
               className={`contain-card animate-stagger-item ${
-                gridStyle === 'masonry' ? 'break-inside-avoid mb-2.5' : ''
+                gridStyle === 'masonry' ? 'break-inside-avoid mb-2' : ''
               }`}
               style={{ ['--stagger-i' as string]: Math.min(idx, 8) }}
             >
@@ -299,7 +299,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
       )}
 
       {layoutMode === 'feed' && (
-        <div className="max-w-[540px] mx-auto space-y-4 sm:space-y-5">
+        <div className="w-full max-w-[600px] mx-auto space-y-0 sm:space-y-5">
           {visibleSlice.map((post, idx) => (
             <div
               key={post.id}
@@ -330,7 +330,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
 
       {layoutMode === 'list' && (
         <div
-          className="ios-card rounded-[16px] overflow-hidden divide-y"
+          className="ios-card rounded-none sm:rounded-[8px] border-x-0 sm:border-x overflow-hidden divide-y"
           style={{ borderColor: 'var(--ios-separator)' }}
         >
           {visibleSlice.map((post, idx) => (
@@ -429,11 +429,11 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
       )}
 
       {endIdx < posts.length && (
-        <div ref={loadMoreRef} className="flex justify-center pt-1">
+        <div ref={loadMoreRef} className="flex justify-center pt-1 px-3 sm:px-0">
           <button
             type="button"
             onClick={() => setExtraLoaded(prev => prev + pageSize)}
-            className="ios-btn-secondary px-5 py-2.5 rounded-full text-xs font-semibold tabular-nums"
+            className="ios-btn-secondary px-5 py-2.5 rounded-[8px] text-xs font-semibold tabular-nums"
           >
             Show more ({(posts.length - endIdx).toLocaleString()} remaining)
           </button>
@@ -442,7 +442,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
 
       {totalPages > 1 && (
         <div
-          className="ios-glass flex flex-col sm:flex-row items-center justify-between gap-3 rounded-[16px] px-4 py-3 text-xs"
+          className="ios-card flex flex-col sm:flex-row items-center justify-between gap-3 rounded-none sm:rounded-[8px] border-x-0 sm:border-x px-4 py-3 text-xs"
           style={{ color: 'var(--ios-secondary-label)' }}
         >
           <div className="tabular-nums">
@@ -466,7 +466,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
               type="button"
               onClick={() => goToPage(Math.max(1, safePage - 1))}
               disabled={safePage <= 1}
-              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[12px] sm:rounded-[10px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
+              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[8px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
             >
               <ChevronLeft className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span>Prev</span>
@@ -505,7 +505,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
               type="button"
               onClick={() => goToPage(Math.min(totalPages, safePage + 1))}
               disabled={safePage >= totalPages}
-              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[12px] sm:rounded-[10px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
+              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[8px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
             >
               <span>Next</span>
               <ChevronRight className="w-4 h-4 sm:w-3.5 sm:h-3.5" />

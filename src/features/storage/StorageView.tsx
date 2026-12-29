@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { LayoutMode, Post, StorageSettings, StorageStats } from '../../types';
+import { EASE_SMOOTH, SPRING_SNAPPY } from '../../utils/motion';
 import { localDb } from '../../storage/indexedDbStore';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { formatBytes } from '../../utils/instagram';
@@ -56,6 +58,11 @@ interface StorageViewProps {
   onOpenDiffModal?: (preview: BackupRestorePreview, sourceLabel: string) => void;
   driveSyncNode?: React.ReactNode;
   instagramAccountNode?: React.ReactNode;
+  igConnected?: boolean;
+  helperConnected?: boolean;
+  helperSyncActive?: boolean;
+  onStartHelperSync?: () => void;
+  onOpenInstagramLogin?: () => void;
   onOpenAutoRules?: () => void;
   autoRulesCount?: number;
   safetySnapshotMeta?: {
@@ -102,6 +109,11 @@ export const StorageView: React.FC<StorageViewProps> = ({
   onOpenDiffModal,
   driveSyncNode,
   instagramAccountNode,
+  igConnected,
+  helperConnected,
+  helperSyncActive,
+  onStartHelperSync,
+  onOpenInstagramLogin,
   onOpenAutoRules,
   autoRulesCount = 0,
   safetySnapshotMeta = null,
@@ -245,23 +257,28 @@ export const StorageView: React.FC<StorageViewProps> = ({
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                onClick={() => setActiveTab(item.id)}
-                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[11px] text-[13.5px] text-left transition-all duration-200 hover:translate-x-[2px] active:scale-[0.97]"
-                style={{
-                  backgroundColor: active ? 'var(--ios-fill)' : 'transparent',
-                  color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
-                  fontWeight: active ? 600 : 500,
-                }}
-              >
-                <Icon
-                  className="w-4 h-4 shrink-0"
-                />
-                <span className="truncate">{item.label}</span>
-              </button>
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setActiveTab(item.id)}
+                  className="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[11px] text-[13.5px] text-left transition-colors duration-200 hover:translate-x-[2px] active:scale-[0.97]"
+                  style={{
+                    color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
+                    fontWeight: active ? 600 : 500,
+                  }}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="settings-nav-active"
+                      transition={SPRING_SNAPPY}
+                      className="absolute inset-0 rounded-[11px] pointer-events-none"
+                      style={{ backgroundColor: 'var(--ios-fill)' }}
+                    />
+                  )}
+                  <Icon className="relative z-10 w-4 h-4 shrink-0" />
+                  <span className="relative z-10 truncate">{item.label}</span>
+                </button>
             );
           })}
         </nav>
@@ -288,9 +305,18 @@ export const StorageView: React.FC<StorageViewProps> = ({
             </div>
           )}
 
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+              className="space-y-5"
+            >
           {/* Tab 1: General */}
           {activeTab === 'general' && (
-            <div key="tab-general" className="space-y-5 animate-view-enter">
+            <div className="space-y-5">
               <IosInsetGroup title="Appearance">
                 <IosListRow
                   label="Theme"
@@ -381,14 +407,20 @@ export const StorageView: React.FC<StorageViewProps> = ({
                             aria-label={swatch.label}
                             title={swatch.label}
                             onClick={() => onUpdateSettings({ accentColor: swatch.id })}
-                            className={`w-6 h-6 rounded-full transition-transform ${
-                              selected ? 'scale-110 ring-2 ring-offset-2 ring-offset-[var(--ios-surface-solid)]' : 'opacity-75 hover:opacity-100'
+                            className={`relative w-6 h-6 rounded-full flex items-center justify-center transition-transform active:scale-90 ${
+                              selected ? 'scale-105' : 'opacity-80 hover:opacity-100'
                             }`}
-                            style={{
-                              backgroundColor: swatch.hex,
-                              ['--tw-ring-color' as string]: swatch.hex,
-                            }}
-                          />
+                            style={{ backgroundColor: swatch.hex }}
+                          >
+                            {selected && (
+                              <motion.span
+                                layoutId="settings-accent-ring"
+                                transition={SPRING_SNAPPY}
+                                className="absolute -inset-[3px] rounded-full pointer-events-none"
+                                style={{ border: `2px solid ${swatch.hex}` }}
+                              />
+                            )}
+                          </button>
                         );
                       })}
                     </div>
@@ -534,7 +566,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
 
           {/* Tab 2: Import (unified inside Settings hub) */}
           {activeTab === 'import' && importViewNode && (
-            <div key="tab-import" className="space-y-4 animate-view-enter">{importViewNode}</div>
+            <div className="space-y-4">{importViewNode}</div>
           )}
 
           {/* Tab 3: Downloads & Queue */}
@@ -545,12 +577,17 @@ export const StorageView: React.FC<StorageViewProps> = ({
               onUpdateSettings={onUpdateSettings}
               posts={posts}
               onAttachManualMedia={onAttachManualMedia}
+              igConnected={igConnected}
+              helperConnected={helperConnected}
+              helperSyncActive={helperSyncActive}
+              onStartHelperSync={onStartHelperSync}
+              onOpenInstagramLogin={onOpenInstagramLogin}
             />
           )}
 
           {/* Tab 4: Storage & Backup */}
           {activeTab === 'storage' && (
-            <div key="tab-storage" className="space-y-5 animate-view-enter">
+            <div className="space-y-5">
               <IosInsetGroup title="Device Storage">
                 <div className="px-4 py-4 space-y-3" style={{ borderColor: 'var(--ios-separator)' }}>
                   <div className="flex items-baseline justify-between gap-3">
@@ -1058,6 +1095,8 @@ export const StorageView: React.FC<StorageViewProps> = ({
               </IosInsetGroup>
             </div>
           )}
+            </motion.div>
+          </AnimatePresence>
         </div>
       </div>
     </div>

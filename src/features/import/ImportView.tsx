@@ -1,8 +1,11 @@
 import React, { useState, useRef } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { ImportJob, ImportHistoryEntry, Post, Collection, MediaJob } from '../../types';
 import { bulkImporter, ImportProgressSnapshot } from '../../import/bulkImporter';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { localDb } from '../../storage/indexedDbStore';
+import { EASE_SMOOTH, SPRING_BOUNCE, SPRING_SNAPPY } from '../../utils/motion';
+import { AnimatedNumber } from '../../components/ui/AnimatedNumber';
 import {
   canonicalizeInstagramUrl,
   extractHashtags,
@@ -459,10 +462,22 @@ export const ImportView: React.FC<ImportViewProps> = ({
         </div>
       )}
 
+      <AnimatePresence mode="wait" initial={false}>
+      <motion.div
+        key={activeTab}
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: -4 }}
+        transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+      >
       {/* Tab 1: Upload Export */}
       {activeTab === 'upload' && (
         <section className="space-y-4">
-          <div
+          <motion.div
+            animate={{
+              scale: isDragging ? 1.015 : 1,
+            }}
+            transition={SPRING_SNAPPY}
             onDragOver={e => {
               e.preventDefault();
               setIsDragging(true);
@@ -492,7 +507,13 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 e.target.value = '';
               }}
             />
-            <UploadCloud className="w-8 h-8 mx-auto mb-3" style={{ color: 'var(--ios-blue)' }} />
+            <motion.div
+              animate={{ y: isDragging ? -6 : 0, scale: isDragging ? 1.08 : 1 }}
+              transition={SPRING_SNAPPY}
+              className="inline-block mb-3"
+            >
+              <UploadCloud className="w-8 h-8 mx-auto" style={{ color: 'var(--ios-blue)' }} />
+            </motion.div>
             <h2 className="ios-display text-[17px] font-bold" style={{ color: 'var(--ios-label)' }}>
               Drop your Instagram export
             </h2>
@@ -503,7 +524,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
               <FileArchive className="w-4 h-4" />
               <span>Choose File</span>
             </div>
-          </div>
+          </motion.div>
 
           <p className="px-1 text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
             Instagram Settings · Download your information · Select Saved (JSON)
@@ -518,7 +539,14 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 <div>
                   <div className="flex items-center gap-2">
                     {importProgress.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--ios-green)' }} />
+                      <motion.span
+                        initial={{ scale: 0.4, opacity: 0 }}
+                        animate={{ scale: 1, opacity: 1 }}
+                        transition={SPRING_BOUNCE}
+                        className="inline-flex"
+                      >
+                        <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--ios-green)' }} />
+                      </motion.span>
                     ) : importProgress.status === 'failed' || importProgress.status === 'cancelled' ? (
                       <XCircle className="w-4 h-4" style={{ color: 'var(--ios-red)' }} />
                     ) : null}
@@ -584,7 +612,11 @@ export const ImportView: React.FC<ImportViewProps> = ({
                     Bookmarks imported
                   </span>
                   <span className="font-mono tabular-nums font-semibold" style={{ color: 'var(--ios-blue)' }}>
-                    {importProgress.percentComplete}%
+                    <AnimatedNumber
+                      value={importProgress.percentComplete}
+                      formatter={v => `${Math.round(v)}%`}
+                      durationMs={260}
+                    />
                     {importProgress.etaSeconds !== null ? ` · ~${importProgress.etaSeconds}s left` : ''}
                   </span>
                 </div>
@@ -822,6 +854,8 @@ export const ImportView: React.FC<ImportViewProps> = ({
           </section>
         </div>
       )}
+      </motion.div>
+      </AnimatePresence>
     </div>
   );
 };

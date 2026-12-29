@@ -44,6 +44,8 @@ export const DEFAULT_STORAGE_SETTINGS: StorageSettings = {
   inspectorWidthPx: 360,
   videoVolume: 0.8,
   hoverVideoPreview: true,
+  backgroundFetchEnabled: true,
+  keepAwakeWhileFetching: false,
 };
 
 interface StoredMediaRow {
@@ -716,6 +718,7 @@ export class LocalDatabaseStore {
     const orphanedBlobKeys: string[] = [];
     let orphanedBytes = 0;
     for (const [key, meta] of index.entries()) {
+      if (key.startsWith('avatar__')) continue;
       const baseId = key.split('__')[0];
       if (!postIds.has(baseId)) {
         orphanedBlobKeys.push(key);
@@ -923,7 +926,7 @@ export class LocalDatabaseStore {
 
     // Evict oldest unpinned VIDEO blobs first to preserve lightweight thumbnails, then oldest images.
     const evictable = allRows
-      .filter(r => !r.pinned && r.postId !== skipPostId)
+      .filter(r => !r.pinned && !r.postId.startsWith('avatar__') && r.postId !== skipPostId)
       .sort((a, b) => {
         const aIsVid = a.mediaKind === 'video' ? 0 : 1;
         const bIsVid = b.mediaKind === 'video' ? 0 : 1;
@@ -1105,6 +1108,50 @@ export class LocalDatabaseStore {
   public async saveCreatorProfiles(profiles: Record<string, CreatorMeta>): Promise<void> {
     const db = await this.getDb();
     await db.put('app_settings', { key: 'creator_profiles', value: profiles });
+  }
+
+  public async saveCreatorAvatarMeta(username: string, avatarUrl: string): Promise<CreatorMeta> {
+    const key = username.trim().replace(/^@/, '').toLowerCase();
+    const profiles = await this.getCreatorProfiles();
+    const existing = profiles[key];
+    const now = Date.now();
+    const updated: CreatorMeta = {
+      ...(existing || { username: key }),
+      username: existing?.username || key,
+      avatarUrl,
+      avatarUpdatedAt: now,
+      updatedAt: now,
+    };
+    profiles[key] = updated;
+    await this.saveCreatorProfiles(profiles);
+    return updated;
+  }
+
+  public async getCreatorAvatarBlobUrl(username: string): Promise<string | null> {
+    const key = username.trim().replace(/^@/, '').toLowerCase();
+    if (!key) return null;
+    return this.getMediaObjectUrl(`avatar__${key}`);
+  }
+
+  public async saveCreatorAvatarBlob(
+    username: string,
+    blob: Blob,
+    mimeType?: string
+  ): Promise<boolean> {
+    const key = username.trim().replace(/^@/, '').toLowerCase();
+    if (!key || !blob || blob.size === 0) return false;
+    const now = Date.now();
+    await this.putMediaBlob({
+      postId: `avatar__${key}`,
+      blob,
+      mimeType: mimeType || blob.type || 'image/jpeg',
+      mediaKind: 'image',
+      byteSize: blob.size,
+      lastAccessedAt: now,
+      createdAt: now,
+      pinned: true,
+    });
+    return true;
   }
 
   public async getSettingFlag(key: string): Promise<boolean> {

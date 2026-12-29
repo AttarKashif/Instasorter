@@ -21,6 +21,7 @@ import {
   applyAutoRulesToLibrary,
 } from '../src/utils/autoRules';
 import { findDuplicatePosts } from '../src/utils/libraryTools';
+import { evaluateSmartCollection, describeSmartRules } from '../src/utils/smartCollections';
 import type { AutoTagRule } from '../src/types';
 import {
   isSafeHttpUrl,
@@ -40,6 +41,9 @@ import {
   extractIgCacheKey,
   getMediaDedupeKey,
   isCroppedInstagramUrl,
+  estimateInstagramUrlResolution,
+  isLikelyAvatarOrMicroThumb,
+  scoreInstagramImageCandidate,
   extractInstagramUrlsFromText,
   inspectMediaMagicBytes,
   isLoginOrChallengePath,
@@ -60,6 +64,7 @@ import {
   isPolarisShellHtml,
   isEmbedBrokenHtml,
   isPlaceholderMediaUrl,
+  isLikelyVideoUrl,
   parseGeoblockPayload,
   parseOEmbedPayload,
   mergePostPayloads,
@@ -2864,6 +2869,561 @@ describe('InstaSorter Architecture & Scale Validation', () => {
     assert.ok(!html.includes('<script>alert(1)</script>'));
     assert.ok(html.includes('window.location.origin'));
   });
+
+  it('recognizes newer Reel progressive CDN paths and upgrades thumbnail-only video payloads during merge', () => {
+    const progressiveReelUrl =
+      'https://scontent.cdninstagram.com/o1/v/t2/f2/m367/AQP12345_video.mp4?_nc_cat=101';
+    const progressiveNoExtUrl =
+      'https://scontent.cdninstagram.com/o1/v/t2/f2/m367/AQP12345_reel?efg=abc';
+    const mimeQueryUrl =
+      'https://scontent.cdninstagram.com/v/t50.2886-16/stream?mime_type=video%2Fmp4';
+    const posterUrl = 'https://scontent.cdninstagram.com/v/t51.2885-15/cover.jpg';
+
+    assert.equal(isLikelyVideoUrl(progressiveReelUrl), true);
+    assert.equal(isLikelyVideoUrl(progressiveNoExtUrl), true);
+    assert.equal(isLikelyVideoUrl(mimeQueryUrl), true);
+    assert.equal(isLikelyVideoUrl(posterUrl), false);
+
+    assert.equal(isVideoMediaUrl(progressiveReelUrl), true);
+    assert.equal(isVideoMediaUrl(progressiveNoExtUrl), true);
+    assert.equal(isVideoMediaUrl(mimeQueryUrl), true);
+    assert.equal(isVideoMediaUrl(posterUrl), false);
+
+    const merged = mergePostPayloads(
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'REEL_UPG',
+        canonicalUrl: 'https://www.instagram.com/reel/REEL_UPG/',
+        mediaType: 'video',
+        thumbnailUrl: posterUrl,
+        mediaUrl: posterUrl,
+        sourceStrategy: 'oembed',
+      },
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'REEL_UPG',
+        canonicalUrl: 'https://www.instagram.com/reel/REEL_UPG/',
+        mediaType: 'video',
+        thumbnailUrl: posterUrl,
+        mediaUrl: progressiveNoExtUrl,
+        sourceStrategy: 'graphql',
+      }
+    );
+
+    assert.equal(merged.mediaType, 'video');
+    assert.equal(merged.mediaUrl, progressiveNoExtUrl);
+    assert.equal(merged.thumbnailUrl, posterUrl);
+    assert.equal(merged.sourceStrategy, 'graphql');
+  });
+
+  it('extracts Reel video URLs from video <source>, playable_url_quality_hd, and video_resources in embed HTML', () => {
+    const sourceHtml = `
+      <html><body>
+        <video poster="https://scontent.cdninstagram.com/v/t51.2885-15/poster.jpg">
+          <source src="https://scontent.cdninstagram.com/o1/v/t2/f2/m367/reel_source.mp4" type="video/mp4" />
+        </video>
+      </body></html>
+    `;
+    const fromSource = parseEmbedHtml(
+      sourceHtml,
+      'SRC_REEL',
+      'https://www.instagram.com/reel/SRC_REEL/',
+      true
+    );
+    assert.equal(fromSource?.mediaType, 'video');
+    assert.equal(
+      fromSource?.mediaUrl,
+      'https://scontent.cdninstagram.com/o1/v/t2/f2/m367/reel_source.mp4'
+    );
+    assert.equal(
+      fromSource?.thumbnailUrl,
+      'https://scontent.cdninstagram.com/v/t51.2885-15/poster.jpg'
+    );
+
+    const playableHtml = `
+      <html><body>
+        <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/t51.2885-15/cover2.jpg" />
+        <script>
+          {"playable_url_quality_hd":"https:\\/\\/scontent.cdninstagram.com\\/v\\/t50.2886-16\\/hd_reel.mp4?bytestart=0"}
+        </script>
+      </body></html>
+    `;
+    const fromPlayable = parseEmbedHtml(
+      playableHtml,
+      'HD_REEL',
+      'https://www.instagram.com/reel/HD_REEL/',
+      true
+    );
+    assert.equal(fromPlayable?.mediaType, 'video');
+    assert.equal(
+      fromPlayable?.mediaUrl,
+      'https://scontent.cdninstagram.com/v/t50.2886-16/hd_reel.mp4?bytestart=0'
+    );
+
+    const ogVideoHtml = `
+      <html><head>
+        <meta property="og:video:secure_url" content="https://scontent.cdninstagram.com/v/t50.2886-16/og_reel.mp4" />
+      </head><body>
+        <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/t51.2885-15/cover3.jpg" />
+      </body></html>
+    `;
+    const fromOg = parseEmbedHtml(
+      ogVideoHtml,
+      'OG_REEL',
+      'https://www.instagram.com/reel/OG_REEL/',
+      true
+    );
+    assert.equal(fromOg?.mediaType, 'video');
+    assert.equal(
+      fromOg?.mediaUrl,
+      'https://scontent.cdninstagram.com/v/t50.2886-16/og_reel.mp4'
+    );
+
+    const resourcesHtml = `
+      <html><body>
+        <script>
+          window.__additionalDataLoaded('/reel/RES_REEL/', {
+            "graphql": {
+              "shortcode_media": {
+                "is_video": true,
+                "display_url": "https://scontent.cdninstagram.com/v/t51.2885-15/cover4.jpg",
+                "video_resources": [
+                  {"src": "https://scontent.cdninstagram.com/v/t50.2886-16/sd_res.mp4", "config_width": 480, "config_height": 854},
+                  {"src": "https://scontent.cdninstagram.com/v/t50.2886-16/hd_res.mp4", "config_width": 1080, "config_height": 1920}
+                ]
+              }
+            }
+          });
+        </script>
+      </body></html>
+    `;
+    const fromResources = parseEmbedHtml(
+      resourcesHtml,
+      'RES_REEL',
+      'https://www.instagram.com/reel/RES_REEL/',
+      true
+    );
+    assert.equal(fromResources?.mediaType, 'video');
+    assert.equal(
+      fromResources?.mediaUrl,
+      'https://scontent.cdninstagram.com/v/t50.2886-16/hd_res.mp4'
+    );
+  });
+
+  it('extracts xig_polaris_media video_versions MP4s, decodes \\u0025 escapes, and expires stale thumbnail-only Reel cache entries', () => {
+    const polarisHtml = `
+      <html><body>
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51.2885-15/og_cover.jpg" />
+        <script type="application/json" data-sjs>
+          {"require":[["ScheduledServerJS","handle",null,[{"__bbox":{"require":[["RelayPrefetchedStreamCache","next",[],["key",{"__bbox":{"result":{"data":{"xig_polaris_media":{"if_not_gated_logged_out":{"code":"POL_REEL","is_video":true,"original_width":720,"original_height":1280,"user":{"username":"reel_creator","full_name":"Reel Creator"},"caption":{"text":"Hello reel"},"image_versions2":{"candidates":[{"url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/t51.2885-15\\/hi_cover.jpg","width":720,"height":1280}]},"video_versions":[{"type":101,"url":"https:\\/\\/scontent-sin11-1.cdninstagram.com\\/o1\\/v\\/t2\\/f2\\/m367\\/AQP_reel.mp4?efg=abc\\u00253D\\u00253D&_nc_cat=103","width":720,"height":1280}]}}}}}}]]}}]]]}
+        </script>
+      </body></html>
+    `;
+    const parsed = parseEmbedHtml(
+      polarisHtml,
+      'POL_REEL',
+      'https://www.instagram.com/reel/POL_REEL/',
+      true
+    );
+    assert.equal(parsed?.mediaType, 'video');
+    assert.equal(
+      parsed?.mediaUrl,
+      'https://scontent-sin11-1.cdninstagram.com/o1/v/t2/f2/m367/AQP_reel.mp4?efg=abc%3D%3D&_nc_cat=103'
+    );
+    assert.equal(
+      parsed?.thumbnailUrl,
+      'https://scontent.cdninstagram.com/v/t51.2885-15/hi_cover.jpg'
+    );
+    assert.equal(parsed?.authorName, 'reel_creator');
+    assert.equal(parsed?.caption, 'Hello reel');
+
+    assert.equal(
+      decodeBasicHtmlEntities('https://cdn.example/a.mp4?efg=xyz\\u00253D\\u00253D\\u0026b=1'),
+      'https://cdn.example/a.mp4?efg=xyz%3D%3D&b=1'
+    );
+
+    clearPostMetadataCache();
+    setCachedPost('https://www.instagram.com/reel/THUMBONLY/', {
+      success: true,
+      statusType: 'ok',
+      shortcode: 'THUMBONLY',
+      canonicalUrl: 'https://www.instagram.com/reel/THUMBONLY/',
+      mediaType: 'video',
+      thumbnailUrl: 'https://scontent.cdninstagram.com/v/t51/poster.jpg',
+      mediaUrl: 'https://scontent.cdninstagram.com/v/t51/poster.jpg',
+    });
+    // Cached briefly (~45s negative TTL) so thumbnail-only Reels quickly re-probe for real MP4s
+    const hit = getCachedPost('https://www.instagram.com/reel/THUMBONLY/', 'THUMBONLY');
+    assert.equal(hit?.mediaType, 'video');
+    clearPostMetadataCache();
+  });
+
+  it('supports enhanced sort modes, tag/slide filters, search operators, and smart collection evaluation', () => {
+    const base = {
+      mediaRefs: [],
+      collectionIds: [],
+      bookmarkStatus: 'imported' as const,
+      mediaStatus: 'cached' as const,
+      lastAccessedAt: 1000,
+    };
+    const posts: Post[] = [
+      {
+        ...base,
+        id: 'p1',
+        instagramPostId: 'p1',
+        canonicalUrl: 'https://www.instagram.com/p/p1/',
+        postUrl: 'https://www.instagram.com/p/p1/',
+        shortcode: 'p1',
+        mediaType: 'image',
+        creatorUsername: 'zoe',
+        caption: 'Short',
+        tags: ['design'],
+        importedAt: 1000,
+        createdAt: 1000,
+        originalTimestamp: 1000,
+        mediaSizeBytes: 500,
+      },
+      {
+        ...base,
+        id: 'p2',
+        instagramPostId: 'p2',
+        canonicalUrl: 'https://www.instagram.com/p/p2/',
+        postUrl: 'https://www.instagram.com/p/p2/',
+        shortcode: 'p2',
+        mediaType: 'carousel',
+        creatorUsername: 'anna',
+        caption: 'A much longer detailed breakdown caption here',
+        tags: [],
+        additionalSlides: [
+          { url: 'https://cdn.example/1.jpg', type: 'image' },
+          { url: 'https://cdn.example/2.jpg', type: 'image' },
+          { url: 'https://cdn.example/3.jpg', type: 'image' },
+        ],
+        importedAt: 3000,
+        createdAt: 3000,
+        originalTimestamp: 2000,
+        mediaSizeBytes: 2500,
+      },
+      {
+        ...base,
+        id: 'p3',
+        instagramPostId: 'p3',
+        canonicalUrl: 'https://www.instagram.com/reel/p3/',
+        postUrl: 'https://www.instagram.com/reel/p3/',
+        shortcode: 'p3',
+        mediaType: 'video',
+        isReel: true,
+        creatorUsername: 'mike',
+        caption: 'Medium length caption',
+        tags: ['motion', 'ui'],
+        videoDurationSec: 95,
+        importedAt: 2000,
+        createdAt: 2000,
+        originalTimestamp: 3000,
+        mediaSizeBytes: 9000,
+      },
+    ];
+
+    const idx = new BookmarkSearchIndex();
+    idx.rebuild(posts, []);
+    const baseFilters = {
+      query: '',
+      mediaType: 'all' as const,
+      collectionId: 'all',
+      author: 'all',
+      tag: 'all',
+      favoritesOnly: false,
+      offlineOnly: false,
+      mediaStatus: 'all' as const,
+    };
+
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'oldest_added' }).map(p => p.id),
+      ['p1', 'p3', 'p2']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'author' }).map(p => p.id),
+      ['p2', 'p3', 'p1']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'author_desc' }).map(p => p.id),
+      ['p1', 'p3', 'p2']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'most_slides' }).map(p => p.id),
+      ['p2', 'p3', 'p1']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'longest_video' }).map(p => p.id),
+      ['p3', 'p2', 'p1']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'media_size' }).map(p => p.id),
+      ['p3', 'p2', 'p1']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, sortBy: 'caption_length' }).map(p => p.id),
+      ['p2', 'p3', 'p1']
+    );
+
+    // Filter checks
+    assert.deepEqual(
+      idx.query({ ...baseFilters, hasTagsOnly: true, sortBy: 'recently_added' }).map(p => p.id),
+      ['p3', 'p1']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, untaggedOnly: true, sortBy: 'recently_added' }).map(p => p.id),
+      ['p2']
+    );
+    assert.deepEqual(
+      idx.query({ ...baseFilters, minSlides: 3, sortBy: 'recently_added' }).map(p => p.id),
+      ['p2']
+    );
+
+    // Operator parsing
+    const ops = parseSearchQueryOperators('is:untagged slides:3');
+    assert.equal(ops.untaggedOnly, true);
+    assert.equal(ops.minSlides, 3);
+    const opsTags = parseSearchQueryOperators('has:tags');
+    assert.equal(opsTags.hasTagsOnly, true);
+    assert.deepEqual(
+      idx.query({ ...baseFilters, query: 'is:untagged slides:2', sortBy: 'recently_added' }).map(p => p.id),
+      ['p2']
+    );
+
+    // Smart collection rules parity
+    const smartRes = evaluateSmartCollection(
+      {
+        id: 'sc1',
+        name: 'Tagged heavy',
+        rules: { hasTagsOnly: true, sortBy: 'media_size' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      posts
+    );
+    assert.deepEqual(smartRes.map(p => p.id), ['p3', 'p1']);
+    assert.equal(
+      describeSmartRules({ hasTagsOnly: true, minSlides: 5 }),
+      'Has tags · 5+ slides'
+    );
+    assert.equal(describeSmartRules({ untaggedOnly: true }), 'Untagged');
+  });
+
+  it('scores original-resolution Instagram CDN URLs above cropped variants and micro-avatars', () => {
+    const originalE35 =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg_e35_tt6&_nc_ht=scontent.cdninstagram.com&ig_cache_key=ABC123.3-ccb7-5';
+    const cropped640 =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg_e35_s640x640_sh0.08&ig_cache_key=ABC123.3-ccb7-5';
+    const croppedPath =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/c0.123.1080.1080a/s1080x1080/12345_n.jpg';
+    const portraitFull =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg_e35';
+    const avatar150 =
+      'https://scontent.cdninstagram.com/v/t51.2885-19/99999_n.jpg?stp=dst-jpg_s150x150';
+
+    assert.equal(isCroppedInstagramUrl(cropped640), true);
+    assert.equal(isCroppedInstagramUrl(croppedPath), true);
+    assert.equal(isCroppedInstagramUrl(originalE35), false);
+
+    assert.equal(isLikelyAvatarOrMicroThumb(avatar150), true);
+    assert.equal(isLikelyAvatarOrMicroThumb(originalE35), false);
+
+    const estCropped = estimateInstagramUrlResolution(cropped640);
+    assert.equal(estCropped.isCropped, true);
+    assert.equal(estCropped.width, 640);
+    assert.equal(estCropped.height, 640);
+
+    const estOrig = estimateInstagramUrlResolution(originalE35);
+    assert.equal(estOrig.isCropped, false);
+    assert.equal(estOrig.isOriginalHint, true);
+
+    assert.equal(scoreInstagramImageCandidate({ url: avatar150, width: 150, height: 150 }), -1_000_000);
+    assert.ok(
+      scoreInstagramImageCandidate({ url: originalE35 }) >
+        scoreInstagramImageCandidate({ url: cropped640, width: 640, height: 640 })
+    );
+    assert.ok(
+      scoreInstagramImageCandidate({ url: portraitFull, width: 1080, height: 1350 }) >
+        scoreInstagramImageCandidate({ url: croppedPath, width: 1080, height: 1080 })
+    );
+  });
+
+  it('upgrades a cropped slide to an uncropped original sharing the same ig_cache_key without keeping stale cropped dims', () => {
+    const cropped =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/s640x640/photo1.jpg?stp=dst-jpg_e35_s640x640&ig_cache_key=SLIDEKEY1.2';
+    const original =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/photo1.jpg?stp=dst-jpg_e35_tt6&ig_cache_key=SLIDEKEY1.2';
+
+    const deduped = dedupeSlides([
+      { url: cropped, type: 'image', width: 640, height: 640 },
+      { url: original, type: 'image' },
+    ]);
+    assert.equal(deduped.length, 1);
+    assert.equal(deduped[0].url, original);
+    assert.equal(deduped[0].width, undefined);
+    assert.equal(deduped[0].height, undefined);
+  });
+
+  it('upgrades a cropped oEmbed thumbnail when merging with an uncropped original payload', () => {
+    const croppedThumb =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/p640x640/post.jpg?stp=dst-jpg_e35_p640x640';
+    const originalThumb =
+      'https://scontent.cdninstagram.com/v/t51.2885-15/post.jpg?stp=dst-jpg_e35_tt6';
+
+    const merged = mergePostPayloads(
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'OrigMerge1',
+        canonicalUrl: 'https://www.instagram.com/p/OrigMerge1/',
+        thumbnailUrl: croppedThumb,
+        mediaUrl: croppedThumb,
+        mediaType: 'image',
+        width: 640,
+        height: 640,
+        isPartialMetadata: true,
+        sourceStrategy: 'oembed',
+      },
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'OrigMerge1',
+        canonicalUrl: 'https://www.instagram.com/p/OrigMerge1/',
+        thumbnailUrl: originalThumb,
+        mediaUrl: originalThumb,
+        mediaType: 'image',
+        sourceStrategy: 'embed',
+      }
+    );
+
+    assert.equal(merged.thumbnailUrl, originalThumb);
+    assert.equal(merged.mediaUrl, originalThumb);
+    assert.equal(merged.width, undefined);
+    assert.equal(merged.height, undefined);
+    assert.equal(merged.sourceStrategy, 'embed');
+  });
+
+  it('parseEmbedHtml picks the highest-resolution uncropped image and ignores avatar URLs', () => {
+    const avatar = 'https://scontent.cdninstagram.com/v/t51.2885-19/avatar.jpg?stp=dst-jpg_s150x150';
+    const smallEmbed = 'https://scontent.cdninstagram.com/v/t51.2885-15/p640x640/pic.jpg?stp=dst-jpg_e35_p640x640';
+    const fullDisplay = 'https://scontent.cdninstagram.com/v/t51.2885-15/pic.jpg?stp=dst-jpg_e35_tt6';
+    const html = `
+      <html>
+        <head>
+          <meta property="og:image" content="${smallEmbed}" />
+          <meta property="og:image:width" content="640" />
+          <meta property="og:image:height" content="640" />
+        </head>
+        <body>
+          <img class="EmbeddedMediaImage" src="${smallEmbed}" srcset="${smallEmbed} 640w, ${fullDisplay} 1080w" />
+          <script>
+            {"display_url":"${avatar}"}
+            {"display_url":"${fullDisplay}"}
+          </script>
+        </body>
+      </html>
+    `;
+    const parsed = parseEmbedHtml(html, 'BestRes1', 'https://www.instagram.com/p/BestRes1/', false);
+    assert.ok(parsed?.success);
+    assert.equal(parsed?.thumbnailUrl, fullDisplay);
+    assert.equal(parsed?.mediaUrl, fullDisplay);
+  });
+
+  it('extractJsonLdPost selects the highest-resolution image from an array of image objects', () => {
+    const smallImg = 'https://scontent.cdninstagram.com/v/t51.2885-15/s640x640/ld.jpg?stp=dst-jpg_e35_s640x640';
+    const origImg = 'https://scontent.cdninstagram.com/v/t51.2885-15/ld.jpg?stp=dst-jpg_e35_tt6';
+    const html = `
+      <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "headline": "HD Photo",
+          "image": [
+            { "url": "${smallImg}", "width": 640, "height": 640 },
+            { "url": "${origImg}", "width": 1080, "height": 1350 }
+          ]
+        }
+      </script>
+    `;
+    const parsed = extractJsonLdPost(html, 'LdOrig1', 'https://www.instagram.com/p/LdOrig1/', false);
+    assert.ok(parsed?.success);
+    assert.equal(parsed?.thumbnailUrl, origImg);
+    assert.equal(parsed?.mediaUrl, origImg);
+    assert.equal(parsed?.width, 1080);
+    assert.equal(parsed?.height, 1350);
+  });
+
+  it('parseEmbedHtml and extractJsonLdPost extract creator avatar URLs and prefer HD profile pics', () => {
+    const postImg = 'https://scontent.cdninstagram.com/v/t51.2885-15/post.jpg';
+    const avatarSd = 'https://scontent.cdninstagram.com/v/t51.2885-19/sd_avatar.jpg';
+    const avatarHd = 'https://scontent.cdninstagram.com/v/t51.2885-19/hd_avatar.jpg';
+    const embedHtml = `
+      <html><body>
+        <img class="EmbeddedMediaImage" src="${postImg}" />
+        <script>
+          {"username":"creator_one","profile_pic_url":"${avatarSd}","profile_pic_url_hd":"${avatarHd}"}
+        </script>
+      </body></html>
+    `;
+    const parsedEmbed = parseEmbedHtml(embedHtml, 'AvEmb1', 'https://www.instagram.com/p/AvEmb1/', false);
+    assert.ok(parsedEmbed?.success);
+    assert.equal(parsedEmbed?.authorAvatarUrl, avatarHd);
+
+    const ldHtml = `
+      <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "headline": "Avatar LD",
+          "image": "${postImg}",
+          "author": {
+            "alternateName": "@creator_ld",
+            "name": "Creator LD",
+            "image": { "url": "${avatarHd}" }
+          }
+        }
+      </script>
+    `;
+    const parsedLd = extractJsonLdPost(ldHtml, 'AvLd1', 'https://www.instagram.com/p/AvLd1/', false);
+    assert.ok(parsedLd?.success);
+    assert.equal(parsedLd?.authorAvatarUrl, avatarHd);
+
+    const merged = mergePostPayloads(
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'AvM1',
+        canonicalUrl: 'https://www.instagram.com/p/AvM1/',
+        thumbnailUrl: postImg,
+        mediaUrl: postImg,
+        mediaType: 'image',
+        authorAvatarUrl: avatarSd,
+      },
+      {
+        success: true,
+        statusType: 'ok',
+        shortcode: 'AvM1',
+        canonicalUrl: 'https://www.instagram.com/p/AvM1/',
+        thumbnailUrl: postImg,
+        mediaUrl: postImg,
+        mediaType: 'image',
+        authorAvatarUrl: avatarHd,
+      }
+    );
+    assert.equal(merged.authorAvatarUrl, avatarHd);
+  });
+
+  it('localDb.runIntegrityCheck does not flag cached avatar__* blobs as orphaned', async () => {
+    const avatarBlob = new Blob([new Uint8Array(256).fill(42)], { type: 'image/jpeg' });
+    await localDb.saveCreatorAvatarBlob('kept_creator', avatarBlob, 'image/jpeg');
+    const report = await localDb.runIntegrityCheck([]);
+    assert.equal(
+      report.orphanedBlobKeys.some(k => k.startsWith('avatar__')),
+      false
+    );
+  });
 });
+
 
 

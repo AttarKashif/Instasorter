@@ -200,8 +200,8 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
           decoding="async"
           className={
             naturalAspect
-              ? `w-full h-auto block object-contain transition-[opacity,filter] duration-300 ease-out ${isLoading ? 'opacity-0 blur-[6px]' : 'opacity-100 blur-0'}`
-              : `w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} transition-[opacity,filter] duration-300 ease-out ${isLoading ? 'opacity-0 blur-[6px]' : 'opacity-100 blur-0'}`
+              ? `w-full h-auto block object-contain transition-[opacity,filter,transform] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${isLoading ? 'opacity-0 blur-[6px] scale-[1.03]' : 'opacity-100 blur-0 scale-100'}`
+              : `w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} transition-[opacity,filter,transform] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${isLoading ? 'opacity-0 blur-[6px] scale-[1.03]' : 'opacity-100 blur-0 scale-100'}`
           }
           onLoad={handleLoad}
           onError={handleError}

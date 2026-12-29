@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Bold, CheckSquare, Eye, Heading2, Link2, List, Pencil } from 'lucide-react';
+import { Bold, Check, CheckSquare, Eye, Heading2, Link2, List, Pencil } from 'lucide-react';
 import { splitTextWithLinks } from '../../utils/libraryTools';
 import { isSafeHttpUrl } from '../../utils/instagram';
 
@@ -89,7 +89,7 @@ export const MarkdownNote: React.FC<MarkdownNoteProps> = ({ text }) => {
                   checked ? 'bg-[#5294ff] border-[#5294ff] text-white' : 'border-current/35'
                 }`}
               >
-                {checked ? '✓' : ''}
+                {checked ? <Check className="w-2.5 h-2.5" strokeWidth={3} /> : null}
               </span>
               <span className={checked ? 'line-through opacity-60' : ''}>
                 {renderInline(todoMatch[2])}

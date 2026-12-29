@@ -15,12 +15,12 @@ import {
 import { BookmarkSearchIndex } from '../../search/searchIndex';
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
 import { BulkActionBar } from '../../components/ui/BulkActionBar';
+import { ScrollToTopButton } from '../../components/ui/ScrollToTopButton';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { PullToRefreshResult } from '../../components/ios/PullToRefresh';
 import { IosSearchBar } from '../../components/ios/IosSearchBar';
 import { IosSheet } from '../../components/ios/IosSheet';
 import { IosInsetGroup, IosListRow, IosSwitch } from '../../components/ios/IosInsetGroup';
-import { ResurfaceStrip } from '../../components/ui/ResurfaceStrip';
 import {
   Search,
   Grid,
@@ -37,16 +37,16 @@ import {
   RotateCcw,
   CheckSquare,
   Hash,
-  Sparkles,
   FileText,
   FolderOpen,
   Pin,
-  Inbox,
   BookmarkPlus,
   MoreHorizontal,
   Users,
   X,
   LayoutGrid,
+  ArrowUpDown,
+  Tag,
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -71,14 +71,10 @@ interface DashboardViewProps {
   onBulkExport?: (postIds: string[]) => void;
   onBulkDelete?: (postIds: string[]) => void;
   onOpenTagManager?: () => void;
-  onOpenRediscover?: () => void;
   externalTag?: string | null;
   onConsumeExternalTag?: () => void;
   defaultLayout?: LayoutMode;
   inspectedPostId?: string | null;
-  unsortedCount?: number;
-  onOpenTriage?: () => void;
-  onOpenResurface?: () => void;
   onSaveSmartCollection?: (name: string, rules: SmartCollectionRules) => void;
   onOpenReelsFeed?: (contextPosts: Post[], label: string) => void;
   onOpenBulkImporter: () => void;
@@ -93,13 +89,43 @@ interface DashboardViewProps {
   onNotify?: (message: string) => void;
 }
 
-const SORT_OPTIONS: { id: NonNullable<SearchFilters['sortBy']>; label: string }[] = [
-  { id: 'recently_added', label: 'Recently Added' },
-  { id: 'oldest', label: 'Oldest' },
-  { id: 'author', label: 'Alphabetical by Author' },
-  { id: 'recent_access', label: 'Recently Viewed' },
-  { id: 'newest', label: 'Newest on Instagram' },
+const SORT_OPTIONS: { id: NonNullable<SearchFilters['sortBy']>; label: string; shortLabel: string }[] = [
+  { id: 'recently_added', label: 'Recently Added', shortLabel: 'Added ↓' },
+  { id: 'oldest_added', label: 'Oldest Added', shortLabel: 'Added ↑' },
+  { id: 'newest', label: 'Newest on Instagram', shortLabel: 'Posted ↓' },
+  { id: 'oldest', label: 'Oldest on Instagram', shortLabel: 'Posted ↑' },
+  { id: 'recent_access', label: 'Recently Viewed', shortLabel: 'Viewed' },
+  { id: 'author', label: 'Creator A → Z', shortLabel: 'A → Z' },
+  { id: 'author_desc', label: 'Creator Z → A', shortLabel: 'Z → A' },
+  { id: 'most_slides', label: 'Most Slides', shortLabel: 'Slides' },
+  { id: 'longest_video', label: 'Longest Video', shortLabel: 'Duration' },
+  { id: 'media_size', label: 'Largest File', shortLabel: 'Size' },
+  { id: 'caption_length', label: 'Longest Caption', shortLabel: 'Caption' },
 ];
+
+const SLIDE_PRESETS: { value: number; label: string }[] = [
+  { value: 0, label: 'Any' },
+  { value: 2, label: '2+' },
+  { value: 5, label: '5+' },
+  { value: 10, label: '10+' },
+];
+
+function formatLocalDateInput(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function getDatePresetRange(preset: 'today' | '7d' | '30d' | 'year'): { from: string; to: string } {
+  const now = new Date();
+  const to = formatLocalDateInput(now);
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (preset === '7d') start.setDate(start.getDate() - 6);
+  else if (preset === '30d') start.setDate(start.getDate() - 29);
+  else if (preset === 'year') start.setMonth(0, 1);
+  return { from: formatLocalDateInput(start), to };
+}
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   posts,
@@ -125,11 +151,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenTagManager,
   externalTag,
   onConsumeExternalTag,
-  defaultLayout = 'grid',
+  defaultLayout = 'feed',
   inspectedPostId,
-  unsortedCount = 0,
-  onOpenTriage,
-  onOpenResurface,
   onSaveSmartCollection,
   onOpenReelsFeed,
   onOpenBulkImporter,
@@ -152,7 +175,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [cachedOnly, setCachedOnly] = useState(false);
   const [uncollectedOnly, setUncollectedOnly] = useState(false);
   const [hasNotesOnly, setHasNotesOnly] = useState(false);
+  const [hasTagsOnly, setHasTagsOnly] = useState(false);
+  const [untaggedOnly, setUntaggedOnly] = useState(false);
   const [hasCustomCoverOnly, setHasCustomCoverOnly] = useState(false);
+  const [minSlides, setMinSlides] = useState(0);
   const [actionStatusFilter, setActionStatusFilter] = useState<
     'all' | 'to_try' | 'tried' | 'reference' | 'archived'
   >('all');
@@ -160,6 +186,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [sortBy, setSortBy] = useState<NonNullable<SearchFilters['sortBy']>>('recently_added');
+  const [authorSearch, setAuthorSearch] = useState('');
+  const [tagSearch, setTagSearch] = useState('');
   const [showFilterSheet, setShowFilterSheet] = useState(false);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(defaultLayout);
   const [showViewMenu, setShowViewMenu] = useState(false);
@@ -217,7 +245,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       offlineOnly: offlineOnlyMode || cachedOnly,
       uncollectedOnly,
       hasNotesOnly,
+      hasTagsOnly,
+      untaggedOnly,
       hasCustomCoverOnly,
+      minSlides: minSlides > 1 ? minSlides : undefined,
       actionStatus: actionStatusFilter,
       mediaStatus: mediaStatusFilter,
       dateFrom: dateFrom || undefined,
@@ -238,7 +269,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     cachedOnly,
     uncollectedOnly,
     hasNotesOnly,
+    hasTagsOnly,
+    untaggedOnly,
     hasCustomCoverOnly,
+    minSlides,
     actionStatusFilter,
     mediaStatusFilter,
     dateFrom,
@@ -255,14 +289,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (!offlineOnlyMode && cachedOnly ? 1 : 0) +
     (uncollectedOnly ? 1 : 0) +
     (hasNotesOnly ? 1 : 0) +
+    (hasTagsOnly ? 1 : 0) +
+    (untaggedOnly ? 1 : 0) +
     (hasCustomCoverOnly ? 1 : 0) +
+    (minSlides > 1 ? 1 : 0) +
     (actionStatusFilter !== 'all' ? 1 : 0) +
     (mediaStatusFilter !== 'all' ? 1 : 0) +
-    (dateFrom !== '' || dateTo !== '' ? 1 : 0) +
-    (sortBy !== 'recently_added' ? 1 : 0);
+    (dateFrom !== '' || dateTo !== '' ? 1 : 0);
 
   const hasActiveFilters =
-    filterType !== 'all' || searchQuery.trim() !== '' || sheetFilterCount > 0;
+    filterType !== 'all' ||
+    searchQuery.trim() !== '' ||
+    sheetFilterCount > 0 ||
+    sortBy !== 'recently_added';
+
+  const filteredAuthors = useMemo(() => {
+    const q = authorSearch.trim().replace(/^@/, '').toLowerCase();
+    if (!q) return stats.authors.slice(0, 200);
+    return stats.authors.filter(a => a.name.toLowerCase().includes(q)).slice(0, 200);
+  }, [stats.authors, authorSearch]);
+
+  const filteredTags = useMemo(() => {
+    const q = tagSearch.trim().replace(/^#+/, '').toLowerCase();
+    if (!q) return stats.tags.slice(0, 200);
+    return stats.tags.filter(t => t.name.toLowerCase().includes(q)).slice(0, 200);
+  }, [stats.tags, tagSearch]);
 
   const resetFilters = () => {
     setSearchQuery('');
@@ -270,12 +321,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setSelectedCollection('all');
     setSelectedAuthor('all');
     setSelectedTag('all');
+    setAuthorSearch('');
+    setTagSearch('');
     setFavoritesOnly(false);
     setReelsOnly(false);
     setCachedOnly(false);
     setUncollectedOnly(false);
     setHasNotesOnly(false);
+    setHasTagsOnly(false);
+    setUntaggedOnly(false);
     setHasCustomCoverOnly(false);
+    setMinSlides(0);
     setActionStatusFilter('all');
     setMediaStatusFilter('all');
     setDateFrom('');
@@ -307,18 +363,45 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [selectedIds]
   );
 
-  const toggleSelectId = React.useCallback((id: string) => {
+  const lastSelectedIdRef = React.useRef<string | null>(null);
+
+  const toggleSelectId = React.useCallback((id: string, shiftKey = false) => {
+    setSelectionMode(true);
     setSelectedIds(prev => {
       const next = new Set(prev);
+      if (shiftKey && lastSelectedIdRef.current && lastSelectedIdRef.current !== id) {
+        const startIdx = filteredPosts.findIndex(p => p.id === lastSelectedIdRef.current);
+        const endIdx = filteredPosts.findIndex(p => p.id === id);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          for (let i = lo; i <= hi; i++) {
+            next.add(filteredPosts[i].id);
+          }
+          lastSelectedIdRef.current = id;
+          return next;
+        }
+      }
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      lastSelectedIdRef.current = id;
       return next;
     });
-  }, []);
+  }, [filteredPosts]);
+
+  const handleInvertSelection = React.useCallback(() => {
+    setSelectedIds(prev => {
+      const next = new Set<string>();
+      for (const p of filteredPosts) {
+        if (!prev.has(p.id)) next.add(p.id);
+      }
+      return next;
+    });
+  }, [filteredPosts]);
 
   const clearSelection = () => {
     setSelectedIds(prev => (prev.size === 0 ? prev : new Set()));
     setSelectionMode(false);
+    lastSelectedIdRef.current = null;
   };
 
   const handleTagClick = (tag: string) => {
@@ -327,10 +410,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   return (
-    <div className="space-y-2.5 sm:space-y-3">
-      {/* Single Compact 44px Toolbar: Media Tabs + Desktop Count + Expandable Search + Filter + More */}
+    <div className="space-y-1 sm:space-y-2.5">
+      {/* Compact Toolbar: Media Tabs + Search + Quick View Switch + Filter + More */}
       <div
-        className="flex items-center justify-between gap-2 border-b min-h-[46px] sm:min-h-[42px]"
+        className="flex items-center justify-between gap-2 px-2.5 sm:px-0 border-b min-h-[42px] sm:min-h-[38px]"
         style={{ borderColor: 'var(--ios-separator)' }}
       >
         {searchExpanded ? (
@@ -392,14 +475,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       fontWeight: active ? 600 : 500,
                     }}
                   >
-                    <span className={`hidden sm:inline-flex transition-transform duration-200 ${active ? 'scale-110' : ''}`}>{tab.icon}</span>
+                    <span className="hidden sm:inline-flex">{tab.icon}</span>
                     <span>{tab.label}</span>
                     {active && (
                       <motion.span
                         layoutId="dashboard-media-tab-underline"
                         transition={SPRING_SNAPPY}
                         aria-hidden="true"
-                        className="absolute left-0 right-0 -bottom-px h-[2px] rounded-full"
+                        className="absolute left-0 right-0 -bottom-px h-[1.5px]"
                         style={{ backgroundColor: 'var(--ios-label)' }}
                       />
                     )}
@@ -429,11 +512,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 aria-expanded={searchExpanded}
                 aria-controls="library-inline-search"
                 title="Search library"
-                className={`relative w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
-                  searchQuery.trim() ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                className={`relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0 transition-opacity active:opacity-70 ${
+                  searchQuery.trim() ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-label)]'
                 }`}
               >
-                <Search className="w-4 h-4 sm:w-[15px] sm:h-[15px]" />
+                <Search className="w-[17px] h-[17px] sm:w-[15px] sm:h-[15px]" />
                 {searchQuery.trim() && (
                   <span
                     aria-hidden="true"
@@ -443,20 +526,83 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 )}
               </button>
 
+              <div className="relative shrink-0 hidden md:flex items-center">
+                <ArrowUpDown
+                  className="w-3.5 h-3.5 pointer-events-none absolute left-2.5 opacity-70"
+                  style={{ color: sortBy !== 'recently_added' ? 'var(--ios-label)' : 'var(--ios-secondary-label)' }}
+                />
+                <select
+                  aria-label="Quick sort order"
+                  value={sortBy}
+                  onChange={e => setSortBy(e.target.value as NonNullable<SearchFilters['sortBy']>)}
+                  className={`min-h-[32px] pl-7 pr-5 rounded-[8px] text-xs font-semibold cursor-pointer appearance-none transition-colors ${
+                    sortBy !== 'recently_added' ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-secondary-label)]'
+                  }`}
+                >
+                  {SORT_OPTIONS.map(opt => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.shortLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div
+                className="hidden sm:flex items-center rounded-[8px] p-0.5 shrink-0"
+                style={{ backgroundColor: 'var(--ios-fill)' }}
+                role="group"
+                aria-label="View layout"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLayoutMode('feed');
+                    onUpdateSettings?.({ defaultLayout: 'feed' });
+                  }}
+                  aria-label="Card feed view"
+                  aria-pressed={layoutMode === 'feed'}
+                  title="Card feed"
+                  className="w-7 h-6 rounded-[6px] flex items-center justify-center transition-colors"
+                  style={{
+                    backgroundColor: layoutMode === 'feed' ? 'var(--ios-bg)' : 'transparent',
+                    color: layoutMode === 'feed' ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                  }}
+                >
+                  <Rows3 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLayoutMode('grid');
+                    onUpdateSettings?.({ defaultLayout: 'grid' });
+                  }}
+                  aria-label="Grid view"
+                  aria-pressed={layoutMode === 'grid'}
+                  title="Grid"
+                  className="w-7 h-6 rounded-[6px] flex items-center justify-center transition-colors"
+                  style={{
+                    backgroundColor: layoutMode === 'grid' ? 'var(--ios-bg)' : 'transparent',
+                    color: layoutMode === 'grid' ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                  }}
+                >
+                  <Grid className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
               <button
                 type="button"
                 data-testid="filter-sort-button"
                 onClick={() => setShowFilterSheet(true)}
-                className={`min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-[36px] px-2.5 sm:px-3 rounded-[11px] sm:rounded-[9px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform ${
-                  sheetFilterCount > 0 ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                className={`min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-[32px] px-2 sm:px-2.5 rounded-[8px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-opacity active:opacity-70 ${
+                  sheetFilterCount > 0 ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-label)]'
                 }`}
                 aria-label="Open sort and filter options"
                 aria-haspopup="dialog"
                 aria-expanded={showFilterSheet}
                 title="Sort and filter"
               >
-                <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                <span className="hidden sm:inline">Filter</span>
+                <SlidersHorizontal className="w-[17px] h-[17px] sm:w-3.5 sm:h-3.5" />
+                <span className="hidden md:inline">Filter</span>
                 {sheetFilterCount > 0 && (
                   <span key={sheetFilterCount} className="font-mono tabular-nums animate-badge-pop">
                     ({sheetFilterCount})
@@ -468,7 +614,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <button
               type="button"
               onClick={clearSelection}
-              className="ios-btn-tinted px-3 min-h-[44px] sm:min-h-[36px] rounded-[11px] sm:rounded-[9px] text-xs font-semibold whitespace-nowrap shrink-0"
+              className="ios-btn-secondary px-3 min-h-[38px] sm:min-h-[32px] rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0"
             >
               Done
             </button>
@@ -478,20 +624,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 type="button"
                 data-testid="home-actions-menu-button"
                 onClick={() => setShowViewMenu(prev => !prev)}
-                className="relative ios-btn-secondary w-11 h-11 sm:w-9 sm:h-9 rounded-[11px] sm:rounded-[9px] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+                className="relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0 hover:bg-[var(--ios-fill)] transition-opacity active:opacity-70"
+                style={{ color: 'var(--ios-label)' }}
                 aria-label="Layout, organize, and library options"
                 aria-haspopup="menu"
                 aria-expanded={showViewMenu}
                 title="More options"
               >
-                <MoreHorizontal className="w-4 h-4" />
-                {unsortedCount > 0 && !showViewMenu && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full animate-soft-pulse"
-                    style={{ backgroundColor: 'var(--ios-blue)' }}
-                  />
-                )}
+                <MoreHorizontal className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
               </button>
 
               {showViewMenu && (() => {
@@ -649,46 +789,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       >
                         Organize
                       </div>
-
-                      {onOpenTriage && unsortedCount > 0 && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setShowViewMenu(false);
-                            onOpenTriage();
-                          }}
-                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center justify-between gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
-                          style={{ color: 'var(--ios-label)' }}
-                        >
-                          <span className="flex items-center gap-2.5 sm:gap-2">
-                            <Inbox className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-blue)' }} />
-                            <span>Triage inbox</span>
-                          </span>
-                          <span
-                            className="text-[11px] font-mono font-semibold tabular-nums"
-                            style={{ color: 'var(--ios-blue)' }}
-                          >
-                            {unsortedCount}
-                          </span>
-                        </button>
-                      )}
-
-                      {onOpenResurface && posts.length >= 4 && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setShowViewMenu(false);
-                            onOpenResurface();
-                          }}
-                          className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center gap-2.5 sm:gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
-                          style={{ color: 'var(--ios-label)' }}
-                        >
-                          <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5" style={{ color: 'var(--ios-blue)' }} />
-                          <span>Weekly deck</span>
-                        </button>
-                      )}
 
                       <button
                         type="button"
@@ -851,6 +951,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             if (hasNotesOnly) {
               tokens.push({ key: 'notes', label: 'Has notes', onRemove: () => setHasNotesOnly(false) });
             }
+            if (hasTagsOnly) {
+              tokens.push({ key: 'hasTags', label: 'Has tags', onRemove: () => setHasTagsOnly(false) });
+            }
+            if (untaggedOnly) {
+              tokens.push({ key: 'untagged', label: 'Untagged', onRemove: () => setUntaggedOnly(false) });
+            }
+            if (minSlides > 1) {
+              tokens.push({ key: 'slides', label: `${minSlides}+ slides`, onRemove: () => setMinSlides(0) });
+            }
             if (hasCustomCoverOnly) {
               tokens.push({ key: 'pinned', label: 'Pinned', onRemove: () => setHasCustomCoverOnly(false) });
             }
@@ -901,15 +1010,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       type="button"
                       onClick={tok.onRemove}
                       aria-label={`Remove filter ${tok.label}`}
-                      className="inline-flex items-center gap-1 pl-2 pr-1.5 py-0.5 rounded-[7px] text-[11.5px] font-medium border transition-colors hover:opacity-85 max-w-[190px]"
+                      className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-0.5 rounded-[8px] text-[11.5px] font-medium border transition-opacity hover:opacity-80 max-w-[190px]"
                       style={{
-                        backgroundColor: 'var(--ios-blue-tint)',
-                        borderColor: 'transparent',
-                        color: 'var(--ios-blue)',
+                        backgroundColor: 'var(--ios-fill)',
+                        borderColor: 'var(--ios-separator)',
+                        color: 'var(--ios-label)',
                       }}
                     >
                       <span className="truncate">{tok.label}</span>
-                      <X className="w-3 h-3 shrink-0 opacity-75" />
+                      <X className="w-3 h-3 shrink-0 opacity-70" />
                     </button>
                   ))}
                 </div>
@@ -965,6 +1074,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   offlineOnly: offlineOnlyMode || cachedOnly || undefined,
                   uncollectedOnly: uncollectedOnly || undefined,
                   hasNotesOnly: hasNotesOnly || undefined,
+                  hasTagsOnly: hasTagsOnly || undefined,
+                  untaggedOnly: untaggedOnly || undefined,
+                  minSlides: minSlides > 1 ? minSlides : undefined,
                   actionStatus: actionStatusFilter !== 'all' ? actionStatusFilter : undefined,
                   mediaStatus: mediaStatusFilter !== 'all' ? mediaStatusFilter : undefined,
                   dateFrom: dateFrom || undefined,
@@ -1036,14 +1148,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {mediaSnapshot.isPaused ? 'Resume' : 'Pause'}
           </button>
         </div>
-      )}
-
-      {/* Daily Resurface / On This Day Memory Strip */}
-      {!hasActiveFilters && !offlineOnlyMode && posts.length >= 6 && (
-        <ResurfaceStrip
-          posts={posts}
-          onSelectPost={(post, ctx) => onSelectPost(post, ctx || posts, '')}
-        />
       )}
 
       {/* Results Feed with iOS Pull-to-Refresh Cache Verification */}
@@ -1161,6 +1265,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   Include non-favorites
                 </button>
               )}
+              {minSlides > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setMinSlides(0)}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Any slide count
+                </button>
+              )}
+              {(hasTagsOnly || untaggedOnly) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasTagsOnly(false);
+                    setUntaggedOnly(false);
+                  }}
+                  className="ios-btn-secondary px-3.5 py-2 min-h-[40px] sm:min-h-[34px] rounded-[10px] text-xs font-medium"
+                >
+                  Show tagged &amp; untagged
+                </button>
+              )}
             </div>
           )}
           <div className="pt-1.5 flex items-center justify-center gap-2.5 flex-wrap">
@@ -1225,22 +1350,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
       >
         <IosInsetGroup title="Sort By">
-          {SORT_OPTIONS.map(opt => {
-            const active = sortBy === opt.id;
-            return (
-              <IosListRow
-                key={opt.id}
-                label={opt.label}
-                active={active}
-                onClick={() => setSortBy(opt.id)}
-                trailing={
-                  active ? (
-                    <Check className="w-4 h-4" style={{ color: 'var(--ios-blue)' }} />
-                  ) : null
-                }
-              />
-            );
-          })}
+          <div className="p-3 grid grid-cols-2 gap-1.5">
+            {SORT_OPTIONS.map(opt => {
+              const active = sortBy === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSortBy(opt.id)}
+                  className={`px-3 py-2 min-h-[40px] sm:min-h-[36px] rounded-[10px] text-xs font-medium flex items-center justify-between gap-1.5 text-left transition-colors ${
+                    active ? 'ios-btn-tinted font-semibold' : 'hover:bg-[var(--ios-fill)]'
+                  }`}
+                  style={
+                    active
+                      ? undefined
+                      : {
+                          backgroundColor: 'var(--ios-fill-secondary)',
+                          color: 'var(--ios-label)',
+                        }
+                  }
+                >
+                  <span className="truncate">{opt.label}</span>
+                  {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
         </IosInsetGroup>
 
         <IosInsetGroup title="Quick Toggles">
@@ -1312,6 +1447,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             }
           />
           <IosListRow
+            label="Has tags only"
+            subtitle="Posts with at least one tag"
+            icon={<Tag className="w-4 h-4" style={{ color: 'var(--ios-blue)' }} />}
+            trailing={
+              <IosSwitch
+                checked={hasTagsOnly}
+                onChange={checked => {
+                  setHasTagsOnly(checked);
+                  if (checked) setUntaggedOnly(false);
+                }}
+                ariaLabel="Has tags only"
+              />
+            }
+          />
+          <IosListRow
+            label="Untagged only"
+            subtitle="Posts with no tags assigned yet"
+            icon={<Hash className="w-4 h-4" style={{ color: 'var(--ios-orange)' }} />}
+            trailing={
+              <IosSwitch
+                checked={untaggedOnly}
+                onChange={checked => {
+                  setUntaggedOnly(checked);
+                  if (checked) setHasTagsOnly(false);
+                }}
+                ariaLabel="Untagged only"
+              />
+            }
+          />
+          <IosListRow
             label="Pinned / custom cover"
             subtitle="Protected from automatic cache cleanup"
             icon={<Pin className="w-4 h-4" style={{ color: 'var(--ios-secondary-label)' }} />}
@@ -1344,15 +1509,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
             <label className="block text-[11px] font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
-              Creator
+              Creator ({stats.authors.length})
             </label>
+            {stats.authors.length > 15 && (
+              <input
+                type="search"
+                value={authorSearch}
+                onChange={e => setAuthorSearch(e.target.value)}
+                placeholder="Search creators…"
+                aria-label="Filter creator dropdown"
+                className="ios-input w-full rounded-[10px] px-3 py-1.5 text-xs min-h-[38px] sm:min-h-[32px]"
+              />
+            )}
             <select
               value={selectedAuthor}
               onChange={e => setSelectedAuthor(e.target.value)}
               className="ios-input w-full rounded-[10px] px-3 py-2 text-xs min-h-[44px] sm:min-h-[38px]"
             >
-              <option value="all">All Creators ({stats.authors.length})</option>
-              {stats.authors.slice(0, 150).map(a => (
+              <option value="all">
+                {authorSearch.trim()
+                  ? `All Creators (${filteredAuthors.length} matching)`
+                  : `All Creators (${stats.authors.length})`}
+              </option>
+              {selectedAuthor !== 'all' && !filteredAuthors.some(a => a.name === selectedAuthor) && (
+                <option value={selectedAuthor}>@{selectedAuthor}</option>
+              )}
+              {filteredAuthors.map(a => (
                 <option key={a.name} value={a.name}>@{a.name} ({a.count})</option>
               ))}
             </select>
@@ -1360,18 +1542,63 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
             <label className="block text-[11px] font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
-              Tag
+              Tag ({stats.tags.length})
             </label>
+            {stats.tags.length > 15 && (
+              <input
+                type="search"
+                value={tagSearch}
+                onChange={e => setTagSearch(e.target.value)}
+                placeholder="Search tags…"
+                aria-label="Filter tag dropdown"
+                className="ios-input w-full rounded-[10px] px-3 py-1.5 text-xs min-h-[38px] sm:min-h-[32px]"
+              />
+            )}
             <select
               value={selectedTag}
               onChange={e => setSelectedTag(e.target.value)}
               className="ios-input w-full rounded-[10px] px-3 py-2 text-xs min-h-[44px] sm:min-h-[38px]"
             >
-              <option value="all">All Tags ({stats.tags.length})</option>
-              {stats.tags.slice(0, 150).map(t => (
+              <option value="all">
+                {tagSearch.trim()
+                  ? `All Tags (${filteredTags.length} matching)`
+                  : `All Tags (${stats.tags.length})`}
+              </option>
+              {selectedTag !== 'all' && !filteredTags.some(t => t.name === selectedTag) && (
+                <option value={selectedTag}>#{selectedTag}</option>
+              )}
+              {filteredTags.map(t => (
                 <option key={t.name} value={t.name}>#{t.name} ({t.count})</option>
               ))}
             </select>
+          </div>
+
+          <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
+            <label className="block text-[11px] font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
+              Carousel Slides
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {SLIDE_PRESETS.map(preset => {
+                const active = (minSlides || 0) === preset.value;
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => {
+                      setMinSlides(preset.value);
+                      if (preset.value > 1 && filterType !== 'all' && filterType !== 'carousel') {
+                        setFilterType('carousel');
+                      }
+                    }}
+                    className={`py-2 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-semibold transition-colors ${
+                      active ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
@@ -1413,10 +1640,39 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </select>
           </div>
 
-          <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
+          <div className="px-4 py-3 space-y-2" style={{ borderColor: 'var(--ios-separator)' }}>
             <label className="block text-[11px] font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
               Saved Date Range
             </label>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'any', label: 'Any' },
+                  { id: 'today', label: 'Today' },
+                  { id: '7d', label: 'Last 7d' },
+                  { id: '30d', label: 'Last 30d' },
+                  { id: 'year', label: 'This year' },
+                ] as const
+              ).map(p => {
+                const range = p.id === 'any' ? { from: '', to: '' } : getDatePresetRange(p.id);
+                const active = dateFrom === range.from && dateTo === range.to;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setDateFrom(range.from);
+                      setDateTo(range.to);
+                    }}
+                    className={`px-2.5 py-1.5 min-h-[34px] sm:min-h-[28px] rounded-[8px] text-[11.5px] font-semibold transition-colors ${
+                      active ? 'ios-btn-tinted' : 'ios-btn-secondary'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <input
                 type="date"
@@ -1437,11 +1693,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </IosInsetGroup>
       </IosSheet>
 
+      <ScrollToTopButton hasBottomBar={selectedIdsList.length > 0} />
+
       <BulkActionBar
         selectedIds={selectedIdsList}
         totalVisibleCount={filteredPosts.length}
         collections={collections}
         onSelectAll={() => setSelectedIds(new Set(filteredPosts.map(p => p.id)))}
+        onInvertSelection={handleInvertSelection}
         onClearSelection={clearSelection}
         onBulkAddToCollection={colId => {
           onBulkAddToCollection?.(colId, selectedIdsList);

@@ -47,6 +47,9 @@ export const SPRING_GENTLE: Transition = {
   mass: 1,
 };
 
+/** Smooth ease-out curve matching --ease-smooth in src/index.css */
+export const EASE_SMOOTH = [0.22, 1, 0.36, 1] as const;
+
 /** Back-out easing tuned for crisp exits */
 export const EASE_EXIT = [0.32, 0, 0.67, 0] as const;
 
@@ -174,6 +177,74 @@ export const popoverVariants: Variants = {
   },
 };
 
+export const popoverUpVariants: Variants = {
+  hidden: { opacity: 0, scale: 0.92, y: 10 },
+  visible: {
+    opacity: 1,
+    scale: 1,
+    y: 0,
+    transition: SPRING_SNAPPY,
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.95,
+    y: 6,
+    transition: { duration: 0.14, ease: EASE_EXIT },
+  },
+};
+
+export const floatingBarVariants: Variants = {
+  hidden: { opacity: 0, y: 28, scale: 0.95 },
+  visible: {
+    opacity: 1,
+    y: 0,
+    scale: 1,
+    transition: SPRING_SHEET,
+  },
+  exit: {
+    opacity: 0,
+    y: 22,
+    scale: 0.96,
+    transition: { duration: 0.18, ease: EASE_EXIT },
+  },
+};
+
+export const collapseVariants: Variants = {
+  hidden: { opacity: 0, y: -6, scaleY: 0.96 },
+  visible: {
+    opacity: 1,
+    y: 0,
+    scaleY: 1,
+    transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+  },
+  exit: {
+    opacity: 0,
+    y: -4,
+    scaleY: 0.96,
+    transition: { duration: 0.14, ease: EASE_EXIT },
+  },
+};
+
+export const directionalPostVariants: Variants = {
+  enter: (dir: number) => ({
+    opacity: 0,
+    x: dir > 0 ? 32 : dir < 0 ? -32 : 0,
+    scale: 0.988,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    scale: 1,
+    transition: SPRING_SOFT,
+  },
+  exit: (dir: number) => ({
+    opacity: 0,
+    x: dir > 0 ? -24 : dir < 0 ? 24 : 0,
+    scale: 0.988,
+    transition: { duration: 0.16, ease: EASE_EXIT },
+  }),
+};
+
 /** Left-edge swipe threshold in pixels for mobile slide-over dismiss */
 export const EDGE_SWIPE_ZONE_PX = 40;
 export const EDGE_SWIPE_CLOSE_PX = 96;
@@ -186,3 +257,4 @@ export const EDGE_SWIPE_VELOCITY = 0.55; // px/ms
 export function getViewportStaggerIndex(idx: number, batch = 10): number {
   return idx % batch;
 }
+

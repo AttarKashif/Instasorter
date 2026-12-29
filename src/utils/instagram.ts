@@ -261,10 +261,31 @@ export function isPostSinglePic(post: Post): boolean {
 
 export function isVideoMediaUrl(url?: string | null): boolean {
   if (!url || typeof url !== 'string') return false;
+  if (/\.(jpe?g|png|webp|avif|gif)(\?|$)/i.test(url)) return false;
   return (
     /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url) ||
-    /video_dashinit|xpv_progressive/i.test(url)
+    /video_dashinit|xpv_progressive|mime_type=video/i.test(url) ||
+    /\/o1\/v\/t\d+\/f\d+\/m\d+\//i.test(url) ||
+    /\/v\/t50\.|\/v\/t66\.|\/v\/t16\./i.test(url)
   );
+}
+
+/**
+ * Determines whether a Reel / video post currently has a playable media source
+ * (either a cached local video blob or a non-expired HTTPS video stream URL).
+ */
+export function isReelPlayable(post: Post): boolean {
+  if (!isPostVideo(post)) return true;
+  if (post.hasVideoCache) return true;
+  if (
+    post.mediaUrl &&
+    isSafeHttpUrl(post.mediaUrl) &&
+    isVideoMediaUrl(post.mediaUrl) &&
+    !isCdnUrlExpired(post.mediaUrl)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function getPostDisplayUrl(post: Post): string {

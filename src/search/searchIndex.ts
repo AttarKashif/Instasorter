@@ -36,7 +36,10 @@ export interface ParsedSearchOperators {
   offlineOnly?: boolean;
   uncollectedOnly?: boolean;
   hasNotesOnly?: boolean;
+  hasTagsOnly?: boolean;
+  untaggedOnly?: boolean;
   hasCustomCoverOnly?: boolean;
+  minSlides?: number;
   dateFrom?: string;
   dateTo?: string;
 }
@@ -44,8 +47,8 @@ export interface ParsedSearchOperators {
 /**
  * Parses structured power operators from a free-text search string while preserving
  * remaining keywords for inverted-index search.
- * Supported: type:reel|video|photo|image|carousel, is:fav|offline|uncollected,
- * has:notes|cover|pin, @creator, #tag, before:YYYY-MM-DD, after:YYYY-MM-DD.
+ * Supported: type:reel|video|photo|image|carousel, is:fav|offline|uncollected|untagged,
+ * has:notes|tags|cover|pin, slides:N, @creator, #tag, before:YYYY-MM-DD, after:YYYY-MM-DD.
  */
 export function parseSearchQueryOperators(raw: string): ParsedSearchOperators {
   const out: ParsedSearchOperators = { freeText: '' };
@@ -77,6 +80,8 @@ export function parseSearchQueryOperators(raw: string): ParsedSearchOperators {
         out.offlineOnly = true;
       } else if (val === 'uncollected' || val === 'unsorted') {
         out.uncollectedOnly = true;
+      } else if (val === 'untagged' || val === 'notags') {
+        out.untaggedOnly = true;
       } else {
         remaining.push(part);
       }
@@ -86,12 +91,21 @@ export function parseSearchQueryOperators(raw: string): ParsedSearchOperators {
       const val = lower.slice(4);
       if (val === 'note' || val === 'notes') {
         out.hasNotesOnly = true;
+      } else if (val === 'tag' || val === 'tags') {
+        out.hasTagsOnly = true;
       } else if (val === 'cover' || val === 'pin' || val === 'pinned') {
         out.hasCustomCoverOnly = true;
       } else {
         remaining.push(part);
       }
       continue;
+    }
+    if (lower.startsWith('slides:')) {
+      const parsedSlides = Number.parseInt(lower.slice(7).replace(/^[>=]+/, ''), 10);
+      if (Number.isFinite(parsedSlides) && parsedSlides >= 2) {
+        out.minSlides = parsedSlides;
+        continue;
+      }
     }
     if (lower.startsWith('before:') && /^\d{4}-\d{2}-\d{2}$/.test(lower.slice(7))) {
       out.dateTo = lower.slice(7);
@@ -226,6 +240,8 @@ function makeQueryCacheKey(filters: SearchFilters): string {
     filters.offlineOnly ? '1' : '0',
     filters.uncollectedOnly ? '1' : '0',
     filters.hasNotesOnly ? '1' : '0',
+    filters.hasTagsOnly ? '1' : '0',
+    filters.untaggedOnly ? '1' : '0',
     filters.hasCustomCoverOnly ? '1' : '0',
     filters.actionStatus || 'all',
     filters.minSlides || 0,
@@ -709,7 +725,10 @@ export class BookmarkSearchIndex {
       offlineOnly: Boolean(filters.offlineOnly || parsedOps.offlineOnly),
       uncollectedOnly: Boolean(filters.uncollectedOnly || parsedOps.uncollectedOnly),
       hasNotesOnly: Boolean(filters.hasNotesOnly || parsedOps.hasNotesOnly),
+      hasTagsOnly: Boolean(filters.hasTagsOnly || parsedOps.hasTagsOnly),
+      untaggedOnly: Boolean(filters.untaggedOnly || parsedOps.untaggedOnly),
       hasCustomCoverOnly: Boolean(filters.hasCustomCoverOnly || parsedOps.hasCustomCoverOnly),
+      minSlides: Math.max(filters.minSlides || 0, parsedOps.minSlides || 0) || undefined,
       dateFrom: filters.dateFrom || parsedOps.dateFrom,
       dateTo: filters.dateTo || parsedOps.dateTo,
     };
@@ -872,6 +891,9 @@ export class BookmarkSearchIndex {
 
       if (minSlides > 0 && (post.additionalSlides?.length || 0) < minSlides) continue;
 
+      if (effectiveFilters.hasTagsOnly && (post.tags?.length || 0) === 0) continue;
+      if (effectiveFilters.untaggedOnly && (post.tags?.length || 0) > 0) continue;
+
       if (hasDateFrom || hasDateTo) {
         const ts = getPostSortTimestamp(post);
         if (hasDateFrom && ts < dateFromMs) continue;
@@ -883,24 +905,73 @@ export class BookmarkSearchIndex {
 
     // Sort results efficiently
     if (results.length > 1) {
-      if (filters.sortBy === 'recently_added') {
-        results.sort((a, b) => {
-          const impDiff = (b.importedAt || b.createdAt || 0) - (a.importedAt || a.createdAt || 0);
-          if (impDiff !== 0) return impDiff;
-          return (b.createdAt || 0) - (a.createdAt || 0);
-        });
-      } else if (filters.sortBy === 'oldest') {
-        results.sort((a, b) => getPostSortTimestamp(a) - getPostSortTimestamp(b));
-      } else if (filters.sortBy === 'recent_access') {
-        results.sort((a, b) => (b.lastAccessedAt || 0) - (a.lastAccessedAt || 0));
-      } else if (filters.sortBy === 'author') {
-        results.sort((a, b) => {
-          const aa = a.creatorUsername || '';
-          const bb = b.creatorUsername || '';
-          return aa < bb ? -1 : aa > bb ? 1 : 0;
-        });
-      } else {
-        results.sort((a, b) => getPostSortTimestamp(b) - getPostSortTimestamp(a));
+      switch (filters.sortBy) {
+        case 'recently_added':
+          results.sort((a, b) => {
+            const impDiff = (b.importedAt || b.createdAt || 0) - (a.importedAt || a.createdAt || 0);
+            if (impDiff !== 0) return impDiff;
+            return (b.createdAt || 0) - (a.createdAt || 0);
+          });
+          break;
+        case 'oldest_added':
+          results.sort((a, b) => {
+            const impDiff = (a.importedAt || a.createdAt || 0) - (b.importedAt || b.createdAt || 0);
+            if (impDiff !== 0) return impDiff;
+            return (a.createdAt || 0) - (b.createdAt || 0);
+          });
+          break;
+        case 'oldest':
+          results.sort((a, b) => getPostSortTimestamp(a) - getPostSortTimestamp(b));
+          break;
+        case 'recent_access':
+          results.sort((a, b) => (b.lastAccessedAt || 0) - (a.lastAccessedAt || 0));
+          break;
+        case 'author':
+          results.sort((a, b) => {
+            const aa = (a.creatorUsername || '').toLowerCase();
+            const bb = (b.creatorUsername || '').toLowerCase();
+            if (!aa && bb) return 1;
+            if (aa && !bb) return -1;
+            return aa < bb ? -1 : aa > bb ? 1 : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'author_desc':
+          results.sort((a, b) => {
+            const aa = (a.creatorUsername || '').toLowerCase();
+            const bb = (b.creatorUsername || '').toLowerCase();
+            if (!aa && bb) return 1;
+            if (aa && !bb) return -1;
+            return aa > bb ? -1 : aa < bb ? 1 : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'most_slides':
+          results.sort((a, b) => {
+            const diff = (b.additionalSlides?.length || 0) - (a.additionalSlides?.length || 0);
+            return diff !== 0 ? diff : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'longest_video':
+          results.sort((a, b) => {
+            const diff = (b.videoDurationSec || 0) - (a.videoDurationSec || 0);
+            return diff !== 0 ? diff : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'media_size':
+          results.sort((a, b) => {
+            const diff = (b.mediaSizeBytes || 0) - (a.mediaSizeBytes || 0);
+            return diff !== 0 ? diff : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'caption_length':
+          results.sort((a, b) => {
+            const diff = (b.caption?.length || 0) - (a.caption?.length || 0);
+            return diff !== 0 ? diff : getPostSortTimestamp(b) - getPostSortTimestamp(a);
+          });
+          break;
+        case 'newest':
+        default:
+          results.sort((a, b) => getPostSortTimestamp(b) - getPostSortTimestamp(a));
+          break;
       }
     }
 
