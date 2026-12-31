@@ -48,7 +48,7 @@ export const CreatorAvatar: React.FC<CreatorAvatarProps> = ({
       }
       if (!active) return;
       if (avatarUrl && isSafeHttpUrl(avatarUrl)) {
-        setResolvedSrc(`/api/proxy-image?url=${encodeURIComponent(avatarUrl)}`);
+        setResolvedSrc(`/api/proxy-image?url=${encodeURIComponent(avatarUrl)}&w=128&q=74`);
       } else {
         setResolvedSrc(null);
       }
@@ -70,7 +70,7 @@ export const CreatorAvatar: React.FC<CreatorAvatarProps> = ({
           // ignore
         }
         if (active && event.avatarUrl && isSafeHttpUrl(event.avatarUrl)) {
-          setResolvedSrc(`/api/proxy-image?url=${encodeURIComponent(event.avatarUrl)}`);
+          setResolvedSrc(`/api/proxy-image?url=${encodeURIComponent(event.avatarUrl)}&w=128&q=74`);
         }
       })();
     });

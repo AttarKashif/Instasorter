@@ -21,6 +21,7 @@ export * from './browserHelper/types';
 export * from './browserHelper/validators';
 
 function resolveAllowedOrigins(appOriginsRaw?: string | string[]): string[] {
+  const primaryOrigin = 'https://instasorter.ai.studio';
   const fallback =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
@@ -29,10 +30,18 @@ function resolveAllowedOrigins(appOriginsRaw?: string | string[]): string[] {
     ? appOriginsRaw
     : appOriginsRaw
     ? [appOriginsRaw]
-    : [fallback];
+    : [primaryOrigin, fallback];
 
   const out: string[] = [];
   const seen = new Set<string>();
+  
+  // Always prioritize https://instasorter.ai.studio first
+  const ensurePrimary = sanitizeAppOrigin(primaryOrigin);
+  if (ensurePrimary) {
+    seen.add(ensurePrimary);
+    out.push(ensurePrimary);
+  }
+
   for (const raw of rawList) {
     const clean = sanitizeAppOrigin(raw);
     if (!clean || seen.has(clean)) continue;
@@ -142,7 +151,7 @@ INSTALL / UPDATE ON ANDROID (Kiwi / Lemur / Mises Browser):
 1. Unzip this file using your Files app.
 2. Open Kiwi Browser -> Menu -> Extensions -> turn ON "Developer mode".
 3. Tap "+ (from .zip/.crx)" or "Load" and select the file or folder.
-4. Open InstaSorter in Kiwi Browser while signed in to Instagram.`;
+4. Open https://instasorter.ai.studio in Kiwi Browser while signed in to Instagram.`;
 
   return `InstaSorter Browser Helper v${HELPER_BUNDLE_VERSION} (${target.toUpperCase()} MV3)
 ==================================================================
@@ -153,6 +162,26 @@ Allowed InstaSorter origins:
 ${originList}
 
 ${installSection}
+
+HIGHLIGHTS IN v4.0:
+- Compresses captured posters/slides to compact WebP (~80-90% smaller IPC payloads and local cache)
+- Removes duplicate Base64 thumbnails from live sync progress updates
+- Adds smart endpoint cooldowns (skips failing Instagram endpoints for 5-10 min instead of stalling every post)
+- Adds 24h retry backoff after 3 failed attempts so stuck posts stop draining data and time
+
+HIGHLIGHTS IN v3.9:
+- Cuts data usage by ~90%: streams Reels on demand instead of eagerly downloading full 1080p MP4s, prefers compact 720p videos, caches avatars once per session, and caps offline batch thumbnails
+- 3x parallel unavailable-post fetching with strict request timeouts, streaming size aborts, and tighter pacing delays
+- Fast-path deleted post detection before full HTML DOM parsing
+
+HIGHLIGHTS IN v3.8:
+- Hardcodes https://instasorter.ai.studio as the primary default app URL
+- Focusing an open InstaSorter tab no longer reloads or overwrites its URL
+- Remembers the last working InstaSorter origin automatically
+
+HIGHLIGHTS IN v3.3:
+- Remembers deleted posts (404 / "page isn't available") and skips them permanently so you never waste time re-fetching them
+- Immediately reports deleted posts back to InstaSorter so they are removed from the unavailable queue
 
 HIGHLIGHTS IN v3.2:
 - Downloads real playable Reel MP4 streams offline by default (no thumbnail-only Reels)

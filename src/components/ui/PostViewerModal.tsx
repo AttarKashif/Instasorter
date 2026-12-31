@@ -22,6 +22,7 @@ import {
   getPostDisplayUrl,
   isCdnUrlExpired,
   isPostCarousel,
+  isPostDeleted,
   isPostVideo,
   isSafeHttpUrl,
   isVideoMediaUrl,
@@ -126,7 +127,7 @@ interface PostViewerModalProps {
   allTags?: string[];
   allCreators?: string[];
   helperConnected?: boolean;
-  onRecaptureWithHelper?: (post: Post) => void;
+  onRecaptureWithHelper?: (post: Post, force?: boolean) => void;
   onMarkReelUnplayable?: (post: Post, options?: { clearCachedBlob?: boolean; triggerHelper?: boolean }) => void;
 }
 
@@ -531,14 +532,14 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
     isSafeHttpUrl(post.thumbnailUrl) &&
     !isVideoMediaUrl(post.thumbnailUrl) &&
     !isCdnUrlExpired(post.thumbnailUrl)
-      ? `/api/proxy-image?url=${encodeURIComponent(post.thumbnailUrl)}`
+      ? `/api/proxy-image?url=${encodeURIComponent(post.thumbnailUrl)}&w=720&q=78`
       : undefined);
   const playableVideoSrc = cachedVideoUrl || (!videoLoadError ? remoteVideoSrc : null);
 
   // Auto-resolve a fresh playable MP4 URL when opening a Reel whose mediaUrl is missing, expired, or failed
   useEffect(() => {
     const wantsVideo = Boolean(isVideo || currentSlide?.type === 'video');
-    if (!post || !isOnline || !wantsVideo || cachedVideoUrl) return;
+    if (!post || isPostDeleted(post) || !isOnline || !wantsVideo || cachedVideoUrl) return;
     if (remoteVideoSrc && !videoLoadError) return;
     if (!isSafeHttpUrl(post.postUrl)) return;
     const attemptKey = `${post.id}:${videoLoadError ? 'retry' : 'init'}`;
@@ -1007,7 +1008,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                     type="button"
                     onClick={() => {
                       setShowMoreMenu(false);
-                      onRecaptureWithHelper(post);
+                      onRecaptureWithHelper(post, true);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-[13px] flex items-center gap-2.5 hover:bg-[var(--ios-fill)]"
                     style={{ color: 'var(--ios-label)' }}
@@ -1320,8 +1321,10 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   if (shouldTriggerHelper) helperRecaptureAttemptedRef.current.add(post.id);
                   onMarkReelUnplayable?.(post, { clearCachedBlob: true, triggerHelper: shouldTriggerHelper });
                 } else {
+                  setLiveVideoUrl(null);
                   setVideoLoadError(true);
-                  if (helperConnected && onRecaptureWithHelper && !helperRecaptureAttemptedRef.current.has(post.id)) {
+                  const retryKey = `${post.id}:retry`;
+                  if (autoResolveAttemptedRef.current.has(retryKey) && helperConnected && onRecaptureWithHelper && !helperRecaptureAttemptedRef.current.has(post.id)) {
                     helperRecaptureAttemptedRef.current.add(post.id);
                     onRecaptureWithHelper(post);
                   }
@@ -1903,6 +1906,19 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             </>
           ) : null}
         </div>
+
+        {isPostDeleted(post) && (
+          <div
+            className="rounded-[10px] px-3 py-2 text-[12px] border"
+            style={{
+              backgroundColor: 'var(--ios-fill-secondary)',
+              borderColor: 'var(--ios-separator)',
+              color: 'var(--ios-secondary-label)',
+            }}
+          >
+            Deleted on Instagram — skipped from future syncs
+          </div>
+        )}
 
         {/* Collections */}
         <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--ios-separator)' }}>

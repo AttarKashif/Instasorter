@@ -16,8 +16,10 @@ const CHALLENGE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_SESSIONS = 500;
 const MAX_CHALLENGES = 500;
 const MAX_TWO_FACTOR_ATTEMPTS = 5;
-const MAX_AUTH_CONCURRENCY_PER_SESSION = 2;
-const AUTH_REQUEST_SPACING_MS = 120;
+const MAX_AUTH_CONCURRENCY_PER_SESSION = 1;
+const AUTH_REQUEST_SPACING_MS = 4000;
+const AUTH_RATE_LIMIT_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
+const AUTH_CHECKPOINT_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 const RATE_LIMITS = {
   login: { windowMs: 5 * 60 * 1000, maxAttempts: 8 },
@@ -59,6 +61,7 @@ export interface IgWebSessionEntry {
   lastSuccessAt?: number;
   lastErrorCode?: IgAuthErrorCode | null;
   needsReconnect?: boolean;
+  cooldownUntil?: number;
   successfulFetchCount: number;
   authErrorCount: number;
 }
@@ -212,12 +215,24 @@ export function inspectAuthResponseStatus(
         };
         const msg = String(parsed.message || '').toLowerCase();
         const errType = String(parsed.error_type || '').toLowerCase();
+        const anyJson = parsed as Record<string, unknown>;
+        const feedbackMsg = String(anyJson.feedback_message || anyJson.feedback_title || '').toLowerCase();
+        const combinedMsg = `${msg} ${errType} ${feedbackMsg}`;
         if (
           parsed.checkpoint_url ||
-          msg.includes('checkpoint_required') ||
-          msg.includes('challenge_required') ||
-          errType.includes('checkpoint') ||
-          msg.includes('consent_required')
+          anyJson.spam === true ||
+          combinedMsg.includes('checkpoint_required') ||
+          combinedMsg.includes('challenge_required') ||
+          combinedMsg.includes('feedback_required') ||
+          combinedMsg.includes('sentry_block') ||
+          combinedMsg.includes('automated') ||
+          combinedMsg.includes('suspicious') ||
+          combinedMsg.includes('compromised') ||
+          combinedMsg.includes('restrict certain activity') ||
+          combinedMsg.includes('action blocked') ||
+          combinedMsg.includes('try again later') ||
+          combinedMsg.includes('checkpoint') ||
+          combinedMsg.includes('consent_required')
         ) {
           return 'checkpoint_required';
         }
@@ -229,7 +244,7 @@ export function inspectAuthResponseStatus(
         ) {
           return 'session_expired';
         }
-        if (msg.includes('please wait a few minutes') || msg.includes('rate_limit')) {
+        if (combinedMsg.includes('please wait a few minutes') || combinedMsg.includes('rate_limit')) {
           return 'rate_limited';
         }
       } catch {
@@ -249,7 +264,11 @@ export function inspectAuthResponseStatus(
         if (
           lower.includes('/challenge/') ||
           lower.includes('checkpoint_required') ||
-          lower.includes('action="/challenge')
+          lower.includes('action="/challenge') ||
+          lower.includes('automated behavior') ||
+          lower.includes('automated behaviour') ||
+          lower.includes('we suspect automated') ||
+          lower.includes('restrict certain activity')
         ) {
           return 'checkpoint_required';
         }
@@ -499,11 +518,22 @@ export function recordWebSessionAuthIssue(
   headers?: Headers
 ): void {
   if (headers) updateWebSessionCookies(entry, headers);
+  const now = Date.now();
   entry.lastErrorCode = code;
   entry.authErrorCount += 1;
   if (code === 'session_expired' || code === 'checkpoint_required') {
     entry.needsReconnect = true;
   }
+  if (code === 'checkpoint_required') {
+    entry.cooldownUntil = Math.max(entry.cooldownUntil || 0, now + AUTH_CHECKPOINT_COOLDOWN_MS);
+  } else if (code === 'rate_limited') {
+    entry.cooldownUntil = Math.max(entry.cooldownUntil || 0, now + AUTH_RATE_LIMIT_COOLDOWN_MS);
+  }
+}
+
+export function isWebSessionCoolingDown(entry: IgWebSessionEntry | null): boolean {
+  if (!entry) return false;
+  return Boolean(entry.cooldownUntil && entry.cooldownUntil > Date.now());
 }
 
 /**
@@ -578,6 +608,7 @@ export function getPublicSessionInfo(entry: IgWebSessionEntry | null) {
     lastSuccessAt: entry.lastSuccessAt,
     lastErrorCode: entry.lastErrorCode || null,
     needsReconnect: Boolean(entry.needsReconnect),
+    cooldownUntil: entry.cooldownUntil && entry.cooldownUntil > Date.now() ? entry.cooldownUntil : undefined,
     successfulFetchCount: entry.successfulFetchCount,
   };
 }
@@ -888,100 +919,7 @@ async function verifyAuthenticatedSession(
     // Fall back to secondary check below
   }
 
-  // Secondary check: lookup own numeric ds_user_id info if available
-  const dsUserId = jar.get('ds_user_id');
-  if (dsUserId && /^\d{4,20}$/.test(dsUserId) && lastReason !== 'rate_limited') {
-    try {
-      const resp = await fetch(`https://www.instagram.com/api/v1/users/${dsUserId}/info/`, {
-        method: 'GET',
-        headers: {
-          'User-Agent': IG_MOBILE_UA,
-          Accept: 'application/json',
-          'X-IG-App-ID': IG_WEB_APP_ID,
-          ...(getCsrfFromJar(jar) ? { 'X-CSRFToken': getCsrfFromJar(jar) } : {}),
-          'X-Requested-With': 'XMLHttpRequest',
-          Cookie: buildCookieHeader(jar),
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(8_000),
-      });
-      mergeSetCookiesIntoJar(jar, resp.headers);
-      wwwClaim = captureWwwClaim(resp.headers) || wwwClaim;
-      if (resp.status >= 300 && resp.status < 400) {
-        const redirReason = isInstagramChallengeOrLoginLocation(resp.headers.get('location'));
-        if (redirReason) return { valid: false, reason: redirReason };
-      }
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          user?: { username?: string; full_name?: string; pk?: string | number };
-        };
-        if (json?.user?.username) {
-          return {
-            valid: true,
-            username: String(json.user.username).replace(/^@/, ''),
-            fullName: json.user.full_name ? String(json.user.full_name) : undefined,
-            userId: dsUserId,
-            wwwClaim,
-            lsdToken,
-            rolloutHash,
-          };
-        }
-      }
-    } catch {
-      // Fallback check below
-    }
-  }
-
-  // Tertiary check: web_profile_info probe (confirms session works for web API calls)
-  if (lastReason !== 'checkpoint_required') {
-    try {
-      const resp = await fetch(
-        'https://www.instagram.com/api/v1/users/web_profile_info/?username=instagram',
-        {
-          method: 'GET',
-          headers: {
-            'User-Agent': IG_DESKTOP_UA,
-            Accept: 'application/json',
-            'X-IG-App-ID': IG_WEB_APP_ID,
-            'X-ASBD-ID': IG_ASBD_ID,
-            'X-IG-WWW-Claim': wwwClaim || '0',
-            ...(getCsrfFromJar(jar) ? { 'X-CSRFToken': getCsrfFromJar(jar) } : {}),
-            'X-Requested-With': 'XMLHttpRequest',
-            Referer: 'https://www.instagram.com/instagram/',
-            Cookie: buildCookieHeader(jar),
-          },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(8_000),
-        }
-      );
-      mergeSetCookiesIntoJar(jar, resp.headers);
-      wwwClaim = captureWwwClaim(resp.headers) || wwwClaim;
-      if (resp.status >= 300 && resp.status < 400) {
-        const redirReason = isInstagramChallengeOrLoginLocation(resp.headers.get('location'));
-        if (redirReason) return { valid: false, reason: redirReason };
-      }
-      if (resp.status === 429) {
-        return { valid: false, reason: 'rate_limited' };
-      }
-      if (resp.ok) {
-        return {
-          valid: true,
-          username: dsUserId ? `user_${dsUserId}` : 'instagram_user',
-          userId: dsUserId,
-          wwwClaim,
-          lsdToken,
-          rolloutHash,
-        };
-      }
-      if (resp.status === 401 || resp.status === 403) {
-        sawExplicitRejection = true;
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  // Only report session_expired when Instagram explicitly rejected the session; otherwise mark transient
+  // Only run a single authenticated check to avoid triggering automated-behavior warnings.
   return {
     valid: false,
     reason: lastReason || (sawExplicitRejection ? 'session_expired' : 'transient'),

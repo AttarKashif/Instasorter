@@ -108,10 +108,10 @@ export const IosSheet: React.FC<IosSheetProps> = ({
             onClick={e => e.stopPropagation()}
           >
             <motion.div
-              className="w-full rounded-t-[28px] sm:rounded-[26px] overflow-hidden flex flex-col max-h-[90dvh] will-change-transform"
+              className="w-full rounded-t-[20px] sm:rounded-[16px] overflow-hidden flex flex-col max-h-[90dvh] will-change-transform"
               style={{
                 y: isDesktop ? 0 : sheetSwipe.y,
-                backgroundColor: 'var(--ios-bg)',
+                backgroundColor: 'var(--ios-surface)',
                 border: '1px solid var(--ios-separator)',
                 boxShadow: 'var(--ios-shadow-sheet)',
               }}
@@ -127,7 +127,7 @@ export const IosSheet: React.FC<IosSheetProps> = ({
 
               {/* Sheet Navigation Bar */}
               <div
-                className="px-4 py-2.5 flex items-center justify-between gap-2 border-b shrink-0"
+                className="px-4 sm:px-5 py-3 flex items-center justify-between gap-2 border-b shrink-0"
                 style={{
                   backgroundColor: 'var(--ios-surface)',
                   borderColor: 'var(--ios-separator)',
@@ -138,8 +138,8 @@ export const IosSheet: React.FC<IosSheetProps> = ({
                     <button
                       type="button"
                       onClick={onClose}
-                      className="text-sm font-medium min-h-[44px] sm:min-h-[36px] px-1 flex items-center active:opacity-60 transition-opacity"
-                      style={{ color: 'var(--ios-blue)' }}
+                      className="text-[13px] font-medium min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
+                      style={{ color: 'var(--ios-secondary-label)' }}
                     >
                       Cancel
                     </button>
@@ -158,7 +158,7 @@ export const IosSheet: React.FC<IosSheetProps> = ({
                     <button
                       type="button"
                       onClick={onClose}
-                      className="text-sm font-semibold min-h-[44px] sm:min-h-[36px] px-1 flex items-center active:opacity-60 transition-opacity"
+                      className="text-[13px] font-semibold min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
                       style={{ color: 'var(--ios-blue)' }}
                     >
                       Done

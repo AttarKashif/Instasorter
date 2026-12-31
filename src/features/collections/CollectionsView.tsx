@@ -67,6 +67,7 @@ interface CollectionsViewProps {
   onToggleFavorite: (id: string) => void;
   onDeletePost: (id: string) => void;
   onUpdateCollections: (postId: string, collectionIds: string[]) => void;
+  onUpdatePost?: (updated: Post) => void;
   onSelectPost: (post: Post, contextPosts?: Post[], highlightQuery?: string) => void;
   onSelectCreator?: (creatorUsername: string) => void;
   onRefreshPost?: (post: Post) => void;
@@ -484,6 +485,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   onToggleFavorite,
   onDeletePost,
   onUpdateCollections,
+  onUpdatePost,
   onSelectPost,
   onSelectCreator,
   onRefreshPost,
@@ -517,6 +519,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   >({});
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('grid');
+  const [localFocusPostId, setLocalFocusPostId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [newColName, setNewColName] = useState('');
   const [newColDesc, setNewColDesc] = useState('');
@@ -1068,13 +1071,20 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                 onToggleFavorite={onToggleFavorite}
                 onDelete={onDeletePost}
                 onUpdateCollections={onUpdateCollections}
-                onSelectPost={post => onSelectPost(post, visiblePosts, collectionSearch)}
+                onUpdatePost={onUpdatePost}
+                onSelectPost={post => {
+                  setLayoutMode('feed');
+                  setLocalFocusPostId(post.id);
+                  onSelectPost(post, visiblePosts, collectionSearch);
+                }}
                 onSelectCreator={onSelectCreator}
                 onRefreshPost={onRefreshPost}
                 onRecheckCachedMedia={onRecheckCachedMedia}
                 highlightQuery={collectionSearch}
                 onTagClick={tag => setCollectionSearch(tag)}
                 inspectedPostId={inspectedPostId}
+                focusPostId={localFocusPostId}
+                onFocusPostConsumed={() => setLocalFocusPostId(null)}
               />
             ) : (
               <div className="text-center py-20 px-4 space-y-3">
@@ -1474,13 +1484,20 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                 onToggleFavorite={onToggleFavorite}
                 onDelete={onDeletePost}
                 onUpdateCollections={onUpdateCollections}
-                onSelectPost={post => onSelectPost(post, visiblePosts, collectionSearch)}
+                onUpdatePost={onUpdatePost}
+                onSelectPost={post => {
+                  setLayoutMode('feed');
+                  setLocalFocusPostId(post.id);
+                  onSelectPost(post, visiblePosts, collectionSearch);
+                }}
                 onSelectCreator={onSelectCreator}
                 onRefreshPost={onRefreshPost}
                 onRecheckCachedMedia={onRecheckCachedMedia}
                 highlightQuery={collectionSearch}
                 onTagClick={tag => setCollectionSearch(tag)}
                 inspectedPostId={inspectedPostId}
+                focusPostId={localFocusPostId}
+                onFocusPostConsumed={() => setLocalFocusPostId(null)}
               />
             ) : (
               <div className="text-center py-20 px-4 space-y-3">
@@ -1795,13 +1812,20 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                 onToggleFavorite={onToggleFavorite}
                 onDelete={onDeletePost}
                 onUpdateCollections={onUpdateCollections}
-                onSelectPost={post => onSelectPost(post, visiblePosts, collectionSearch)}
+                onUpdatePost={onUpdatePost}
+                onSelectPost={post => {
+                  setLayoutMode('feed');
+                  setLocalFocusPostId(post.id);
+                  onSelectPost(post, visiblePosts, collectionSearch);
+                }}
                 onSelectCreator={onSelectCreator}
                 onRefreshPost={onRefreshPost}
                 onRecheckCachedMedia={onRecheckCachedMedia}
                 highlightQuery={collectionSearch}
                 onTagClick={tag => setCollectionSearch(tag)}
                 inspectedPostId={inspectedPostId}
+                focusPostId={localFocusPostId}
+                onFocusPostConsumed={() => setLocalFocusPostId(null)}
               />
             ) : (
               <div className="text-center py-20 px-4 space-y-3">

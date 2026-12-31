@@ -12,7 +12,9 @@ import {
   CreatorMeta,
   AutoTagRule,
 } from './types';
-import { WorkspaceShell, IosTheme } from './components/layout/WorkspaceShell';
+import { WorkspaceShell, IosTheme, InboxPreset } from './components/layout/WorkspaceShell';
+import { SyncHubDrawer } from './components/layout/SyncHubDrawer';
+import { TriageStudioModal } from './components/ui/TriageStudioModal';
 import { ViewTransition } from './components/layout/ViewTransition';
 import { DashboardView } from './features/dashboard/DashboardView';
 import { CreatorsView } from './features/creators/CreatorsView';
@@ -29,7 +31,6 @@ const ImportView = React.lazy(() =>
 const StorageView = React.lazy(() =>
   import('./features/storage/StorageView').then(m => ({ default: m.StorageView }))
 );
-import { PostViewerModal } from './components/ui/PostViewerModal';
 import { DEFAULT_STORAGE_SETTINGS, localDb } from './storage/indexedDbStore';
 import { bulkImporter, ImportProgressSnapshot } from './import/bulkImporter';
 import { mediaPipeline, MediaQueueSnapshot, MediaCompletionEvent } from './media/mediaPipeline';
@@ -53,7 +54,6 @@ import {
 import { BrowserHelperCard } from './components/ui/BrowserHelperCard';
 import {
   HELPER_APP_SOURCE,
-  HELPER_MAX_BATCH_SIZE,
   HELPER_MSG_SOURCE,
   HELPER_VERSION,
   HelperCapturedPost,
@@ -65,6 +65,19 @@ import {
   sanitizeSkippedItems,
   validateHelperCapturedPost,
 } from './utils/browserHelperExtension';
+import {
+  HelperSafetyRules,
+  HelperSafetyState,
+  getHelperSafetyStatus,
+  loadHelperSafetyRules,
+  loadHelperSafetyState,
+  recordHelperBatchCompleted,
+  recordHelperFetchAttempt,
+  recordHelperRiskCooldown,
+  saveHelperSafetyRules,
+  saveHelperSafetyState,
+} from './utils/helperSafety';
+import { summarizeLibraryFetchFlow } from './utils/fetchFlow';
 import { IosSheet } from './components/ios/IosSheet';
 import { BackupDiffModal, ConflictResolution } from './components/ui/BackupDiffModal';
 import {
@@ -83,7 +96,7 @@ import {
 } from './utils/exportLibrary';
 import { applyAutoRulesToLibrary, applyAutoRulesToPost } from './utils/autoRules';
 import { runWorkerDuplicateScan } from './search/workerClient';
-import { isPostVideo, isReelPlayable, isVideoMediaUrl } from './utils/instagram';
+import { isPostDeleted, isPostVideo, isReelPlayable, isVideoMediaUrl } from './utils/instagram';
 import { findDuplicatePosts, mergeDuplicateGroup } from './utils/libraryTools';
 import { Link as LinkIcon, Layers, RefreshCw, AlertCircle, CheckCircle2, Bookmark, Instagram, ChevronDown, ChevronUp, Loader2, Pause, Play, Square } from 'lucide-react';
 
@@ -132,12 +145,13 @@ const VIEW_TO_HASH: Record<ViewMode, string> = {
 };
 
 function getInitialViewFromHash(): ViewMode {
-  if (typeof window === 'undefined') return 'dashboard';
+  if (typeof window === 'undefined') return 'offline';
   const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+  if (!raw) return 'offline';
   const entry = (Object.entries(VIEW_TO_HASH) as [ViewMode, string][]).find(
     ([, hash]) => hash === raw
   );
-  return entry ? entry[0] : 'dashboard';
+  return entry ? entry[0] : 'offline';
 }
 
 function getDocumentTitleForView(mode: ViewMode): string {
@@ -207,9 +221,7 @@ export function App() {
     byteSize: number;
   } | null>(null);
   const driveReminderShownRef = useRef(false);
-  const [selectedPost, setSelectedPost] = useState<Post | null>(null);
-  const [viewerPostIds, setViewerPostIds] = useState<string[]>([]);
-  const [viewerHighlightQuery, setViewerHighlightQuery] = useState('');
+  const [focusPostId, setFocusPostId] = useState<string | null>(null);
   const [pendingCollectionId, setPendingCollectionId] = useState<string | null>(null);
 
   const [showAddUrlModal, setShowAddUrlModal] = useState(false);
@@ -253,6 +265,9 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showSyncHub, setShowSyncHub] = useState(false);
+  const [showTriageStudio, setShowTriageStudio] = useState(false);
+  const [activeInboxPreset, setActiveInboxPreset] = useState<InboxPreset>('all');
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTagManager, setShowTagManager] = useState(false);
   const [externalTagFilter, setExternalTagFilter] = useState<string | null>(null);
@@ -272,19 +287,32 @@ export function App() {
   const [helperPendingQueueCount, setHelperPendingQueueCount] = useState(0);
   const [helperLastSkipped, setHelperLastSkipped] = useState<HelperSkippedItem[]>([]);
   const [helperDiagnostics, setHelperDiagnostics] = useState<HelperDiagnosticsResult | null>(null);
-  const [helperAutoFetch, setHelperAutoFetch] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('instasorter_helper_autofetch_v1');
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
-  });
+  const [helperAutoFetch, setHelperAutoFetch] = useState<boolean>(false);
+  const [helperSafetyRules, setHelperSafetyRules] = useState<HelperSafetyRules>(() => loadHelperSafetyRules());
+  const [helperSafetyState, setHelperSafetyState] = useState<HelperSafetyState>(() => loadHelperSafetyState());
+  const [safetyClockNow, setSafetyClockNow] = useState<number>(() => Date.now());
   const collectionsRef = useRef<Collection[]>(collections);
   collectionsRef.current = collections;
   const autoAttemptedUrlsRef = useRef<Set<string>>(new Set());
   const helperSyncActiveRef = useRef(false);
   helperSyncActiveRef.current = Boolean(helperSyncProgress?.active);
+  const helperSafetyRulesRef = useRef<HelperSafetyRules>(helperSafetyRules);
+  helperSafetyRulesRef.current = helperSafetyRules;
+  const helperSafetyStateRef = useRef<HelperSafetyState>(helperSafetyState);
+  helperSafetyStateRef.current = helperSafetyState;
+
+  const helperSafetyStatus = useMemo(
+    () => getHelperSafetyStatus(helperSafetyState, helperSafetyRules, safetyClockNow),
+    [helperSafetyState, helperSafetyRules, safetyClockNow]
+  );
+
+  useEffect(() => {
+    if (helperSafetyStatus.cooldownRemainingMs <= 0) return;
+    const interval = window.setInterval(() => {
+      setSafetyClockNow(Date.now());
+    }, helperSafetyStatus.cooldownRemainingMs < 10 * 60 * 1000 ? 1000 : 15_000);
+    return () => window.clearInterval(interval);
+  }, [helperSafetyStatus.cooldownRemainingMs > 0, helperSafetyStatus.cooldownUntil]);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -421,7 +449,6 @@ export function App() {
       }
       if (
         inInput ||
-        selectedPost ||
         showAddUrlModal ||
         showCommandPalette ||
         showShortcuts ||
@@ -447,7 +474,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedPost, showAddUrlModal, showCommandPalette, showShortcuts, showTagManager]);
+  }, [showAddUrlModal, showCommandPalette, showShortcuts, showTagManager]);
 
   const refreshHistoryAndCheckpoints = async () => {
     const [hist, cps] = await Promise.all([
@@ -682,11 +709,6 @@ export function App() {
         });
         return changed ? next : prev;
       });
-      setSelectedPost(curr => {
-        if (!curr) return curr;
-        const ev = batch.get(curr.id);
-        return ev ? applyMediaCompletionToPost(curr, ev) : curr;
-      });
     };
 
     const unsubImport = bulkImporter.subscribe(snap => {
@@ -735,6 +757,26 @@ export function App() {
 
   const indexStats = searchIndexRef.current.getStats();
   const offlineReadyCount = indexStats.offlineReady;
+  const { unsortedCount, favoritesCount, needsRefreshCount, cachedMediaBytesTotal } = useMemo(() => {
+    let unsorted = 0;
+    let favs = 0;
+    let refresh = 0;
+    let bytes = 0;
+    for (const p of posts) {
+      if (!p.collectionIds || p.collectionIds.length === 0) unsorted++;
+      if (p.isFavorite) favs++;
+      if (p.mediaStatus === 'failed' || p.mediaStatus === 'not_available' || p.isPartialMetadata) {
+        refresh++;
+      }
+      if (p.mediaSizeBytes && p.mediaSizeBytes > 0) bytes += p.mediaSizeBytes;
+    }
+    return {
+      unsortedCount: unsorted,
+      favoritesCount: favs,
+      needsRefreshCount: refresh,
+      cachedMediaBytesTotal: bytes,
+    };
+  }, [posts]);
 
   const handleToggleFavorite = useCallback(
     async (id: string) => {
@@ -762,7 +804,6 @@ export function App() {
       const snapshot = postsRef.current.find(p => p.id === id);
       mediaPipeline.cancelJob(id);
       setPosts(prev => prev.filter(p => p.id !== id));
-      setSelectedPost(curr => (curr?.id === id ? null : curr));
       await localDb.deleteBookmark(id);
       if (snapshot) {
         pushToast({
@@ -785,7 +826,6 @@ export function App() {
       const removedFromCollection =
         (snapshot.collectionIds?.length || 0) > collectionIds.length;
       setPosts(prev => prev.map(p => (p.id === postId ? target : p)));
-      setSelectedPost(curr => (curr?.id === postId ? target : curr));
       await localDb.putBookmark(target);
       if (removedFromCollection) {
         pushToast({
@@ -793,7 +833,6 @@ export function App() {
           onUndo: () => {
             void localDb.putBookmark(snapshot);
             setPosts(prev => prev.map(p => (p.id === postId ? snapshot : p)));
-            setSelectedPost(curr => (curr?.id === postId ? snapshot : curr));
           },
         });
       }
@@ -803,7 +842,6 @@ export function App() {
 
   const handleUpdatePost = useCallback(async (updated: Post) => {
     setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
-    setSelectedPost(curr => (curr?.id === updated.id ? updated : curr));
     await localDb.putBookmark(updated);
   }, []);
 
@@ -814,11 +852,6 @@ export function App() {
           ? { ...p, mediaStatus: 'pending', thumbnailStatus: 'queued', mediaError: undefined }
           : p
       )
-    );
-    setSelectedPost(curr =>
-      curr && curr.id === post.id
-        ? { ...curr, mediaStatus: 'pending', thumbnailStatus: 'queued', mediaError: undefined }
-        : curr
     );
     mediaPipeline.enqueuePost(post, 1, true);
   }, []);
@@ -877,7 +910,6 @@ export function App() {
         };
         await localDb.putBookmark(updated);
         setPosts(prev => prev.map(p => (p.id === postId ? updated : p)));
-        setSelectedPost(curr => (curr?.id === postId ? updated : curr));
       }
 
       mediaPipeline.notifyCustomCoverSaved(postId, file.size, mimeType);
@@ -889,25 +921,10 @@ export function App() {
     [pushToast, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
   );
 
-  const blockedPostsForHelper = useMemo(() => {
-    const rank = (p: Post) => {
-      const code = p.fetchDiagnostic?.reasonCode;
-      if (code === 'age_restricted') return 0;
-      if (code === 'private_or_login') return 1;
-      if (isPostVideo(p) && !isReelPlayable(p)) return 2;
-      if (p.mediaStatus === 'not_available') return 3;
-      return 4;
-    };
-    return posts
-      .filter(
-        p =>
-          Boolean(p.canonicalUrl) &&
-          (p.mediaStatus === 'not_available' ||
-            p.mediaStatus === 'failed' ||
-            (isPostVideo(p) && !isReelPlayable(p)))
-      )
-      .sort((a, b) => rank(a) - rank(b));
-  }, [posts]);
+  const fetchFlowSummary = useMemo(() => summarizeLibraryFetchFlow(posts), [posts]);
+  const deletedPostsCount = fetchFlowSummary.deleted;
+  const blockedPostsForHelper = fetchFlowSummary.eligibleForExtension;
+  const waitingForScraperCount = fetchFlowSummary.waitingForPublic;
 
   const ensureCollectionByHint = useCallback(async (rawHint?: string): Promise<string | null> => {
     const clean = (rawHint || '').trim().replace(/\s+/g, ' ').slice(0, 60);
@@ -1214,6 +1231,13 @@ export function App() {
                     mediaSizeBytes: cachedBytes,
                     hasThumbBlob: true,
                   }
+                : hasValidIncomingVideoUrl && hasPosterBlob
+                ? {
+                    mediaStatus: 'cached' as const,
+                    thumbnailStatus: 'loaded' as const,
+                    hasPosterBlob: true,
+                    mediaError: undefined,
+                  }
                 : {
                     mediaStatus: hasValidIncomingVideoUrl ? ('pending' as const) : ('not_available' as const),
                     thumbnailStatus: hasPosterBlob ? ('loaded' as const) : existing.thumbnailStatus,
@@ -1233,7 +1257,10 @@ export function App() {
           toUpdate.push(updated);
           if (cachedBytes > 0 && cachedMime && (!isVideoPost || hasVideoCache)) {
             mediaPipeline.notifyCustomCoverSaved(updated.id, cachedBytes, cachedMime);
-          } else if (refs.length > 0 && (!isVideoPost || hasValidIncomingVideoUrl)) {
+          } else if (
+            refs.length > 0 &&
+            (!isVideoPost || (hasValidIncomingVideoUrl && !hasPosterBlob))
+          ) {
             toQueue.push(updated);
           }
         } else {
@@ -1282,7 +1309,7 @@ export function App() {
             lastAccessedAt: now,
             bookmarkStatus: 'imported',
             mediaStatus: isVideoPost
-              ? hasVideoCache
+              ? hasVideoCache || (hasValidIncomingVideoUrl && hasPosterBlob)
                 ? 'cached'
                 : hasValidIncomingVideoUrl
                 ? 'pending'
@@ -1313,7 +1340,10 @@ export function App() {
           toCreate.push(ruled);
           if (cachedBytes > 0 && cachedMime && (!isVideoPost || hasVideoCache)) {
             mediaPipeline.notifyCustomCoverSaved(ruled.id, cachedBytes, cachedMime);
-          } else if (refs.length > 0 && (!isVideoPost || hasValidIncomingVideoUrl)) {
+          } else if (
+            refs.length > 0 &&
+            (!isVideoPost || (hasValidIncomingVideoUrl && !hasPosterBlob))
+          ) {
             toQueue.push(ruled);
           }
         }
@@ -1325,9 +1355,8 @@ export function App() {
         const updatedMap = new Map(toUpdate.map(p => [p.id, p]));
         setPosts(prev => {
           const merged = updatedMap.size > 0 ? prev.map(p => updatedMap.get(p.id) || p) : prev;
-          return toCreate.length > 0 ? [...toCreate, ...merged] : merged;
+          return toCreate.length > 0 ? [...merged, ...toCreate] : merged;
         });
-        setSelectedPost(curr => (curr ? updatedMap.get(curr.id) || curr : curr));
         for (const p of toQueue) {
           mediaPipeline.enqueuePost(p, 1, true);
         }
@@ -1346,68 +1375,137 @@ export function App() {
     );
   }, []);
 
-  const handleToggleHelperAutoFetch = useCallback((enabled: boolean) => {
-    setHelperAutoFetch(enabled);
+  const handleToggleHelperAutoFetch = useCallback((_enabled: boolean) => {
+    // Locked off to prevent Instagram "automated behaviour" warnings.
+    setHelperAutoFetch(false);
     try {
-      localStorage.setItem('instasorter_helper_autofetch_v1', String(enabled));
+      localStorage.setItem('instasorter_helper_autofetch_v2', 'false');
     } catch {}
-    if (enabled) {
-      autoAttemptedUrlsRef.current.clear();
-    }
+    pushToast({
+      message: 'Automatic account fetching stays off to help protect your Instagram account. Use manual sync only.',
+    });
+  }, [pushToast]);
+
+  const handleUpdateHelperSafetyRules = useCallback((next: HelperSafetyRules) => {
+    const saved = saveHelperSafetyRules(next);
+    setHelperSafetyRules(saved);
+    setSafetyClockNow(Date.now());
   }, []);
 
+  const dispatchHelperSync = useCallback(
+    (trigger: 'manual' | 'auto'): boolean => {
+      if (trigger === 'auto') return false;
+      if (typeof window === 'undefined' || helperSyncActiveRef.current) return false;
+      const now = Date.now();
+      const status = getHelperSafetyStatus(
+        helperSafetyStateRef.current,
+        helperSafetyRulesRef.current,
+        now
+      );
+      setSafetyClockNow(now);
+      if (!status.canFetch) {
+        if (trigger === 'manual') {
+          pushToast({
+            message:
+              status.blockMessage ||
+              'Account protection cooldown is active. Please wait before syncing again.',
+            tone: 'error',
+          });
+        }
+        return false;
+      }
+
+      const pool = blockedPostsForHelper
+        .map(p => p.canonicalUrl)
+        .filter((u): u is string => Boolean(u) && (trigger === 'manual' || !autoAttemptedUrlsRef.current.has(u)));
+      const urls = pool.slice(0, status.allowedNow);
+
+      if (urls.length === 0) {
+        if (trigger === 'manual') {
+          pushToast({
+            message: 'No confirmed unavailable posts waiting. Public posts load without your account.',
+          });
+        }
+        return false;
+      }
+
+      if (trigger === 'manual') {
+        autoAttemptedUrlsRef.current.clear();
+        setHelperLastSkipped([]);
+        setHelperPendingQueueCount(0);
+      }
+      for (const u of urls) autoAttemptedUrlsRef.current.add(u);
+
+      setHelperSyncProgress({
+        active: true,
+        paused: false,
+        total: urls.length,
+        completed: 0,
+        captured: 0,
+        failed: 0,
+      });
+      window.postMessage(
+        {
+          source: HELPER_APP_SOURCE,
+          version: HELPER_VERSION,
+          type: 'helper_start_sync',
+          payload: { urls, safetyRules: helperSafetyRulesRef.current },
+        },
+        window.location.origin
+      );
+      pushToast({
+        message:
+          trigger === 'manual'
+            ? `Trying ${urls.length} unavailable ${urls.length === 1 ? 'post' : 'posts'} safely (${helperSafetyRulesRef.current.minDelaySec}s+ gap)…`
+            : `Trying ${urls.length} unavailable ${urls.length === 1 ? 'post' : 'posts'} safely after public fetcher…`,
+      });
+      return true;
+    },
+    [blockedPostsForHelper, pushToast]
+  );
+
   const handleStartHelperSync = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    const urls = blockedPostsForHelper.slice(0, HELPER_MAX_BATCH_SIZE).map(p => p.canonicalUrl);
-    if (urls.length === 0) {
-      pushToast({ message: 'No blocked posts waiting to sync.' });
-      return;
-    }
-    // Manual sync clears cooldown so all currently blocked posts are re-attempted
-    autoAttemptedUrlsRef.current.clear();
-    for (const u of urls) autoAttemptedUrlsRef.current.add(u);
-    setHelperLastSkipped([]);
-    setHelperPendingQueueCount(0);
-    setHelperSyncProgress({
-      active: true,
-      paused: false,
-      total: urls.length,
-      completed: 0,
-      captured: 0,
-      failed: 0,
-    });
-    window.postMessage(
-      {
-        source: HELPER_APP_SOURCE,
-        version: HELPER_VERSION,
-        type: 'helper_start_sync',
-        payload: { urls },
-      },
-      window.location.origin
-    );
-    pushToast({
-      message: `Syncing ${urls.length} blocked ${urls.length === 1 ? 'post' : 'posts'} using your browser…`,
-    });
-  }, [blockedPostsForHelper, pushToast]);
+    dispatchHelperSync('manual');
+  }, [dispatchHelperSync]);
 
   const handleResumeSavedHelperQueue = useCallback(() => {
     if (typeof window === 'undefined') return;
+    const now = Date.now();
+    const status = getHelperSafetyStatus(helperSafetyStateRef.current, helperSafetyRulesRef.current, now);
+    setSafetyClockNow(now);
+    if (!status.canFetch) {
+      pushToast({
+        message: status.blockMessage || 'Account protection cooldown is active. Please wait before resuming.',
+        tone: 'error',
+      });
+      return;
+    }
     setHelperPendingQueueCount(0);
     window.postMessage(
       { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_resume_saved_queue' },
       window.location.origin
     );
-    pushToast({ message: 'Resuming unfinished Browser Helper queue…' });
+    pushToast({ message: `Resuming up to ${status.allowedNow} queued posts safely…` });
   }, [pushToast]);
 
   const handleRetryHelperSkipped = useCallback(() => {
     if (typeof window === 'undefined') return;
+    const now = Date.now();
+    const status = getHelperSafetyStatus(helperSafetyStateRef.current, helperSafetyRulesRef.current, now);
+    setSafetyClockNow(now);
+    if (!status.canFetch) {
+      pushToast({
+        message: status.blockMessage || 'Account protection cooldown is active. Please wait before retrying.',
+        tone: 'error',
+      });
+      return;
+    }
     autoAttemptedUrlsRef.current.clear();
     window.postMessage(
       { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_retry_skipped' },
       window.location.origin
     );
-    pushToast({ message: 'Retrying skipped posts…' });
+    pushToast({ message: `Retrying up to ${status.allowedNow} skipped posts safely…` });
   }, [pushToast]);
 
   const handlePauseHelperSync = useCallback(() => {
@@ -1453,19 +1551,119 @@ export function App() {
     );
   }, []);
 
+  const markPostsDeleted = useCallback(async (items: { shortcode?: string; url?: string }[]) => {
+    if (!items || items.length === 0) return;
+    const scSet = new Set<string>();
+    const urlSet = new Set<string>();
+    for (const item of items) {
+      if (item.shortcode) scSet.add(item.shortcode);
+      if (item.url) {
+        urlSet.add(item.url);
+        const extracted = extractShortcode(item.url);
+        if (extracted) scSet.add(extracted);
+      }
+    }
+    if (scSet.size === 0 && urlSet.size === 0) return;
+    const now = Date.now();
+    const changed: Post[] = [];
+    for (const p of postsRef.current) {
+      if (isPostDeleted(p)) continue;
+      if (
+        (p.shortcode && scSet.has(p.shortcode)) ||
+        (p.canonicalUrl && urlSet.has(p.canonicalUrl)) ||
+        (p.postUrl && urlSet.has(p.postUrl))
+      ) {
+        changed.push({
+          ...p,
+          mediaStatus: 'not_available',
+          mediaUrl: undefined,
+          mediaError: 'Deleted on Instagram — skipped from future syncs.',
+          fetchDiagnostic: {
+            ...p.fetchDiagnostic,
+            strategy: 'browser-helper',
+            statusType: 'deleted',
+            reasonCode: 'deleted_404',
+            errorReason: 'Post was deleted or no longer exists on Instagram.',
+            fetchedAt: now,
+          },
+        });
+      }
+    }
+    if (changed.length === 0) return;
+    await localDb.bulkPutBookmarks(changed);
+    const updatedMap = new Map(changed.map(p => [p.id, p]));
+    setPosts(prev => prev.map(p => updatedMap.get(p.id) || p));
+  }, []);
+
+  const handleRecheckDeletedPosts = useCallback(async () => {
+    const targets = postsRef.current.filter(isPostDeleted);
+    if (targets.length === 0) return;
+    const clearedShortcodes = targets.map(p => p.shortcode).filter(Boolean);
+    const resetPosts: Post[] = targets.map(p => ({
+      ...p,
+      mediaStatus: 'not_available',
+      mediaError: undefined,
+      fetchDiagnostic: p.fetchDiagnostic
+        ? {
+            ...p.fetchDiagnostic,
+            statusType: 'error',
+            reasonCode: 'not_found',
+            errorReason: undefined,
+          }
+        : undefined,
+    }));
+    await localDb.bulkPutBookmarks(resetPosts);
+    const updatedMap = new Map(resetPosts.map(p => [p.id, p]));
+    setPosts(prev => prev.map(p => updatedMap.get(p.id) || p));
+    for (const p of resetPosts) {
+      if (p.canonicalUrl) autoAttemptedUrlsRef.current.delete(p.canonicalUrl);
+    }
+    if (typeof window !== 'undefined') {
+      window.postMessage(
+        {
+          source: HELPER_APP_SOURCE,
+          version: HELPER_VERSION,
+          type: 'helper_clear_deleted',
+          payload: { shortcodes: clearedShortcodes },
+        },
+        window.location.origin
+      );
+    }
+    pushToast({
+      message: `Re-enabled ${resetPosts.length} deleted ${resetPosts.length === 1 ? 'post' : 'posts'} for re-checking.`,
+    });
+  }, [pushToast]);
+
   const handleRecapturePostWithHelper = useCallback(
-    (post: Post) => {
+    (post: Post, force = false) => {
       if (typeof window === 'undefined' || !post.canonicalUrl) return;
+      const now = Date.now();
+      const status = getHelperSafetyStatus(
+        helperSafetyStateRef.current,
+        helperSafetyRulesRef.current,
+        now
+      );
+      setSafetyClockNow(now);
+      if (!status.canFetch) {
+        pushToast({
+          message:
+            status.blockMessage ||
+            'Account protection cooldown is active. Please wait before trying again.',
+          tone: 'error',
+        });
+        return;
+      }
+      setHelperSafetyState(recordHelperFetchAttempt(helperSafetyStateRef.current, 1, now));
       window.postMessage(
         {
           source: HELPER_APP_SOURCE,
           version: HELPER_VERSION,
           type: 'helper_recapture_post',
-          payload: { url: post.canonicalUrl },
+          payload: { url: post.canonicalUrl, force },
         },
         window.location.origin
       );
-      pushToast({ message: `Re-capturing ${post.shortcode || 'post'} in HD via Browser Helper…` });
+      pushToast({ message: `Trying ${post.shortcode || 'post'} safely via Browser Helper…` });
     },
     [pushToast]
   );
@@ -1479,27 +1677,27 @@ export function App() {
           // Best-effort cleanup of corrupt/unplayable video blob
         }
       }
+      // Route back through Stage 1 (public fetcher) first so the extension is only used as a last resort
       const updated: Post = {
         ...post,
         hasVideoCache: options?.clearCachedBlob ? false : post.hasVideoCache,
         mediaUrl: undefined,
-        mediaStatus: 'not_available',
-        mediaError: 'Reel video stream was unplayable — queued for re-fetch.',
+        mediaStatus: 'pending',
+        thumbnailStatus: 'queued',
+        mediaError: 'Reel stream was unplayable — retrying publicly first.',
       };
       await localDb.putBookmark(updated);
       setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
-      setSelectedPost(curr => (curr?.id === updated.id ? updated : curr));
-      if (options?.triggerHelper && helperConnected) {
-        handleRecapturePostWithHelper(updated);
-      }
+      mediaPipeline.enqueuePost(updated, 1, true);
     },
-    [helperConnected, handleRecapturePostWithHelper]
+    []
   );
 
-  // Sync library shortcodes, collection names, unavailable URLs, and theme to Browser Helper
+  // Sync library shortcodes, deleted shortcodes, collection names, capped unavailable URLs, safety rules, and theme to Browser Helper
   useEffect(() => {
     if (!helperConnected || typeof window === 'undefined') return;
     const timer = window.setTimeout(() => {
+      const cap = helperSafetyStatus.canFetch ? helperSafetyStatus.allowedNow : 0;
       window.postMessage(
         {
           source: HELPER_APP_SOURCE,
@@ -1507,10 +1705,13 @@ export function App() {
           type: 'helper_sync_library_meta',
           payload: {
             shortcodes: postsRef.current.map(p => p.shortcode).filter(Boolean).slice(0, 5000),
+            deletedShortcodes: postsRef.current.filter(isPostDeleted).map(p => p.shortcode).filter(Boolean).slice(0, 5000),
             collectionNames: collections.map(c => c.name).filter(Boolean).slice(0, 100),
-            unavailableUrls: blockedPostsForHelper
-              .slice(0, HELPER_MAX_BATCH_SIZE)
-              .map(p => p.canonicalUrl),
+            unavailableUrls:
+              cap > 0
+                ? blockedPostsForHelper.slice(0, cap).map(p => p.canonicalUrl)
+                : [],
+            safetyRules: helperSafetyRules,
             theme,
           },
         },
@@ -1518,59 +1719,27 @@ export function App() {
       );
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [helperConnected, posts.length, collections, blockedPostsForHelper, theme]);
-
-  // Automatic zero-click fetching of unavailable posts using logged-in Instagram via Browser Helper
-  useEffect(() => {
-    if (
-      !helperConnected ||
-      !helperAutoFetch ||
-      !isDbReady ||
-      helperSyncProgress?.active ||
-      typeof window === 'undefined'
-    ) {
-      return;
-    }
-    const pendingUrls = blockedPostsForHelper
-      .map(p => p.canonicalUrl)
-      .filter((u): u is string => Boolean(u) && !autoAttemptedUrlsRef.current.has(u))
-      .slice(0, HELPER_MAX_BATCH_SIZE);
-    if (pendingUrls.length === 0) return;
-
-    const timer = window.setTimeout(() => {
-      if (helperSyncActiveRef.current) return;
-      for (const u of pendingUrls) autoAttemptedUrlsRef.current.add(u);
-      setHelperSyncProgress({
-        active: true,
-        paused: false,
-        total: pendingUrls.length,
-        completed: 0,
-        captured: 0,
-        failed: 0,
-      });
-      window.postMessage(
-        {
-          source: HELPER_APP_SOURCE,
-          version: HELPER_VERSION,
-          type: 'helper_start_sync',
-          payload: { urls: pendingUrls },
-        },
-        window.location.origin
-      );
-      pushToast({
-        message: `Auto-fetching ${pendingUrls.length} unavailable ${pendingUrls.length === 1 ? 'post' : 'posts'} via Browser Helper…`,
-      });
-    }, 1800);
-
-    return () => window.clearTimeout(timer);
   }, [
     helperConnected,
-    helperAutoFetch,
-    isDbReady,
-    helperSyncProgress?.active,
+    posts.length,
+    deletedPostsCount,
+    collections,
     blockedPostsForHelper,
-    pushToast,
+    helperSafetyStatus.canFetch,
+    helperSafetyStatus.allowedNow,
+    helperSafetyRules,
+    theme,
   ]);
+
+  // Automatic account-based fetching is intentionally disabled to prevent Instagram "automated behaviour" warnings.
+  // Clear any legacy opt-in flag from earlier sessions.
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('instasorter_helper_autofetch_v2') === 'true') {
+        localStorage.setItem('instasorter_helper_autofetch_v2', 'false');
+      }
+    } catch {}
+  }, []);
 
   const handleImportHelperLinks = useCallback(
     async (rawLinks: unknown, collectionHint?: string) => {
@@ -1596,7 +1765,7 @@ export function App() {
           isReel: Boolean(canon.isReel),
           creatorUsername: 'instagram_user',
           caption: '',
-          tags: [],
+          tags: ['imported'],
           collectionIds: hintCollectionId ? [hintCollectionId] : [],
           mediaRefs: [],
           createdAt: now,
@@ -1604,7 +1773,7 @@ export function App() {
           lastAccessedAt: now,
           bookmarkStatus: 'imported',
           mediaStatus: 'pending',
-          thumbnailStatus: 'idle',
+          thumbnailStatus: 'queued',
         };
         const ruled = autoRules.length > 0 ? applyAutoRulesToPost(p, autoRules).updated : p;
         created.push(ruled);
@@ -1612,12 +1781,12 @@ export function App() {
       }
       if (created.length > 0) {
         await localDb.bulkPutBookmarks(created);
-        setPosts(prev => [...created, ...prev]);
+        setPosts(prev => [...prev, ...created]);
         for (const p of created) {
           mediaPipeline.enqueuePost(p, 1);
         }
         pushToast({
-          message: `Imported ${created.length} new ${created.length === 1 ? 'link' : 'links'}${collectionHint ? ` into "${collectionHint}"` : ''} from Browser Helper.`,
+          message: `Imported ${created.length} new ${created.length === 1 ? 'link' : 'links'}${collectionHint ? ` into "${collectionHint}"` : ''} — queued for public fetcher.`,
           tone: 'success',
         });
       } else {
@@ -1629,6 +1798,56 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const ping = () => {
+      try {
+        window.postMessage(
+          { source: HELPER_APP_SOURCE, version: HELPER_VERSION, type: 'helper_ping' },
+          window.location.origin
+        );
+      } catch {}
+    };
+
+    ping();
+    const interval = setInterval(() => {
+      ping();
+    }, helperConnected ? 12000 : 3000);
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        ping();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('focus', onVisibilityOrFocus);
+
+    let pendingCaptured: HelperCapturedPost[] = [];
+    let captureFlushTimer: number | null = null;
+    const flushCapturedBatch = () => {
+      if (captureFlushTimer !== null) {
+        window.clearTimeout(captureFlushTimer);
+        captureFlushTimer = null;
+      }
+      if (pendingCaptured.length === 0) return;
+      const batch = pendingCaptured;
+      pendingCaptured = [];
+      void handleImportHelperPosts(batch).then(({ added, updated }) => {
+        if (batch.length === 1) {
+          const single = batch[0];
+          if (added > 0) {
+            pushToast({ message: `Saved @${single.creatorUsername || 'instagram'} post from Browser Helper.`, tone: 'success' });
+          } else if (updated > 0 && !helperSyncActiveRef.current) {
+            pushToast({ message: `Updated @${single.creatorUsername || 'instagram'} post offline.`, tone: 'success' });
+          }
+        } else if (added > 0 || (updated > 0 && !helperSyncActiveRef.current)) {
+          const count = added || updated;
+          pushToast({
+            message: `Saved ${count} post${count === 1 ? '' : 's'} from Browser Helper.`,
+            tone: 'success',
+          });
+        }
+      });
+    };
+
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
       const data = event.data as {
@@ -1702,13 +1921,30 @@ export function App() {
 
       if (data.type === 'helper_sync_paused_checkpoint' && data.payload) {
         const reason = typeof data.payload.reason === 'string' ? data.payload.reason : 'checkpoint';
+        const nextReason = reason === 'rate_limit' ? 'rate_limit' : 'checkpoint';
+        const now = Date.now();
+        let nextState = recordHelperRiskCooldown(
+          helperSafetyStateRef.current,
+          helperSafetyRulesRef.current,
+          nextReason,
+          now
+        );
+        const incomingCooldown = Number(data.payload.cooldownUntil);
+        if (incomingCooldown > nextState.cooldownUntil) {
+          nextState = saveHelperSafetyState(
+            { ...nextState, cooldownUntil: incomingCooldown, cooldownReason: nextReason },
+            now
+          );
+        }
+        setHelperSafetyState(nextState);
+        setSafetyClockNow(now);
         pushToast({
           message:
             reason === 'rate_limit'
-              ? 'Instagram asked us to slow down. Sync paused — resume in a minute.'
+              ? 'Instagram asked us to slow down. Sync stopped and entered cooldown to protect your account.'
               : reason === 'login_required'
-              ? 'Please sign in to Instagram in this browser, then resume sync.'
-              : 'Instagram security check detected. Complete it in the Instagram tab, then resume.',
+              ? 'Please sign in to Instagram in this browser before trying again.'
+              : 'Instagram showed a verification or automated-behavior warning. Sync paused for 24h — confirm your account in Instagram first.',
           tone: 'error',
         });
         return;
@@ -1724,36 +1960,90 @@ export function App() {
       if (data.type === 'helper_post_captured' && data.payload?.post) {
         const validated = validateHelperCapturedPost(data.payload.post);
         if (validated) {
-          void handleImportHelperPosts([validated]).then(({ added, updated }) => {
-            if (added > 0) {
-              pushToast({ message: `Saved @${validated.creatorUsername || 'instagram'} post from Browser Helper.`, tone: 'success' });
-            } else if (updated > 0 && !helperSyncActiveRef.current) {
-              pushToast({ message: `Updated @${validated.creatorUsername || 'instagram'} post offline.`, tone: 'success' });
-            }
-          });
+          pendingCaptured.push(validated);
+          if (pendingCaptured.length >= 4 || !helperSyncActiveRef.current) {
+            flushCapturedBatch();
+          } else if (captureFlushTimer === null) {
+            captureFlushTimer = window.setTimeout(flushCapturedBatch, 400);
+          }
+        }
+        return;
+      }
+
+      if (data.type === 'helper_post_deleted' && data.payload) {
+        const sc = typeof data.payload.shortcode === 'string' ? data.payload.shortcode : undefined;
+        const url = typeof data.payload.url === 'string' ? data.payload.url : undefined;
+        if (sc || url) {
+          void markPostsDeleted([{ shortcode: sc, url }]);
         }
         return;
       }
 
       if (data.type === 'helper_sync_done' && data.payload) {
+        flushCapturedBatch();
         const captured = Number(data.payload.captured) || 0;
         const failed = Number(data.payload.failed) || 0;
+        const completed = Number(data.payload.completed) || 0;
         const cancelled = Boolean(data.payload.cancelled);
         const skipped = sanitizeSkippedItems(data.payload.skipped);
+        const deletedItems = skipped.filter(item => item.reason === 'deleted');
+        const backoffItems = skipped.filter(item => item.reason === 'backoff');
+        const actualAttempted = Math.max(captured, completed - backoffItems.length);
+        const now = Date.now();
+        if (actualAttempted > 0) {
+          let nextState = recordHelperFetchAttempt(helperSafetyStateRef.current, actualAttempted, now);
+          nextState = recordHelperBatchCompleted(
+            nextState,
+            helperSafetyRulesRef.current,
+            actualAttempted,
+            Math.max(0, failed - deletedItems.length - backoffItems.length),
+            now
+          );
+          const incomingCooldown = Number(data.payload.cooldownUntil);
+          if (incomingCooldown > nextState.cooldownUntil) {
+            nextState = saveHelperSafetyState(
+              { ...nextState, cooldownUntil: incomingCooldown },
+              now
+            );
+          }
+          setHelperSafetyState(nextState);
+          setSafetyClockNow(now);
+        }
+        if (deletedItems.length > 0) {
+          void markPostsDeleted(deletedItems);
+        }
         setHelperLastSkipped(skipped);
         setHelperPendingQueueCount(0);
         setHelperSyncProgress(null);
+        const deletedNote = deletedItems.length > 0 ? `, ${deletedItems.length} deleted` : '';
+        const otherSkipped = Math.max(0, failed - deletedItems.length);
         pushToast({
           message: cancelled
-            ? `Helper sync stopped (${captured} saved).`
-            : `Helper sync finished: ${captured} saved${failed > 0 ? `, ${failed} skipped` : ''}.`,
+            ? `Sync stopped (${captured} saved). Cooldown started to protect your account.`
+            : `Sync finished: ${captured} saved${otherSkipped > 0 ? `, ${otherSkipped} skipped` : ''}${deletedNote}. Resting for ${helperSafetyRulesRef.current.batchCooldownMin}m.`,
           tone: captured > 0 ? 'success' : 'default',
         });
         return;
       }
 
       if (data.type === 'helper_sync_error') {
+        flushCapturedBatch();
         setHelperSyncProgress(null);
+        const incomingCooldown = Number(data.payload?.cooldownUntil);
+        if (incomingCooldown > Date.now()) {
+          const now = Date.now();
+          setHelperSafetyState(
+            saveHelperSafetyState(
+              {
+                ...helperSafetyStateRef.current,
+                cooldownUntil: incomingCooldown,
+                cooldownReason: helperSafetyStateRef.current.cooldownReason || 'batch',
+              },
+              now
+            )
+          );
+          setSafetyClockNow(now);
+        }
         const msg =
           typeof data.payload?.error === 'string'
             ? data.payload.error
@@ -1763,17 +2053,20 @@ export function App() {
     };
 
     window.addEventListener('message', onMessage);
-    handlePingHelper();
-    const retryTimers = [600, 1800, 4000].map(ms =>
+    const retryTimers = [400, 1200, 3000].map(ms =>
       window.setTimeout(() => {
-        handlePingHelper();
+        ping();
       }, ms)
     );
     return () => {
+      flushCapturedBatch();
       window.removeEventListener('message', onMessage);
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
       for (const t of retryTimers) window.clearTimeout(t);
     };
-  }, [handleImportHelperLinks, handleImportHelperPosts, handlePingHelper, helperVersion, pushToast]);
+  }, [handleImportHelperLinks, handleImportHelperPosts, helperConnected, helperVersion, markPostsDeleted, pushToast]);
 
   const resetAddUrlModal = () => {
     setShowAddUrlModal(false);
@@ -1915,58 +2208,10 @@ export function App() {
 
     if (created.length === 0) return;
     await localDb.bulkPutBookmarks(created);
-    setPosts(prev => [...created, ...prev]);
-
-    // Fast path for multi-URL adds: stream batch metadata from /api/fetch-posts-batch first,
-    // then hand enriched bookmarks directly into mediaPipeline for binary caching.
-    if (created.length > 1 && !prefetched && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      const byCanonical = new Map(created.map(p => [p.canonicalUrl, p]));
-      const urlsToResolve = created.map(p => p.postUrl);
-      void mediaPipeline
-        .fetchBatchStreaming(urlsToResolve, ({ result }) => {
-          if (!result) return;
-          const post = byCanonical.get(result.canonicalUrl) || created.find(p => result.shortcode && p.shortcode === result.shortcode);
-          if (!post) return;
-          if (result.success) {
-            const slides = Array.isArray(result.slides) && result.slides.length > 0 ? result.slides : undefined;
-            const enriched: Post = {
-              ...post,
-              mediaType: slides && slides.length > 1 ? 'carousel' : result.mediaType || post.mediaType,
-              thumbnailUrl: result.thumbnailUrl || post.thumbnailUrl,
-              mediaUrl: result.mediaUrl || post.mediaUrl,
-              caption: result.caption || result.title || post.caption,
-              creatorUsername: result.authorName || post.creatorUsername,
-              creatorFullName: result.authorFullName || post.creatorFullName,
-              originalTimestamp: result.takenAt || post.originalTimestamp,
-              videoDurationSec: result.videoDurationSec || post.videoDurationSec,
-              additionalSlides: slides,
-              mediaRefs: slides
-                ? slides.map((s: any) => ({ url: s.url, type: s.type, width: s.width, height: s.height }))
-                : result.thumbnailUrl || result.mediaUrl
-                ? [
-                    {
-                      url: result.thumbnailUrl || result.mediaUrl,
-                      type: result.mediaType === 'video' ? 'video' : 'image',
-                      width: result.width,
-                      height: result.height,
-                    },
-                  ]
-                : post.mediaRefs,
-              tags: result.caption ? Array.from(new Set([...extractHashtags(result.caption)])) : post.tags,
-              fetchDiagnostic: result.diagnostic,
-            };
-            void localDb.putBookmark(enriched);
-            setPosts(prev => prev.map(p => (p.id === enriched.id ? enriched : p)));
-            mediaPipeline.enqueuePost(enriched, 1);
-          } else {
-            mediaPipeline.enqueuePost(post, 1);
-          }
-        })
-        .catch(() => {
-          created.forEach(p => mediaPipeline.enqueuePost(p, 1));
-        });
-    } else {
-      created.forEach(p => mediaPipeline.enqueuePost(p, 1));
+    setPosts(prev => [...prev, ...created]);
+    // Standardized Stage 1: always route new posts through mediaPipeline (handles batch prefetching internally)
+    for (const p of created) {
+      mediaPipeline.enqueuePost(p, 1);
     }
   };
 
@@ -2028,10 +2273,6 @@ export function App() {
       );
       if (updatedPosts.length > 0) {
         await localDb.bulkPutBookmarks(updatedPosts);
-        if (selectedPost) {
-          const updatedSelected = updatedPosts.find(p => p.id === selectedPost.id);
-          if (updatedSelected) setSelectedPost(updatedSelected);
-        }
       }
     }
 
@@ -2054,10 +2295,6 @@ export function App() {
     );
     if (updatedPosts.length > 0) {
       await localDb.bulkPutBookmarks(updatedPosts);
-      if (selectedPost) {
-        const updatedSelected = updatedPosts.find(p => p.id === selectedPost.id);
-        if (updatedSelected) setSelectedPost(updatedSelected);
-      }
     }
   };
 
@@ -2230,9 +2467,6 @@ export function App() {
     const removed = posts.filter(p => idSet.has(p.id));
     postIds.forEach(id => mediaPipeline.cancelJob(id));
     setPosts(prev => prev.filter(p => !idSet.has(p.id)));
-    if (selectedPost && idSet.has(selectedPost.id)) {
-      setSelectedPost(null);
-    }
     await localDb.bulkDeleteBookmarks(postIds);
     if (removed.length > 0) {
       pushToast({
@@ -2245,14 +2479,14 @@ export function App() {
     }
   };
 
-  const openPostViewer = useCallback((post: Post, contextPosts?: Post[], highlightQuery = '') => {
+  const focusPostOnMainScreen = useCallback((post: Post, focusDashboard = true) => {
     mediaPipeline.prioritizeVisiblePosts([post.id]);
     if (post.isPartialMetadata) {
       mediaPipeline.requestMetadataUpgrade(post.id);
     }
-    setSelectedPost(post);
-    setViewerPostIds(contextPosts ? contextPosts.map(p => p.id) : [post.id]);
-    setViewerHighlightQuery(highlightQuery);
+    if (focusDashboard) {
+      setFocusPostId(post.id);
+    }
     setRecentPostIds(prev => {
       const next = [post.id, ...prev.filter(id => id !== post.id)].slice(0, 6);
       try {
@@ -2263,49 +2497,6 @@ export function App() {
       return next;
     });
   }, []);
-
-  const activeFocusPost = selectedPost;
-  const viewerIndex = activeFocusPost ? viewerPostIds.indexOf(activeFocusPost.id) : -1;
-  const handlePrevViewerPost =
-    viewerIndex > 0
-      ? () => {
-          const prevId = viewerPostIds[viewerIndex - 1];
-          const found = postsByIdMap.get(prevId);
-          if (!found) return;
-          setSelectedPost(found);
-        }
-      : undefined;
-  const handleNextViewerPost =
-    viewerIndex >= 0 && viewerIndex < viewerPostIds.length - 1
-      ? () => {
-          const nextId = viewerPostIds[viewerIndex + 1];
-          const found = postsByIdMap.get(nextId);
-          if (!found) return;
-          setSelectedPost(found);
-        }
-      : undefined;
-
-  const allTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of posts) {
-      if (p.tags) {
-        for (const t of p.tags) {
-          const clean = t.trim();
-          if (clean) set.add(clean);
-        }
-      }
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [posts]);
-
-  const allCreators = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of posts) {
-      const name = p.creatorUsername?.trim();
-      if (name) set.add(name);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [posts]);
 
   const handleRequestAttachCover = useCallback((postId: string) => {
     attachCoverPostIdRef.current = postId;
@@ -2738,11 +2929,6 @@ export function App() {
     };
   };
 
-  const relatedViewerPosts = useMemo(() => {
-    if (!activeFocusPost) return [];
-    return searchIndexRef.current.getRelatedPosts(activeFocusPost, 6);
-  }, [activeFocusPost, posts]);
-
   // Handle PWA Share Target query params (?url=... or ?text=...)
   useEffect(() => {
     if (!isFullLibraryLoaded || typeof window === 'undefined') return;
@@ -2820,6 +3006,19 @@ export function App() {
       onChangeTheme={handleChangeTheme}
       totalBookmarks={posts.length}
       offlineReadyCount={offlineReadyCount}
+      unsortedCount={unsortedCount}
+      favoritesCount={favoritesCount}
+      needsRefreshCount={needsRefreshCount}
+      activeInboxPreset={activeInboxPreset}
+      onSelectInboxPreset={preset => {
+        setActiveInboxPreset(preset);
+        setSelectedCreatorFilter(null);
+        if (preset === 'offline') {
+          switchView('offline');
+        } else {
+          switchView('dashboard');
+        }
+      }}
       activeQueueCount={mediaSnapshot.pending + mediaSnapshot.downloading}
       downloadProgressPct={downloadProgressPct}
       downloadPaused={mediaSnapshot.isPaused}
@@ -2837,6 +3036,7 @@ export function App() {
       igSession={igSession}
       helperConnected={helperConnected}
       onOpenInstagramLogin={() => setShowIgLoginModal(true)}
+      onOpenSyncHub={() => setShowSyncHub(true)}
     >
       <input
         ref={attachCoverInputRef}
@@ -2886,9 +3086,8 @@ export function App() {
                       : helperSyncProgress.pauseReason === 'rate_limit'
                       ? 'Paused — waiting for Instagram cooldown'
                       : 'Auto-fetch paused'
-                    : `Auto-fetching unavailable posts (${helperSyncProgress.completed}/${helperSyncProgress.total})`}
+                    : `Trying unavailable posts safely (${helperSyncProgress.completed}/${helperSyncProgress.total})`}
                   {helperSyncProgress.currentShortcode ? ` · ${helperSyncProgress.currentShortcode}` : ''}
-                  {helperSyncProgress.fetchMethod ? ` · ${helperSyncProgress.fetchMethod.toUpperCase()}` : ''}
                 </span>
                 <span className="tabular-nums shrink-0 font-normal" style={{ color: 'var(--ios-secondary-label)' }}>
                   {helperSyncProgress.captured} saved
@@ -2948,7 +3147,8 @@ export function App() {
               onToggleFavorite={handleToggleFavorite}
               onDelete={handleDeletePost}
               onUpdateCollections={handleUpdateCollections}
-              onSelectPost={openPostViewer}
+              onUpdatePost={updated => void handleUpdatePost(updated)}
+              onSelectPost={post => focusPostOnMainScreen(post, true)}
               onSelectCreator={username => {
                 setSelectedCreatorFilter(username);
                 setViewMode('creators');
@@ -2969,7 +3169,8 @@ export function App() {
               externalTag={externalTagFilter}
               onConsumeExternalTag={() => setExternalTagFilter(null)}
               defaultLayout={storageSettings.defaultLayout || 'feed'}
-              inspectedPostId={selectedPost?.id ?? null}
+              focusPostId={focusPostId}
+              onFocusPostConsumed={() => setFocusPostId(null)}
               onSaveSmartCollection={(name, rules) => void handleSaveSmartCollection(name, rules)}
               onOpenBulkImporter={() => setViewMode('import')}
               onOpenMediaQueue={() => setViewMode('media-queue')}
@@ -2985,6 +3186,9 @@ export function App() {
               onUpdateSettings={patch => void handleUpdateSettings(patch)}
               onAttachCover={handleRequestAttachCover}
               onNotify={message => pushToast({ message, tone: 'success' })}
+              inboxPreset={viewMode === 'dashboard' ? activeInboxPreset : undefined}
+              unsortedCount={unsortedCount}
+              onOpenTriage={() => setShowTriageStudio(true)}
             />
           )}
 
@@ -3005,10 +3209,10 @@ export function App() {
               onToggleFavorite={handleToggleFavorite}
               onDelete={handleDeletePost}
               onUpdateCollections={handleUpdateCollections}
-              onSelectPost={openPostViewer}
+              onUpdatePost={updated => void handleUpdatePost(updated)}
+              onSelectPost={post => focusPostOnMainScreen(post, false)}
               onRefreshPost={handleRefreshPost}
               onRecheckCachedMedia={handleRecheckCachedMedia}
-              inspectedPostId={selectedPost?.id ?? null}
               creatorProfiles={creatorProfiles}
               onUpdateCreatorProfile={(username, patch) => void handleUpdateCreatorProfile(username, patch)}
               onOpenReelsFeed={handleOpenReelsFeed}
@@ -3033,7 +3237,8 @@ export function App() {
               onToggleFavorite={handleToggleFavorite}
               onDeletePost={handleDeletePost}
               onUpdateCollections={handleUpdateCollections}
-              onSelectPost={openPostViewer}
+              onUpdatePost={updated => void handleUpdatePost(updated)}
+              onSelectPost={post => focusPostOnMainScreen(post, false)}
               onSelectCreator={username => {
                 setSelectedCreatorFilter(username);
                 setViewMode('creators');
@@ -3042,7 +3247,6 @@ export function App() {
               onRecheckCachedMedia={handleRecheckCachedMedia}
               initialActiveCollectionId={pendingCollectionId}
               onConsumeInitialCollectionId={() => setPendingCollectionId(null)}
-              inspectedPostId={selectedPost?.id ?? null}
               onOpenReelsFeed={handleOpenReelsFeed}
             />
           )}
@@ -3168,11 +3372,18 @@ export function App() {
                       connected={helperConnected}
                       helperVersion={helperVersion}
                       blockedPostCount={blockedPostsForHelper.length}
+                      waitingForScraperCount={waitingForScraperCount}
+                      flowSummary={fetchFlowSummary}
+                      deletedPostCount={deletedPostsCount}
+                      onRecheckDeleted={() => void handleRecheckDeletedPosts()}
                       pendingQueueCount={helperPendingQueueCount}
                       lastSkipped={helperLastSkipped}
                       diagnostics={helperDiagnostics}
                       syncProgress={helperSyncProgress}
                       autoFetchUnavailable={helperAutoFetch}
+                      safetyRules={helperSafetyRules}
+                      safetyStatus={helperSafetyStatus}
+                      onUpdateSafetyRules={handleUpdateHelperSafetyRules}
                       onToggleAutoFetch={handleToggleHelperAutoFetch}
                       onPingHelper={handlePingHelper}
                       onStartSync={handleStartHelperSync}
@@ -3391,9 +3602,9 @@ export function App() {
           data-testid="save-post-dialog"
         >
           <div
-            className="w-full max-w-md rounded-t-[30px] sm:rounded-[28px] p-5 sm:p-6 pb-[calc(24px+env(safe-area-inset-bottom,0px))] space-y-5 max-h-[90dvh] overflow-y-auto animate-sheet-in"
+            className="w-full max-w-md rounded-t-[20px] sm:rounded-[16px] p-5 sm:p-6 pb-[calc(24px+env(safe-area-inset-bottom,0px))] space-y-5 max-h-[90dvh] overflow-y-auto animate-sheet-in"
             style={{
-              backgroundColor: 'var(--ios-bg)',
+              backgroundColor: 'var(--ios-surface)',
               border: '1px solid var(--ios-separator)',
               boxShadow: 'var(--ios-shadow-sheet)',
             }}
@@ -3407,14 +3618,14 @@ export function App() {
               <button
                 type="button"
                 onClick={resetAddUrlModal}
-                className="text-sm font-medium min-h-[44px] px-1 flex items-center"
-                style={{ color: 'var(--ios-blue)' }}
+                className="text-sm font-medium min-h-[40px] px-1 flex items-center"
+                style={{ color: 'var(--ios-secondary-label)' }}
               >
                 Cancel
               </button>
               <h2
                 id="save-post-dialog-title"
-                className="ios-display text-base font-bold"
+                className="ios-display text-[15px] font-bold"
                 style={{ color: 'var(--ios-label)' }}
               >
                 Save Post
@@ -3426,7 +3637,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setAddUrlTab('single')}
-                className={`min-h-[38px] py-1.5 rounded-full font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                className={`min-h-[36px] py-1.5 rounded-[7px] font-semibold flex items-center justify-center gap-1.5 transition-all ${
                   addUrlTab === 'single' ? 'ios-segmented-item-active' : ''
                 }`}
                 style={{ color: addUrlTab === 'single' ? 'var(--ios-label)' : 'var(--ios-secondary-label)' }}
@@ -3437,7 +3648,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setAddUrlTab('batch')}
-                className={`min-h-[38px] py-1.5 rounded-full font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                className={`min-h-[36px] py-1.5 rounded-[7px] font-semibold flex items-center justify-center gap-1.5 transition-all ${
                   addUrlTab === 'batch' ? 'ios-segmented-item-active' : ''
                 }`}
                 style={{ color: addUrlTab === 'batch' ? 'var(--ios-label)' : 'var(--ios-secondary-label)' }}
@@ -3448,11 +3659,11 @@ export function App() {
             </div>
 
             <form onSubmit={e => void handleSubmitQuickAdd(e)} className="space-y-4">
-              <div className="ios-grouped p-4 space-y-3">
+              <div className="space-y-2.5">
                 {addUrlTab === 'single' ? (
                   <>
-                    <label className="block text-xs font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
-                      Instagram Post or Reel URL
+                    <label className="block text-xs font-medium" style={{ color: 'var(--ios-secondary-label)' }}>
+                      Instagram post or Reel URL
                     </label>
                     <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                       <input
@@ -3466,13 +3677,13 @@ export function App() {
                           setPreviewError(null);
                         }}
                         placeholder="https://www.instagram.com/p/..."
-                        className="ios-input flex-1 min-w-0 rounded-[10px] px-4 py-2.5 min-h-[44px] text-sm focus:outline-none"
+                        className="ios-input flex-1 min-w-0 rounded-[10px] px-3.5 py-2.5 min-h-[42px] text-sm focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => void handlePreviewSingleUrl()}
                         disabled={previewLoading || !singleUrlInput.trim()}
-                        className="ios-btn-tinted px-4 py-2.5 min-h-[44px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45"
+                        className="ios-btn-secondary px-4 py-2.5 min-h-[42px] rounded-[10px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${previewLoading ? 'animate-spin' : ''}`} />
                         <span>{previewLoading ? 'Fetching' : 'Preview'}</span>
@@ -3482,7 +3693,7 @@ export function App() {
                     {previewError && (
                       <div
                         role="alert"
-                        className="rounded-[12px] p-3 text-xs flex flex-col gap-2"
+                        className="rounded-[10px] p-3 text-xs flex flex-col gap-2"
                         style={{
                           backgroundColor: 'var(--ios-orange-tint)',
                           color: 'var(--ios-orange)',
@@ -3496,7 +3707,7 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => setShowIgLoginModal(true)}
-                            className="ios-pill-primary self-start px-3 min-h-[34px] rounded-[8px] text-xs font-semibold flex items-center gap-1.5"
+                            className="ios-btn-primary self-start px-3 min-h-[34px] rounded-[10px] text-xs font-semibold flex items-center gap-1.5"
                           >
                             <Instagram className="w-3.5 h-3.5" />
                             <span>{helperConnected ? 'Sync with Browser Helper' : 'Unlock with Browser Helper'}</span>
@@ -3507,7 +3718,7 @@ export function App() {
 
                     {previewData && (
                       <div
-                        className="rounded-[16px] p-3 flex items-start gap-3 border"
+                        className="rounded-[12px] p-3 flex items-start gap-3 border"
                         style={{
                           backgroundColor: 'var(--ios-fill-secondary)',
                           borderColor: 'var(--ios-separator)',
@@ -3519,7 +3730,7 @@ export function App() {
                               previewData.thumbnailUrl || previewData.mediaUrl || ''
                             )}`}
                             alt="Instagram preview"
-                            className="w-16 h-16 rounded-[12px] object-cover shrink-0 bg-black/10"
+                            className="w-16 h-16 rounded-[8px] object-cover shrink-0 bg-black/10"
                           />
                         )}
                         <div className="min-w-0 flex-1 space-y-1">
@@ -3542,7 +3753,7 @@ export function App() {
                   </>
                 ) : (
                   <>
-                    <label className="block text-xs font-medium" style={{ color: 'var(--ios-tertiary-label)' }}>
+                    <label className="block text-xs font-medium" style={{ color: 'var(--ios-secondary-label)' }}>
                       One Instagram URL per line
                     </label>
                     <textarea
@@ -3552,7 +3763,7 @@ export function App() {
                       value={batchUrlsInput}
                       onChange={e => setBatchUrlsInput(e.target.value)}
                       placeholder={'https://www.instagram.com/p/SHORTCODE/\nhttps://www.instagram.com/reel/SHORTCODE/'}
-                      className="ios-input w-full rounded-[14px] px-3.5 py-2.5 text-xs font-mono focus:outline-none resize-none"
+                      className="ios-input w-full rounded-[10px] px-3.5 py-2.5 text-xs font-mono focus:outline-none resize-none"
                     />
                   </>
                 )}
@@ -3560,7 +3771,7 @@ export function App() {
 
               <button
                 type="submit"
-                className="ios-btn-primary w-full min-h-[48px] py-3 rounded-[12px] text-sm font-semibold flex items-center justify-center gap-1.5"
+                className="ios-btn-primary w-full min-h-[44px] py-2.5 rounded-[10px] text-sm font-semibold flex items-center justify-center gap-1.5"
               >
                 <Bookmark className="w-4 h-4" />
                 <span>{previewData ? 'Save Post' : 'Save to Library'}</span>
@@ -3570,39 +3781,43 @@ export function App() {
         </div>
       )}
 
-      <PostViewerModal
-        post={selectedPost}
-        collections={collections}
-        onClose={() => setSelectedPost(null)}
-        onUpdatePost={updated => void handleUpdatePost(updated)}
-        onDeletePost={id => void handleDeletePost(id)}
-        onSelectCreator={username => {
-          setSelectedCreatorFilter(username);
-          setViewMode('creators');
-        }}
-        onTagClick={tag => {
-          setExternalTagFilter(tag);
-          switchView('dashboard');
-        }}
-        onRetryMedia={handleRefreshPost}
-        highlightQuery={viewerHighlightQuery}
-        onPrevPost={handlePrevViewerPost}
-        onNextPost={handleNextViewerPost}
-        postPositionLabel={
-          viewerIndex >= 0 && viewerPostIds.length > 1
-            ? `${viewerIndex + 1} / ${viewerPostIds.length}`
-            : undefined
-        }
-        relatedPosts={relatedViewerPosts}
-        onSelectRelatedPost={rp => openPostViewer(rp, relatedViewerPosts)}
-        onNotify={message => pushToast({ message, tone: 'success' })}
-        autoAdvanceVideos={Boolean(storageSettings.videoAutoAdvance)}
-        onVideoPrefsChange={prefs => void handleUpdateSettings(prefs)}
-        allTags={allTags}
-        allCreators={allCreators}
+      <SyncHubDrawer
+        open={showSyncHub}
+        onClose={() => setShowSyncHub(false)}
+        isOnline={typeof navigator !== 'undefined' ? navigator.onLine : true}
         helperConnected={helperConnected}
-        onRecaptureWithHelper={handleRecapturePostWithHelper}
-        onMarkReelUnplayable={(p, opts) => void handleMarkReelUnplayable(p, opts)}
+        helperVersion={helperVersion}
+        blockedPostCount={blockedPostsForHelper.length}
+        igSession={igSession}
+        activeQueueCount={mediaSnapshot.pending + mediaSnapshot.downloading}
+        downloadProgressPct={downloadProgressPct}
+        downloadPaused={mediaSnapshot.isPaused}
+        downloadEtaLabel={downloadEtaLabel}
+        downloadSpeedLabel={downloadSpeedLabel}
+        onToggleDownloadPause={handleToggleDownloadPause}
+        onStartHelperSync={handleStartHelperSync}
+        onOpenInstagramLogin={() => setShowIgLoginModal(true)}
+        onSelectView={switchView}
+        onQuickAddUrl={() => {
+          setAddUrlTab('single');
+          setShowAddUrlModal(true);
+        }}
+        onExportBackup={() => setExportSheetFormat('json')}
+        storageSettings={storageSettings}
+        cachedMediaBytes={cachedMediaBytesTotal}
+        onUpdateSettings={patch => void handleUpdateSettings(patch)}
+        totalBookmarks={posts.length}
+        offlineReadyCount={offlineReadyCount}
+      />
+
+      <TriageStudioModal
+        open={showTriageStudio}
+        posts={posts}
+        collections={collections}
+        onClose={() => setShowTriageStudio(false)}
+        onAssignCollection={(postId, colId) => void handleAssignPostsToCollection(colId, [postId])}
+        onToggleFavorite={handleToggleFavorite}
+        onDeletePost={id => void handleDeletePost(id)}
       />
 
       <CommandPaletteModal
@@ -3621,7 +3836,10 @@ export function App() {
           }))}
         onSelectRecentPost={id => {
           const found = postsByIdMap.get(id);
-          if (found) openPostViewer(found, [found]);
+          if (found) {
+            switchView('dashboard');
+            focusPostOnMainScreen(found);
+          }
         }}
         theme={theme}
         onSelectView={switchView}
@@ -3698,11 +3916,18 @@ export function App() {
             connected={helperConnected}
             helperVersion={helperVersion}
             blockedPostCount={blockedPostsForHelper.length}
+            waitingForScraperCount={waitingForScraperCount}
+            flowSummary={fetchFlowSummary}
+            deletedPostCount={deletedPostsCount}
+            onRecheckDeleted={() => void handleRecheckDeletedPosts()}
             pendingQueueCount={helperPendingQueueCount}
             lastSkipped={helperLastSkipped}
             diagnostics={helperDiagnostics}
             syncProgress={helperSyncProgress}
             autoFetchUnavailable={helperAutoFetch}
+            safetyRules={helperSafetyRules}
+            safetyStatus={helperSafetyStatus}
+            onUpdateSafetyRules={handleUpdateHelperSafetyRules}
             onToggleAutoFetch={handleToggleHelperAutoFetch}
             onPingHelper={handlePingHelper}
             onStartSync={handleStartHelperSync}
@@ -3720,7 +3945,7 @@ export function App() {
           />
 
           <div
-            className="rounded-[8px] border overflow-hidden"
+            className="rounded-[12px] border overflow-hidden"
             style={{
               backgroundColor: 'var(--ios-surface)',
               borderColor: 'var(--ios-separator)',

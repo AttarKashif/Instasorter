@@ -316,8 +316,13 @@ export function buildPopupJs(): string {
     if (res && res.connected) {
       connPill.textContent = 'App ready';
       connPill.classList.add('ok');
+      openAppBtn.textContent = 'Switch to InstaSorter';
     } else {
       connPill.textContent = 'No tab open';
+      openAppBtn.textContent = 'Open InstaSorter';
+    }
+    if (res && typeof res.openUrl === 'string' && res.openUrl) {
+      openAppBtn.title = res.openUrl;
     }
     const count = res && Number(res.unavailableCount) ? Number(res.unavailableCount) : 0;
     if (count > 0 || (res && res.syncRunning)) {
@@ -378,8 +383,24 @@ export function buildPopupJs(): string {
     chrome.runtime.sendMessage({ type: 'open_options_page' });
   });
   openAppBtn.addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'focus_or_open_app' });
-    window.close();
+    openAppBtn.disabled = true;
+    setStatus('Opening InstaSorter…');
+    let closed = false;
+    const closeSafe = () => {
+      if (closed) return;
+      closed = true;
+      window.close();
+    };
+    const timer = setTimeout(closeSafe, 600);
+    chrome.runtime.sendMessage({ type: 'focus_or_open_app' }, res => {
+      clearTimeout(timer);
+      if (res && res.ok === false) {
+        openAppBtn.disabled = false;
+        setStatus(res.error || 'Could not open InstaSorter. Open your Shared App URL manually.');
+        return;
+      }
+      closeSafe();
+    });
   });
 
   diagBtn.addEventListener('click', async () => {
@@ -637,18 +658,20 @@ export function buildOptionsHtml(): string {
         <label class="row">
           <span>Max offline carousel slides</span>
           <select id="maxOfflineSlides">
+            <option value="4">4 slides (data saver)</option>
+            <option value="6">6 slides</option>
             <option value="10">10 slides</option>
             <option value="15">15 slides</option>
             <option value="20">20 slides</option>
           </select>
         </label>
         <label class="row">
-          <span>Download Reels offline for instant playback</span>
-          <input id="downloadShortVideos" type="checkbox" checked />
+          <span>Download Reels offline (off = stream on demand, saves ~90% data)</span>
+          <input id="downloadShortVideos" type="checkbox" />
         </label>
         <label class="row">
           <span>Max offline video size (MB)</span>
-          <input id="maxVideoSizeMb" type="number" min="2" max="16" value="15" />
+          <input id="maxVideoSizeMb" type="number" min="2" max="16" value="6" />
         </label>
         <label class="row">
           <span>Auto-tag prefix</span>
@@ -659,15 +682,15 @@ export function buildOptionsHtml(): string {
       <section class="group">
         <h2>Batch Sync &amp; UI</h2>
         <label class="row">
-          <span>Auto-fetch unavailable posts when connected</span>
-          <input id="autoFetchUnavailable" type="checkbox" checked />
+          <span>Auto-fetch unavailable posts (off to prevent warnings)</span>
+          <input id="autoFetchUnavailable" type="checkbox" disabled />
         </label>
         <label class="row">
-          <span>Sync pacing</span>
+          <span>Safety pacing</span>
           <select id="pacingPreset">
-            <option value="gentle">Gentle (safest)</option>
-            <option value="balanced">Balanced</option>
-            <option value="fast">Fast</option>
+            <option value="gentle">Strict (25s+ gap, safest)</option>
+            <option value="balanced">Safe (18s+ gap)</option>
+            <option value="fast">Moderate (12s+ gap)</option>
           </select>
         </label>
         <label class="row">
@@ -745,12 +768,12 @@ export function buildOptionsJs(initialOrigins: string[]): string {
     showFloatingButton: true,
     floatingPosition: 'bottom-right',
     passiveSaveCapture: false,
-    autoFetchUnavailable: true,
-    pacingPreset: 'balanced',
+    autoFetchUnavailable: false,
+    pacingPreset: 'gentle',
     qualityPreset: 'balanced',
-    maxOfflineSlides: 10,
-    downloadShortVideos: true,
-    maxVideoSizeMb: 15,
+    maxOfflineSlides: 6,
+    downloadShortVideos: false,
+    maxVideoSizeMb: 6,
     useDedicatedWindow: false,
     autoTagPrefix: '',
     allowedOrigins: INITIAL_ORIGINS,
@@ -761,11 +784,11 @@ export function buildOptionsJs(initialOrigins: string[]): string {
 
   chrome.storage.local.get({ helperSettings: null }, res => {
     const s = Object.assign({}, DEFAULTS, res.helperSettings || {});
-    el('autoFetchUnavailable').checked = s.autoFetchUnavailable !== false;
+    el('autoFetchUnavailable').checked = false;
     el('qualityPreset').value = s.qualityPreset;
-    el('maxOfflineSlides').value = String(s.maxOfflineSlides);
-    el('downloadShortVideos').checked = s.downloadShortVideos !== false;
-    el('maxVideoSizeMb').value = String(s.maxVideoSizeMb || 15);
+    el('maxOfflineSlides').value = String(s.maxOfflineSlides || 6);
+    el('downloadShortVideos').checked = s.downloadShortVideos === true;
+    el('maxVideoSizeMb').value = String(s.maxVideoSizeMb || 6);
     el('autoTagPrefix').value = s.autoTagPrefix || '';
     el('pacingPreset').value = s.pacingPreset;
     el('useDedicatedWindow').checked = Boolean(s.useDedicatedWindow);
@@ -775,17 +798,28 @@ export function buildOptionsJs(initialOrigins: string[]): string {
   });
 
   el('saveBtn').addEventListener('click', () => {
-    const origins = el('allowedOrigins').value
+    const rawOrigins = el('allowedOrigins').value
       .split('\\n')
       .map(s => s.trim())
       .filter(s => s.startsWith('https://') || s.startsWith('http://localhost') || s.startsWith('http://127.0.0.1'));
+    const origins = [];
+    const seen = new Set();
+    for (const o of rawOrigins) {
+      try {
+        const u = new URL(o);
+        if (!seen.has(u.origin)) {
+          seen.add(u.origin);
+          origins.push(u.origin);
+        }
+      } catch (_) {}
+    }
     chrome.storage.local.get({ helperSettings: {} }, res => {
       const next = Object.assign({}, DEFAULTS, res.helperSettings || {}, {
-        autoFetchUnavailable: el('autoFetchUnavailable').checked,
+        autoFetchUnavailable: false,
         qualityPreset: el('qualityPreset').value,
-        maxOfflineSlides: Number(el('maxOfflineSlides').value) || 10,
+        maxOfflineSlides: Number(el('maxOfflineSlides').value) || 6,
         downloadShortVideos: el('downloadShortVideos').checked,
-        maxVideoSizeMb: Math.min(16, Math.max(2, Number(el('maxVideoSizeMb').value) || 15)),
+        maxVideoSizeMb: Math.min(16, Math.max(2, Number(el('maxVideoSizeMb').value) || 6)),
         autoTagPrefix: el('autoTagPrefix').value.trim().slice(0, 32),
         pacingPreset: el('pacingPreset').value,
         useDedicatedWindow: el('useDedicatedWindow').checked,
@@ -794,6 +828,7 @@ export function buildOptionsJs(initialOrigins: string[]): string {
         allowedOrigins: origins.length > 0 ? origins : INITIAL_ORIGINS,
       });
       chrome.storage.local.set({ helperSettings: next }, () => {
+        el('allowedOrigins').value = next.allowedOrigins.join('\\n');
         el('status').textContent = 'Settings saved!';
       });
     });

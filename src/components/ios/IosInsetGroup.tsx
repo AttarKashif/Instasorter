@@ -20,8 +20,8 @@ export const IosInsetGroup: React.FC<IosInsetGroupProps> = ({
     <div className={`space-y-1.5 ${className}`}>
       {title && (
         <div
-          className="px-2 text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--ios-tertiary-label)' }}
+          className="px-1.5 text-[12.5px] font-semibold tracking-[-0.01em]"
+          style={{ color: 'var(--ios-secondary-label)' }}
         >
           {title}
         </div>

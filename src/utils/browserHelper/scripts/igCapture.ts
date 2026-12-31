@@ -16,9 +16,9 @@ export function buildIgCaptureJs(): string {
     floatingPosition: 'bottom-right',
     passiveSaveCapture: false,
     qualityPreset: 'balanced',
-    maxOfflineSlides: lowMemDevice ? 6 : 10,
-    downloadShortVideos: true,
-    maxVideoSizeMb: 15,
+    maxOfflineSlides: lowMemDevice ? 4 : 6,
+    downloadShortVideos: false,
+    maxVideoSizeMb: 6,
     autoTagPrefix: '',
     theme: 'auto',
   };
@@ -28,8 +28,99 @@ export function buildIgCaptureJs(): string {
   let saveBusy = false;
   let collectCancelled = false;
   let touchPausedCollect = false;
+  const fetchedAvatarCache = new Set();
 
-  const MAX_IMG_BYTES = lowMemDevice ? 2.5 * 1024 * 1024 : 4.5 * 1024 * 1024;
+  const MAX_IMG_BYTES = lowMemDevice ? 1 * 1024 * 1024 : 1.5 * 1024 * 1024;
+
+  async function fetchWithTimeout(url, init, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, Object.assign({}, init || {}, { signal: controller.signal }));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const endpointState = {
+    media_info: { fails: 0, cooldownUntil: 0 },
+    a_json: { fails: 0, cooldownUntil: 0 },
+  };
+
+  function isEndpointCoolingDown(key) {
+    const entry = endpointState[key];
+    return Boolean(entry && entry.cooldownUntil > Date.now());
+  }
+
+  function recordEndpointFailure(key, hard) {
+    const entry = endpointState[key];
+    if (!entry) return;
+    entry.fails += 1;
+    if (hard) {
+      entry.cooldownUntil = Date.now() + 10 * 60 * 1000;
+    } else if (entry.fails >= 2) {
+      entry.cooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+  }
+
+  function recordEndpointSuccess(key) {
+    const entry = endpointState[key];
+    if (!entry) return;
+    entry.fails = 0;
+    entry.cooldownUntil = 0;
+  }
+
+  async function compressImageBlobToDataUrl(blob, maxDim, quality) {
+    if (!blob || !blob.type.startsWith('image/') || blob.type.includes('gif')) return null;
+    if (typeof createImageBitmap !== 'function' || !maxDim) return null;
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+      const w = bitmap.width || 0;
+      const h = bitmap.height || 0;
+      if (w <= 0 || h <= 0) return null;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      // Skip re-encoding if already small and compact
+      if (scale >= 1 && blob.size <= 65 * 1024) return null;
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+      let outBlob = null;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const canvas = new OffscreenCanvas(tw, th);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, tw, th);
+          try {
+            outBlob = await canvas.convertToBlob({ type: 'image/webp', quality });
+          } catch (_) {
+            outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+          }
+        }
+      } else if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, tw, th);
+          outBlob = await new Promise(resolve => {
+            canvas.toBlob(b => resolve(b || null), 'image/webp', quality);
+          });
+        }
+      }
+      if (!outBlob || outBlob.size === 0 || outBlob.size >= blob.size) return null;
+      return await new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(outBlob);
+      });
+    } catch {
+      return null;
+    } finally {
+      try { if (bitmap && typeof bitmap.close === 'function') bitmap.close(); } catch (_) {}
+    }
+  }
 
   function cleanUrl(raw) {
     if (!raw || typeof raw !== 'string') return '';
@@ -146,9 +237,20 @@ export function buildIgCaptureJs(): string {
     const bodyText = (document.body?.innerText || '').slice(0, 2500).toLowerCase();
     if (
       bodyText.includes('please wait a few minutes before you try again') ||
-      bodyText.includes('we restrict certain activity to protect our community')
+      bodyText.includes('we restrict certain activity to protect our community') ||
+      bodyText.includes('try again later') ||
+      bodyText.includes('action blocked')
     ) {
       return 'rate_limit';
+    }
+    if (
+      bodyText.includes('automated behavior') ||
+      bodyText.includes('automated behaviour') ||
+      bodyText.includes('we suspect automated') ||
+      bodyText.includes('suspicious activity') ||
+      bodyText.includes('account has been compromised')
+    ) {
+      return 'checkpoint';
     }
     if (
       bodyText.includes("sorry, this page isn't available") ||
@@ -252,12 +354,24 @@ export function buildIgCaptureJs(): string {
     return null;
   }
 
-  function scoreCandidateByQuality(c, preset) {
+  function scoreCandidateByQuality(c, preset, isVideo) {
     const w = Number(c.width) || 0;
     const h = Number(c.height) || 0;
     const pixels = w * h;
+    const shortEdge = w > 0 && h > 0 ? Math.min(w, h) : (w || h);
     const url = cleanUrl(c.url || '');
     const isCropped = /\\/[sp]\\d+x\\d+\\//.test(url) || /_s\\d+x\\d+/.test(url);
+    if (isVideo) {
+      if (shortEdge <= 0) return 1;
+      if (preset === 'hd') return pixels;
+      if (preset === 'saver') {
+        return shortEdge <= 540 ? 1000000 - Math.abs(480 - shortEdge) : 500000 - shortEdge;
+      }
+      // Balanced videos: prefer crisp progressive 540p-720p to save ~60-75% data
+      if (shortEdge >= 480 && shortEdge <= 720) return 1000000 - Math.abs(720 - shortEdge) * 10;
+      if (shortEdge > 720 && shortEdge <= 900) return 800000 - (shortEdge - 720) * 20;
+      return 600000 - Math.abs(720 - shortEdge) * 5;
+    }
     if (preset === 'saver') {
       if (pixels === 0) return 1;
       return w <= 640 ? 1000000 - Math.abs(w - 480) : 500000 - Math.abs(w - 640);
@@ -269,7 +383,7 @@ export function buildIgCaptureJs(): string {
     return (isCropped ? -10000000 : 0) + pixels;
   }
 
-  function bestFromVersions(candidates, preset) {
+  function bestFromVersions(candidates, preset, isVideo) {
     if (!Array.isArray(candidates) || candidates.length === 0) return null;
     let best = null;
     let bestScore = -Infinity;
@@ -277,7 +391,7 @@ export function buildIgCaptureJs(): string {
       if (!c || typeof c.url !== 'string') continue;
       const url = cleanUrl(c.url);
       if (!isSafeMediaUrl(url)) continue;
-      const score = scoreCandidateByQuality(c, preset);
+      const score = scoreCandidateByQuality(c, preset, Boolean(isVideo));
       if (score > bestScore) {
         bestScore = score;
         best = {
@@ -356,8 +470,8 @@ export function buildIgCaptureJs(): string {
       : [];
 
     for (const item of carouselList.slice(0, 20)) {
-      const vid = bestFromVersions(item.video_versions, preset);
-      const img = bestFromVersions(item.image_versions2?.candidates, preset);
+      const vid = bestFromVersions(item.video_versions, preset, true);
+      const img = bestFromVersions(item.image_versions2?.candidates, preset, false);
       const rawVidUrl = cleanUrl(
         item.video_url || item.playable_url_quality_hd || item.playable_url || ''
       );
@@ -368,7 +482,7 @@ export function buildIgCaptureJs(): string {
       if (isSafeMediaUrl(rawVidUrl) || vid) {
         slides.push({
           type: 'video',
-          url: isSafeMediaUrl(rawVidUrl) ? rawVidUrl : vid.url,
+          url: (preset !== 'hd' && vid && isSafeMediaUrl(vid.url)) ? vid.url : (isSafeMediaUrl(rawVidUrl) ? rawVidUrl : vid.url),
           posterUrl: isSafeMediaUrl(imgUrl) ? imgUrl : undefined,
           width: w,
           height: h,
@@ -384,16 +498,22 @@ export function buildIgCaptureJs(): string {
       }
     }
 
-    const mainVideo = bestFromVersions(media.video_versions, preset);
-    const mainImage = bestFromVersions(media.image_versions2?.candidates, preset);
-    const videoCandidates = collectVideoCandidates(media);
+    const mainVideo = bestFromVersions(media.video_versions, preset, true);
+    const mainImage = bestFromVersions(media.image_versions2?.candidates, preset, false);
+    const videoCandidates = collectVideoCandidates(media).sort(
+      (a, b) => scoreCandidateByQuality(b, preset, true) - scoreCandidateByQuality(a, preset, true)
+    );
     const hdVideoUrl = cleanUrl(
       media.playable_url_quality_hd || media.video_url || media.playable_url || ''
     );
     const primaryVideoUrl =
-      (isSafeMediaUrl(hdVideoUrl) && isLikelyVideoUrl(hdVideoUrl) ? hdVideoUrl : '') ||
-      (mainVideo && isSafeMediaUrl(mainVideo.url) ? mainVideo.url : '') ||
-      (videoCandidates[0] ? videoCandidates[0].url : '');
+      preset === 'hd'
+        ? (isSafeMediaUrl(hdVideoUrl) && isLikelyVideoUrl(hdVideoUrl) ? hdVideoUrl : '') ||
+          (mainVideo && isSafeMediaUrl(mainVideo.url) ? mainVideo.url : '') ||
+          (videoCandidates[0] ? videoCandidates[0].url : '')
+        : (mainVideo && isSafeMediaUrl(mainVideo.url) ? mainVideo.url : '') ||
+          (videoCandidates[0] ? videoCandidates[0].url : '') ||
+          (isSafeMediaUrl(hdVideoUrl) && isLikelyVideoUrl(hdVideoUrl) ? hdVideoUrl : '');
     const isVideo = Boolean(scInfo.isReel || media.is_video || primaryVideoUrl);
     // Never overwrite a video/Reel's mediaUrl with a thumbnail JPEG
     const mediaUrl = isVideo
@@ -654,16 +774,59 @@ export function buildIgCaptureJs(): string {
     };
   }
 
-  async function fetchAsDataUrl(url, allowVideo, maxBytes) {
+  async function fetchAsDataUrl(url, allowVideo, maxBytes, timeoutMs, maxImgDim) {
     if (!url || !isSafeMediaUrl(url)) return undefined;
     try {
-      const resp = await fetch(url, { credentials: 'omit' });
+      const resp = await fetchWithTimeout(
+        url,
+        { credentials: 'omit' },
+        timeoutMs || (allowVideo ? 10000 : 4000)
+      );
       if (!resp.ok) return undefined;
-      const blob = await resp.blob();
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      const validHeaderType = allowVideo
+        ? ct.startsWith('video/') || ct.startsWith('image/') || ct === ''
+        : ct.startsWith('image/') || ct === '';
+      if (!validHeaderType) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        return undefined;
+      }
+      const clHeader = resp.headers.get('content-length');
+      const cl = clHeader ? Number(clHeader) : 0;
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        return undefined;
+      }
+      let blob;
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              try { await reader.cancel(); } catch (_) {}
+              return undefined;
+            }
+            chunks.push(value);
+          }
+        }
+        blob = new Blob(chunks, { type: ct || (allowVideo ? 'video/mp4' : 'image/jpeg') });
+      } else {
+        blob = await resp.blob();
+      }
       const validType = allowVideo
         ? blob.type.startsWith('video/') || blob.type.startsWith('image/')
         : blob.type.startsWith('image/');
       if (!validType || blob.size === 0 || blob.size > maxBytes) return undefined;
+      if (!allowVideo && blob.type.startsWith('image/')) {
+        const targetDim = maxImgDim || (lowMemDevice ? 600 : 720);
+        const compressed = await compressImageBlobToDataUrl(blob, targetDim, targetDim <= 200 ? 0.74 : 0.78);
+        if (compressed) return compressed;
+      }
       return await new Promise(resolve => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
@@ -675,45 +838,74 @@ export function buildIgCaptureJs(): string {
     }
   }
 
-  async function hydratePostMediaDataUrls(result) {
+  async function hydratePostMediaDataUrls(result, opts) {
     if (!result) return result;
+    const isBatch = Boolean(opts && opts.batch);
     const thumbCandidate =
       result.thumbnailUrl || (result.mediaType === 'image' ? result.mediaUrl : '');
-    if (thumbCandidate && !result.posterDataUrl) {
-      const dUrl = await fetchAsDataUrl(thumbCandidate, false, MAX_IMG_BYTES);
-      if (dUrl) result.posterDataUrl = dUrl;
-    }
-    if (result.creatorAvatarUrl) {
-      const aUrl = await fetchAsDataUrl(result.creatorAvatarUrl, false, 1024 * 1024);
-      if (aUrl) result.avatarDataUrl = aUrl;
-    }
+    const avatarKey = result.creatorUsername ? result.creatorUsername.toLowerCase() : '';
 
-    const slideCap = Math.min(20, Math.max(1, Number(settings.maxOfflineSlides) || 10));
+    // Fetch thumbnail and avatar in parallel (skip avatars already cached this session)
+    const tasks = [];
+    if (thumbCandidate && !result.posterDataUrl) {
+      tasks.push(
+        fetchAsDataUrl(thumbCandidate, false, MAX_IMG_BYTES, 4000, lowMemDevice ? 600 : 720).then(dUrl => {
+          if (dUrl) result.posterDataUrl = dUrl;
+        })
+      );
+    }
+    if (result.creatorAvatarUrl && (!avatarKey || !fetchedAvatarCache.has(avatarKey))) {
+      tasks.push(
+        fetchAsDataUrl(result.creatorAvatarUrl, false, 300 * 1024, 3000, 160).then(aUrl => {
+          if (aUrl) {
+            result.avatarDataUrl = aUrl;
+            if (avatarKey) {
+              if (fetchedAvatarCache.size > 300) fetchedAvatarCache.clear();
+              fetchedAvatarCache.add(avatarKey);
+            }
+          }
+        })
+      );
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+
+    // Cap offline slide thumbnails during batch sync (full slide URLs remain in metadata)
+    const configuredSlideCap = Math.min(20, Math.max(1, Number(settings.maxOfflineSlides) || 6));
+    const slideCap = isBatch ? Math.min(4, configuredSlideCap) : configuredSlideCap;
     if (Array.isArray(result.slides) && result.slides.length > 1) {
-      let fetchedCount = 0;
-      for (let i = 0; i < result.slides.length && fetchedCount < slideCap; i++) {
+      const pendingSlideIndices = [];
+      for (let i = 0; i < result.slides.length && i < slideCap; i++) {
         const sl = result.slides[i];
         if (!sl) continue;
         const fetchTarget = sl.type === 'video' ? sl.posterUrl : sl.url;
         if (!fetchTarget) continue;
         if (i === 0 && result.posterDataUrl && fetchTarget === thumbCandidate) {
           sl.dataUrl = result.posterDataUrl;
-          fetchedCount += 1;
           continue;
         }
-        const slDataUrl = await fetchAsDataUrl(fetchTarget, false, MAX_IMG_BYTES);
-        if (slDataUrl) {
-          sl.dataUrl = slDataUrl;
-          fetchedCount += 1;
+        pendingSlideIndices.push(i);
+      }
+      let cursor = 0;
+      const slideWorker = async () => {
+        while (cursor < pendingSlideIndices.length) {
+          const idx = pendingSlideIndices[cursor++];
+          const sl = result.slides[idx];
+          const target = sl.type === 'video' ? sl.posterUrl : sl.url;
+          const slDataUrl = await fetchAsDataUrl(target, false, MAX_IMG_BYTES, 4000);
+          if (slDataUrl) sl.dataUrl = slDataUrl;
         }
+      };
+      const workerCount = Math.min(3, pendingSlideIndices.length);
+      if (workerCount > 0) {
+        await Promise.all(Array.from({ length: workerCount }, () => slideWorker()));
       }
     }
 
-    // Download Reel/video offline by default so playback works immediately inside the app
-    if (settings.downloadShortVideos !== false && result.mediaType === 'video') {
+    // Stream Reels on demand by default (saves ~90% data & removes 20MB Base64 IPC stalls)
+    if (settings.downloadShortVideos === true && result.mediaType === 'video') {
       const capMb = lowMemDevice
         ? Math.min(8, Math.max(2, Number(settings.maxVideoSizeMb) || 6))
-        : Math.min(16, Math.max(4, Number(settings.maxVideoSizeMb) || 15));
+        : Math.min(16, Math.max(2, Number(settings.maxVideoSizeMb) || 6));
       const capBytes = capMb * 1024 * 1024;
       const candidates = [];
       if (result.mediaUrl && isSafeMediaUrl(result.mediaUrl)) candidates.push(result.mediaUrl);
@@ -722,9 +914,8 @@ export function buildIgCaptureJs(): string {
           if (u && isSafeMediaUrl(u) && !candidates.includes(u)) candidates.push(u);
         }
       }
-      // Try candidates in reverse order too if the largest HD variant exceeded capBytes
-      for (const vidUrl of candidates.slice(0, 4)) {
-        const vidDataUrl = await fetchAsDataUrl(vidUrl, true, capBytes);
+      for (const vidUrl of candidates.slice(0, 2)) {
+        const vidDataUrl = await fetchAsDataUrl(vidUrl, true, capBytes, 10000);
         if (vidDataUrl && vidDataUrl.startsWith('data:video/')) {
           result.videoDataUrl = vidDataUrl;
           result.mediaUrl = vidUrl;
@@ -745,21 +936,37 @@ export function buildIgCaptureJs(): string {
 
   function inspectApiErrorPayload(json) {
     if (!json || typeof json !== 'object') return null;
-    if (json.login_required === true) return 'login_required';
-    const msg = String(json.message || json.feedback_message || '').toLowerCase();
-    if (msg.includes('checkpoint') || msg.includes('challenge') || msg.includes('feedback_required')) {
+    if (json.login_required === true || json.require_login === true) return 'login_required';
+    if (json.spam === true) return 'checkpoint';
+    const msg = String(
+      (json.message || '') + ' ' +
+      (json.error_type || '') + ' ' +
+      (json.feedback_title || '') + ' ' +
+      (json.feedback_message || '')
+    ).toLowerCase();
+    if (
+      msg.includes('checkpoint') ||
+      msg.includes('challenge') ||
+      msg.includes('feedback_required') ||
+      msg.includes('sentry_block') ||
+      msg.includes('automated') ||
+      msg.includes('suspicious') ||
+      msg.includes('compromised') ||
+      msg.includes('restrict certain activity') ||
+      msg.includes('action blocked')
+    ) {
       return 'checkpoint';
     }
     if (msg.includes('login_required') || msg.includes('user_not_logged_in')) {
       return 'login_required';
     }
-    if (msg.includes('please wait a few minutes') || msg.includes('rate_limit')) {
+    if (msg.includes('please wait a few minutes') || msg.includes('rate_limit') || msg.includes('try again later')) {
       return 'rate_limit';
     }
     return null;
   }
 
-  async function fetchPostViaLoggedInSession(urlStr) {
+  async function fetchPostViaLoggedInSession(urlStr, opts) {
     const scInfo = extractShortcode(urlStr);
     if (!scInfo) {
       return { ok: false, reason: 'not_a_post', error: 'Invalid Instagram post link.' };
@@ -768,101 +975,23 @@ export function buildIgCaptureJs(): string {
       return { ok: false, reason: 'needs_tab', error: 'Highlights use tab capture.' };
     }
 
-    const commonHeaders = {
-      'x-ig-app-id': '936619743392459',
-      'x-requested-with': 'XMLHttpRequest',
-      accept: 'application/json, text/plain, */*',
-    };
-
     const pageIssue = detectLoginOrCheckpointState();
     if (pageIssue === 'checkpoint' || pageIssue === 'login_required' || pageIssue === 'rate_limit') {
-      return { ok: false, reason: pageIssue, pauseQueue: true, error: 'Instagram requested verification (' + pageIssue + ').' };
+      return {
+        ok: false,
+        reason: pageIssue,
+        pauseQueue: true,
+        error: 'Instagram showed a verification or automated-behavior warning. Paused immediately to protect your account.',
+      };
     }
 
-    // Strategy 1: Instagram logged-in Web Media Info API (fastest, gets full HD + carousels + age-restricted!)
-    const mediaId = shortcodeToMediaId(scInfo.shortcode);
-    if (mediaId) {
-      try {
-        const resp = await fetch('https://www.instagram.com/api/v1/media/' + mediaId + '/info/', {
-          credentials: 'include',
-          headers: commonHeaders,
-        });
-        const redirectReason = checkRedirectPauseReason(resp.url);
-        if (redirectReason) {
-          return { ok: false, reason: redirectReason, pauseQueue: true, error: 'Instagram asked to verify your session.' };
-        }
-        if (resp.status === 429) {
-          return { ok: false, reason: 'rate_limit', pauseQueue: true, error: 'Instagram temporarily slowed down requests.' };
-        }
-        if (resp.ok) {
-          const ct = resp.headers.get('content-type') || '';
-          if (ct.includes('json')) {
-            const json = await resp.json();
-            const errReason = inspectApiErrorPayload(json);
-            if (errReason) {
-              return { ok: false, reason: errReason, pauseQueue: true, error: 'Instagram asked for verification (' + errReason + ').' };
-            }
-            const node = (Array.isArray(json.items) && json.items[0]) || walkJsonForMedia(json, scInfo.shortcode, 0);
-            if (node) {
-              const post = extractFromStructuredNode(node, scInfo);
-              post.postUrl = urlStr;
-              if (settings.autoTagPrefix) post.userTags = [settings.autoTagPrefix];
-              const hasPlayableVideo = post.mediaType !== 'video' || Boolean(post.mediaUrl && isLikelyVideoUrl(post.mediaUrl));
-              if (hasPlayableVideo && (post.thumbnailUrl || post.mediaUrl)) {
-                await hydratePostMediaDataUrls(post);
-                return { ok: true, method: 'api', post };
-              }
-            }
-          }
-        }
-      } catch (_) {}
-    }
-
-    // Strategy 2: Classic logged-in ?__a=1&__d=dis JSON endpoint
+    // Use only ONE normal same-origin HTML page request (never burst /api/v1/media/*/info or ?__a=1&__d=dis).
     const pathPrefix = scInfo.isReel ? 'reel' : 'p';
     try {
-      const resp = await fetch(
-        'https://www.instagram.com/' + pathPrefix + '/' + scInfo.shortcode + '/?__a=1&__d=dis',
-        { credentials: 'include', headers: commonHeaders }
-      );
-      const redirectReason = checkRedirectPauseReason(resp.url);
-      if (redirectReason) {
-        return { ok: false, reason: redirectReason, pauseQueue: true, error: 'Instagram asked to verify your session.' };
-      }
-      if (resp.status === 429) {
-        return { ok: false, reason: 'rate_limit', pauseQueue: true, error: 'Instagram temporarily slowed down requests.' };
-      }
-      if (resp.ok) {
-        const ct = resp.headers.get('content-type') || '';
-        if (ct.includes('json')) {
-          const json = await resp.json();
-          const errReason = inspectApiErrorPayload(json);
-          if (errReason) {
-            return { ok: false, reason: errReason, pauseQueue: true, error: 'Instagram asked for verification (' + errReason + ').' };
-          }
-          const node =
-            (Array.isArray(json.items) && json.items[0]) ||
-            json.graphql?.shortcode_media ||
-            walkJsonForMedia(json, scInfo.shortcode, 0);
-          if (node) {
-            const post = extractFromStructuredNode(node, scInfo);
-            post.postUrl = urlStr;
-            if (settings.autoTagPrefix) post.userTags = [settings.autoTagPrefix];
-            const hasPlayableVideo = post.mediaType !== 'video' || Boolean(post.mediaUrl && isLikelyVideoUrl(post.mediaUrl));
-            if (hasPlayableVideo && (post.thumbnailUrl || post.mediaUrl)) {
-              await hydratePostMediaDataUrls(post);
-              return { ok: true, method: 'api', post };
-            }
-          }
-        }
-      }
-    } catch (_) {}
-
-    // Strategy 3: Same-origin HTML fetch + DOMParser inline JSON extraction
-    try {
-      const resp = await fetch(
+      const resp = await fetchWithTimeout(
         'https://www.instagram.com/' + pathPrefix + '/' + scInfo.shortcode + '/',
-        { credentials: 'include' }
+        { credentials: 'include' },
+        5000
       );
       const redirectReason = checkRedirectPauseReason(resp.url);
       if (redirectReason) {
@@ -874,8 +1003,35 @@ export function buildIgCaptureJs(): string {
       if (resp.status === 404) {
         return { ok: false, reason: 'deleted', error: 'Post was deleted or no longer exists.' };
       }
+      if (resp.status === 401 || resp.status === 403) {
+        return { ok: false, reason: 'checkpoint', pauseQueue: true, error: 'Instagram blocked this request. Pausing to protect your account.' };
+      }
       if (resp.ok) {
         const html = await resp.text();
+        const htmlLower = html.toLowerCase();
+        if (
+          htmlLower.includes('automated behavior') ||
+          htmlLower.includes('automated behaviour') ||
+          htmlLower.includes('we suspect automated') ||
+          htmlLower.includes('we restrict certain activity') ||
+          htmlLower.includes('action="/challenge')
+        ) {
+          return {
+            ok: false,
+            reason: 'checkpoint',
+            pauseQueue: true,
+            error: 'Instagram displayed an automated-behavior warning. Paused immediately to protect your account.',
+          };
+        }
+        if (
+          htmlLower.includes("sorry, this page isn't available") &&
+          !html.includes('image_versions2') &&
+          !html.includes('video_versions') &&
+          !html.includes('display_url') &&
+          !html.includes('og:image')
+        ) {
+          return { ok: false, reason: 'deleted', error: 'Post unavailable or deleted.' };
+        }
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const scripts = Array.from(doc.querySelectorAll('script[type="application/json"]'));
         for (const s of scripts) {
@@ -899,7 +1055,7 @@ export function buildIgCaptureJs(): string {
               if (settings.autoTagPrefix) post.userTags = [settings.autoTagPrefix];
               const hasPlayableVideo = post.mediaType !== 'video' || Boolean(post.mediaUrl && isLikelyVideoUrl(post.mediaUrl));
               if (hasPlayableVideo && (post.thumbnailUrl || post.mediaUrl)) {
-                await hydratePostMediaDataUrls(post);
+                await hydratePostMediaDataUrls(post, opts);
                 return { ok: true, method: 'html', post };
               }
             }
@@ -913,7 +1069,6 @@ export function buildIgCaptureJs(): string {
         const ogDesc = doc.querySelector('meta[property="og:description"]')?.getAttribute('content') || '';
         const safeOgVideo = ogVideo && isSafeMediaUrl(ogVideo) && isLikelyVideoUrl(ogVideo) ? ogVideo : '';
         if (scInfo.isReel && !safeOgVideo) {
-          // Do not settle for a thumbnail-only HTML response for a Reel; let the tab fallback fetch the real video
           return { ok: false, reason: 'needs_tab', error: 'Reel HTML had only a thumbnail — loading full Reel page.' };
         }
         if (safeOgVideo || (ogImage && isSafeMediaUrl(ogImage) && !isLikelyPlaceholderUrl(ogImage))) {
@@ -929,7 +1084,7 @@ export function buildIgCaptureJs(): string {
             mediaUrl: safeOgVideo || (!scInfo.isReel ? ogImage : undefined),
             ...(settings.autoTagPrefix ? { userTags: [settings.autoTagPrefix] } : {}),
           };
-          await hydratePostMediaDataUrls(post);
+          await hydratePostMediaDataUrls(post, opts);
           return { ok: true, method: 'html', post };
         }
         const bodyLower = (doc.body?.textContent || '').toLowerCase();
@@ -952,7 +1107,7 @@ export function buildIgCaptureJs(): string {
     while (Date.now() < deadline) {
       if (!clickedGate && tryClickAgeGateButton()) {
         clickedGate = true;
-        await new Promise(r => setTimeout(r, 650));
+        await new Promise(r => setTimeout(r, 500));
         continue;
       }
       const readyImg = Array.from(document.querySelectorAll('article img[src], main img[src]')).some(
@@ -963,12 +1118,12 @@ export function buildIgCaptureJs(): string {
         document.querySelector('article video, main video') ||
         document.querySelector('meta[property="og:image"]');
       if (hasMedia) {
-        await new Promise(r => setTimeout(r, 420));
+        await new Promise(r => setTimeout(r, 280));
         return null;
       }
       const issue = detectLoginOrCheckpointState();
       if (issue) return issue;
-      await new Promise(r => setTimeout(r, 280));
+      await new Promise(r => setTimeout(r, 200));
     }
     return detectLoginOrCheckpointState();
   }
@@ -982,7 +1137,7 @@ export function buildIgCaptureJs(): string {
       return { ok: false, reason: 'not_a_post', error: 'Open an Instagram post or reel first.' };
     }
 
-    const pageIssue = await waitForPostRender(6000);
+    const pageIssue = await waitForPostRender(3500);
     if (pageIssue === 'checkpoint' || pageIssue === 'login_required' || pageIssue === 'rate_limit') {
       return { ok: false, reason: pageIssue, pauseQueue: true, error: 'Instagram requested verification (' + pageIssue + ').' };
     }
@@ -1431,7 +1586,7 @@ export function buildIgCaptureJs(): string {
       return true;
     }
     if (msg.type === 'ig_fetch_post_fast' && typeof msg.url === 'string') {
-      fetchPostViaLoggedInSession(msg.url)
+      fetchPostViaLoggedInSession(msg.url, msg.options || {})
         .then(sendResponse)
         .catch(() => sendResponse({ ok: false, reason: 'needs_tab', error: 'Fast fetch failed.' }));
       return true;

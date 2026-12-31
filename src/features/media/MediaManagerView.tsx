@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { FetchReasonCode, MediaJob, Post, StorageSettings } from '../../types';
+import { MediaJob, Post, StorageSettings } from '../../types';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { formatBytes } from '../../utils/instagram';
 import { getFriendlyMediaError, getFriendlyMediaStatusLabel } from '../../utils/mediaStatus';
@@ -20,7 +20,6 @@ import {
   ChevronDown,
   ChevronUp,
   Zap,
-  AlertTriangle,
   MoreHorizontal,
   Film,
   Heart,
@@ -30,31 +29,6 @@ import {
   Instagram,
   Puzzle,
 } from 'lucide-react';
-
-interface FetchHealthPayload {
-  circuitBreakerOpen: boolean;
-  cacheEntries: number;
-  strategyStats: Record<string, { ok: number; fail: number; shell: number; successRate: number | null }>;
-  endpointQueues?: { embed: number; oembed: number; other: number };
-  preferredFirstStrategy?: string;
-}
-
-const REASON_LABELS: Partial<Record<FetchReasonCode, string>> = {
-  rate_limited: 'Rate limited',
-  timeout: 'Timed out',
-  embed_blocked: 'Embed blocked',
-  age_restricted: 'Age-restricted',
-  deleted_404: 'Unavailable on web',
-  cdn_expired: 'Link expired',
-  proxy_failed: 'Proxy error',
-  oembed_partial: 'Partial info',
-  private_or_login: 'Private / login',
-  incomplete_carousel: 'Missing slides',
-  placeholder_suspected: 'Placeholder',
-  network: 'Network',
-  not_found: 'Unavailable',
-  challenge: 'Challenge',
-};
 
 interface MediaManagerViewProps {
   snapshot: MediaQueueSnapshot;
@@ -76,16 +50,6 @@ function formatEta(seconds: number | null): string {
   const rem = Math.round(seconds % 60);
   if (mins < 60) return rem > 0 ? `~${mins}m ${rem}s left` : `~${mins}m left`;
   return `~${Math.floor(mins / 60)}h ${mins % 60}m left`;
-}
-
-function formatExpiry(ms?: number): string {
-  if (!ms) return '—';
-  const diffMin = Math.round((ms - Date.now()) / 60000);
-  if (diffMin <= 0) return 'Expired';
-  if (diffMin < 60) return `in ${diffMin}m`;
-  const hrs = Math.round(diffMin / 60);
-  if (hrs < 48) return `in ${hrs}h`;
-  return `in ${Math.round(hrs / 24)}d`;
 }
 
 function getSpeedPreset(concurrency: number): 'gentle' | 'balanced' | 'fast' {
@@ -110,29 +74,8 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [showActionsMenu, setShowActionsMenu] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [fetchHealth, setFetchHealth] = useState<FetchHealthPayload | null>(null);
-  const [healthLoading, setHealthLoading] = useState(false);
   const [attachTargetPostId, setAttachTargetPostId] = useState<string | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
-
-  const loadFetchHealth = useCallback(async () => {
-    setHealthLoading(true);
-    try {
-      const res = await fetch('/api/fetch-health');
-      if (res.ok) {
-        const data = (await res.json()) as FetchHealthPayload;
-        setFetchHealth(data);
-      }
-    } catch {
-      // ignore transient telemetry fetch errors
-    } finally {
-      setHealthLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadFetchHealth();
-  }, [loadFetchHealth]);
 
   const jobs: MediaJob[] = mediaPipeline.getJobsList();
 
@@ -160,13 +103,6 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
       ).length,
     [posts]
   );
-
-  const reasonEntries = useMemo(() => {
-    const counts = snapshot.reasonCounts || {};
-    return (Object.entries(counts) as [FetchReasonCode, number][])
-      .filter(([, count]) => count > 0)
-      .sort((a, b) => b[1] - a[1]);
-  }, [snapshot.reasonCounts]);
 
   const filteredJobs = jobs
     .filter(j => {
@@ -224,11 +160,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
 
   const speedPreset = getSpeedPreset(settings.concurrencyLimit);
   const etaText = formatEta(snapshot.etaSeconds);
-  const speedText = snapshot.itemsPerMinute
-    ? `${snapshot.itemsPerMinute}/min`
-    : snapshot.avgFetchMs
-    ? `${Math.round(snapshot.avgFetchMs)}ms avg`
-    : '';
+  const speedText = snapshot.itemsPerMinute ? `${snapshot.itemsPerMinute}/min` : '';
 
   return (
     <div className="space-y-5">
@@ -295,28 +227,28 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-0.5 min-w-0">
             <h3 className="ios-display text-sm font-bold" style={{ color: 'var(--ios-label)' }}>
-              Preview Queue
+              Downloads
             </h3>
             <p className="text-xs tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
               {snapshot.isPaused
                 ? 'Paused'
                 : snapshot.backgroundStatus === 'recovering'
-                ? 'Recovering stalled jobs…'
+                ? 'Checking stalled downloads…'
                 : snapshot.backgroundStatus === 'enriching_avatars'
                 ? snapshot.activeAvatarUsername
-                  ? `Updating @${snapshot.activeAvatarUsername} avatar…`
-                  : 'Updating creator avatars…'
+                  ? `Updating @${snapshot.activeAvatarUsername} photo…`
+                  : 'Updating creator photos…'
                 : snapshot.backgroundStatus === 'upgrading_partial'
-                ? 'Upgrading partial previews…'
+                ? 'Getting better quality previews…'
                 : snapshot.backgroundStatus === 'refreshing_expiring'
-                ? 'Refreshing expiring links…'
+                ? 'Refreshing older links…'
                 : snapshot.backgroundStatus === 'background_tab'
-                ? `Fetching in background${snapshot.downloading > 0 ? ` (${snapshot.downloading})` : ''}`
+                ? `Downloading in background${snapshot.downloading > 0 ? ` (${snapshot.downloading})` : ''}`
                 : snapshot.downloading > 0
-                ? `Fetching ${snapshot.downloading} now`
-                : 'Idle'}
+                ? `Downloading ${snapshot.downloading} now`
+                : 'Up to date'}
               {formatBytes(snapshot.totalDownloadedBytes) !== '0 B'
-                ? ` · ${formatBytes(snapshot.totalDownloadedBytes)} fetched`
+                ? ` · ${formatBytes(snapshot.totalDownloadedBytes)} saved`
                 : ''}
               {etaText ? ` · ${etaText}` : ''}
               {speedText ? ` · ${speedText}` : ''}
@@ -371,7 +303,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       className="px-3 py-1 text-[11px] font-semibold"
                       style={{ color: 'var(--ios-tertiary-label)' }}
                     >
-                      Smart Retry
+                      Retry Options
                     </div>
                     <button
                       type="button"
@@ -383,7 +315,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Retry needs attention</span>
+                      <span>Retry failed</span>
                     </button>
                     <button
                       type="button"
@@ -393,7 +325,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     >
                       <span className="flex items-center gap-2">
                         <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Re-check unavailable</span>
+                        <span>Check unavailable again</span>
                       </span>
                       {snapshot.notAvailable > 0 && (
                         <span className="font-mono tabular-nums opacity-65">{snapshot.notAvailable}</span>
@@ -401,35 +333,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void runSmartRetry('timed-out posts', () => mediaPipeline.retryByReason('timeout'))}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Clock className="w-3.5 h-3.5" />
-                        <span>Retry timed-out</span>
-                      </span>
-                      {snapshot.timeoutCount > 0 && (
-                        <span className="font-mono tabular-nums opacity-65">{snapshot.timeoutCount}</span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void runSmartRetry('incomplete carousels', () => mediaPipeline.retryIncompleteCarousels())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Layers className="w-3.5 h-3.5" />
-                        <span>Repair carousels</span>
-                      </span>
-                      {snapshot.incompleteCarouselCount > 0 && (
-                        <span className="font-mono tabular-nums opacity-65">{snapshot.incompleteCarouselCount}</span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void runSmartRetry('failed slides', () => mediaPipeline.retryFailedSlides())}
+                      onClick={() => void runSmartRetry('missing slides', () => mediaPipeline.retryFailedSlides())}
                       className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
@@ -443,44 +347,12 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void runSmartRetry('partial posts', () => mediaPipeline.upgradePartialPosts())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Upgrade partial posts</span>
-                      </span>
-                      {snapshot.partialCount > 0 && (
-                        <span className="font-mono tabular-nums opacity-65">{snapshot.partialCount}</span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void runSmartRetry('expired links', () => mediaPipeline.refreshExpiredLinks())}
+                      onClick={() => void runSmartRetry('older links', () => mediaPipeline.refreshExpiredLinks())}
                       className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Refresh expired links</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void runSmartRetry('suspected placeholders', () =>
-                          mediaPipeline.retryByReason('placeholder_suspected')
-                        )
-                      }
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
-                      style={{ color: 'var(--ios-label)' }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        <span>Retry placeholders</span>
-                      </span>
-                      {snapshot.suspectedPlaceholderCount > 0 && (
-                        <span className="font-mono tabular-nums opacity-65">{snapshot.suspectedPlaceholderCount}</span>
-                      )}
+                      <span>Refresh links</span>
                     </button>
 
                     <div className="my-1 border-t" style={{ borderColor: 'var(--ios-separator)' }} />
@@ -579,7 +451,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             </div>
           </div>
           <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 1 }}>
-            <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Fetching</div>
+            <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Downloading</div>
             <div className="text-lg font-bold font-mono tabular-nums" style={{ color: 'var(--ios-blue)' }}>
               {snapshot.downloading.toLocaleString()}
             </div>
@@ -598,40 +470,40 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           </div>
         </div>
 
-        {/* Quick Reel Cache & Link Health Strip */}
+        {/* Simple Quick Actions */}
         <div
           className="flex flex-wrap items-center gap-2 pt-3 border-t"
           style={{ borderColor: 'var(--ios-separator)' }}
         >
           <button
             type="button"
-            onClick={() => void runSmartRetry('all Reels cached', () => mediaPipeline.cacheAllReelVideos())}
+            onClick={() => void runSmartRetry('all Reels', () => mediaPipeline.cacheAllReelVideos())}
             className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
           >
             <Film className="w-3.5 h-3.5" />
-            <span>Cache all Reels</span>
+            <span>Download all Reels</span>
           </button>
           <button
             type="button"
             onClick={() =>
-              void runSmartRetry('favorite Reels cached', () =>
+              void runSmartRetry('favorite Reels', () =>
                 mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
               )
             }
             className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
           >
             <Heart className="w-3.5 h-3.5" />
-            <span>Cache favorites</span>
+            <span>Favorites only</span>
           </button>
           <button
             type="button"
             onClick={() =>
-              void runSmartRetry('expiring links', () => mediaPipeline.refreshExpiringLinks(4))
+              void runSmartRetry('links refreshed', () => mediaPipeline.refreshExpiringLinks(4))
             }
             className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
           >
             <Clock className="w-3.5 h-3.5" />
-            <span>Refresh expiring</span>
+            <span>Refresh links</span>
           </button>
           <button
             type="button"
@@ -639,116 +511,21 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             className="ios-btn-tinted px-3 min-h-[34px] rounded-[9px] text-xs font-semibold flex items-center gap-1.5 ml-auto"
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>Audit health</span>
+            <span>Check links</span>
           </button>
         </div>
-
-        {/* Per-reason breakdown & one-click targeted retries */}
-        {reasonEntries.length > 0 && (
-          <div
-            className="pt-3 border-t space-y-2"
-            style={{ borderColor: 'var(--ios-separator)' }}
-          >
-            <div className="text-[11px] font-semibold" style={{ color: 'var(--ios-tertiary-label)' }}>
-              Breakdown by reason (click to retry)
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {reasonEntries.map(([reason, count]) => (
-                <button
-                  key={reason}
-                  type="button"
-                  onClick={() =>
-                    void runSmartRetry(
-                      REASON_LABELS[reason] || reason,
-                      () =>
-                        reason === 'oembed_partial'
-                          ? mediaPipeline.upgradePartialPosts()
-                          : mediaPipeline.retryByReason(reason)
-                    )
-                  }
-                  className="px-2.5 min-h-[28px] rounded-[8px] text-[11px] font-medium flex items-center gap-1.5 transition-colors hover:opacity-85"
-                  style={{
-                    backgroundColor: 'var(--ios-fill)',
-                    color: 'var(--ios-label)',
-                  }}
-                >
-                  <span>{REASON_LABELS[reason] || reason}</span>
-                  <span className="font-mono tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
-                    {count}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Live Fetcher Strategy Health */}
-        {fetchHealth && (
-          <div
-            className="pt-3 border-t space-y-2"
-            style={{ borderColor: 'var(--ios-separator)' }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-[11px] font-semibold" style={{ color: 'var(--ios-tertiary-label)' }}>
-                Live fetcher endpoints
-              </div>
-              <button
-                type="button"
-                onClick={() => void loadFetchHealth()}
-                className="text-[11px] font-medium flex items-center gap-1 hover:opacity-80"
-                style={{ color: 'var(--ios-blue)' }}
-              >
-                <RefreshCw className={`w-3 h-3 ${healthLoading ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
-              {Object.entries(fetchHealth.strategyStats || {}).map(([name, stat]) => (
-                <div
-                  key={name}
-                  className="rounded-[8px] px-2.5 py-1.5 flex items-center justify-between gap-1"
-                  style={{ backgroundColor: 'var(--ios-fill)' }}
-                >
-                  <span className="truncate font-mono" style={{ color: 'var(--ios-secondary-label)' }}>
-                    {name}
-                  </span>
-                  <span
-                    className="font-mono tabular-nums font-semibold"
-                    style={{
-                      color:
-                        stat.successRate === null
-                          ? 'var(--ios-tertiary-label)'
-                          : stat.successRate >= 70
-                          ? 'var(--ios-green)'
-                          : stat.successRate >= 40
-                          ? 'var(--ios-orange)'
-                          : 'var(--ios-red)',
-                    }}
-                  >
-                    {stat.successRate === null ? '—' : `${stat.successRate}%`}
-                  </span>
-                </div>
-              ))}
-            </div>
-            {fetchHealth.endpointQueues && (
-              <div className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-                Active lanes: embed {fetchHealth.endpointQueues.embed} · oembed {fetchHealth.endpointQueues.oembed} · other {fetchHealth.endpointQueues.other} · cached {fetchHealth.cacheEntries}
-              </div>
-            )}
-          </div>
-        )}
       </section>
 
-      {/* Single Copy of Download Rules (no duplicate switches across views) */}
-      <IosInsetGroup title="Download Rules">
+      {/* Clean Download Preferences */}
+      <IosInsetGroup title="Download Settings">
         <IosListRow
-          label="Fetch speed"
-          subtitle="Gentle avoids rate limits on large imports"
+          label="Download speed"
+          subtitle="Slower speeds avoid getting paused by Instagram"
           trailing={
             <IosSegmentedControl<'gentle' | 'balanced' | 'fast'>
               value={speedPreset}
               onChange={handleSpeedChange}
-              ariaLabel="Fetch speed"
+              ariaLabel="Download speed"
               options={[
                 { id: 'gentle', label: 'Gentle' },
                 { id: 'balanced', label: 'Balanced' },
@@ -758,19 +535,19 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           }
         />
         <IosListRow
-          label="Post previews"
-          subtitle="Save thumbnails for offline scrolling"
+          label="Save photos offline"
+          subtitle="Keep post images ready without internet"
           trailing={
             <IosSwitch
               checked={settings.downloadThumbnails}
               onChange={next => onUpdateSettings({ downloadThumbnails: next })}
-              ariaLabel="Post previews"
+              ariaLabel="Save photos offline"
             />
           }
         />
         <IosListRow
-          label="Videos & reels"
-          subtitle="Save full MP4 videos automatically when Instagram exposes them"
+          label="Save full videos"
+          subtitle="Automatically download Reels for offline playback"
           trailing={
             <IosSwitch
               checked={Boolean(settings.downloadVideos && !settings.lazyVideoCaching)}
@@ -780,57 +557,57 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                   lazyVideoCaching: !next,
                 })
               }
-              ariaLabel="Videos & reels"
+              ariaLabel="Save full videos"
             />
           }
         />
         {thumbOnlyReelCount > 0 && (
           <IosListRow
-            label="Upgrade cached reels to MP4"
-            subtitle={`${thumbOnlyReelCount} reel${thumbOnlyReelCount === 1 ? '' : 's'} currently have a poster only`}
+            label="Download missing videos"
+            subtitle={`${thumbOnlyReelCount} ${thumbOnlyReelCount === 1 ? 'Reel only has' : 'Reels only have'} a cover image right now`}
             trailing={
               <button
                 type="button"
                 onClick={() =>
-                  void runSmartRetry('reel videos', () => mediaPipeline.cacheAllReelVideos())
+                  void runSmartRetry('Reel videos', () => mediaPipeline.cacheAllReelVideos())
                 }
                 className="ios-btn-secondary px-3 min-h-[32px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
               >
-                Download MP4s
+                Download
               </button>
             }
           />
         )}
         <IosListRow
-          label="Older saved posts"
-          subtitle="Fetch previews for older imported links"
+          label="Include older posts"
+          subtitle="Also download images for older saved links"
           trailing={
             <IosSwitch
               checked={settings.downloadOlderMedia}
               onChange={next => onUpdateSettings({ downloadOlderMedia: next })}
-              ariaLabel="Older saved posts"
+              ariaLabel="Include older posts"
             />
           }
         />
         <IosListRow
-          label="Background fetch & enrichment"
-          subtitle="Fetch creator avatars, upgrade partial previews, and refresh expiring links when idle"
+          label="Automatic background updates"
+          subtitle="Keep creator photos and links fresh automatically"
           trailing={
             <IosSwitch
               checked={settings.backgroundFetchEnabled ?? true}
               onChange={next => onUpdateSettings({ backgroundFetchEnabled: next })}
-              ariaLabel="Background fetch & enrichment"
+              ariaLabel="Automatic background updates"
             />
           }
         />
         <IosListRow
-          label="Keep screen awake while downloading"
-          subtitle="Prevent sleep during large active queues on mobile"
+          label="Keep screen awake"
+          subtitle="Prevent your phone from sleeping during big downloads"
           trailing={
             <IosSwitch
               checked={Boolean(settings.keepAwakeWhileFetching)}
               onChange={next => onUpdateSettings({ keepAwakeWhileFetching: next })}
-              ariaLabel="Keep screen awake while downloading"
+              ariaLabel="Keep screen awake"
             />
           }
         />
@@ -943,14 +720,9 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono font-semibold truncate" style={{ color: 'var(--ios-label)' }}>
+                        <span className="font-medium truncate" style={{ color: 'var(--ios-label)' }}>
                           {job.shortcode || job.postId.slice(0, 12)}
                         </span>
-                        {job.reasonCode && (
-                          <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--ios-tertiary-label)' }}>
-                            · {job.reasonCode}
-                          </span>
-                        )}
                       </div>
                       <p className="text-[11px] truncate" style={{ color: 'var(--ios-tertiary-label)' }}>
                         {job.lastError ? getFriendlyMediaError(job.lastError) : job.postUrl}
@@ -984,43 +756,20 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       className="overflow-hidden"
                     >
                     <div
-                      className="mt-2 rounded-[10px] p-3 text-[11px] font-mono grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5"
+                      className="mt-2 rounded-[10px] p-3 text-xs space-y-2.5"
                       style={{
                         backgroundColor: 'var(--ios-fill)',
                         color: 'var(--ios-secondary-label)',
                       }}
                     >
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Strategy: </span>
-                        {diag?.strategy || '—'}
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Agent: </span>
-                        {diag?.uaLabel || '—'}
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>HTTP: </span>
-                        {diag?.httpStatus ?? '—'}
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Elapsed: </span>
-                        {diag?.elapsedMs ? `${diag.elapsedMs}ms` : '—'}
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Slides: </span>
-                        {diag?.slidesFound !== undefined
-                          ? `${diag.slidesCached ?? 0}/${diag.slidesFound}`
-                          : '—'}
-                      </div>
-                      <div>
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Link expiry: </span>
-                        {formatExpiry(diag?.oeExpiryMs)}
-                      </div>
-                      <div className="col-span-2 sm:col-span-3 break-all">
-                        <span style={{ color: 'var(--ios-tertiary-label)' }}>Reason: </span>
-                        {diag?.errorReason || job.lastError || 'OK'}
-                      </div>
-                      <div className="col-span-2 sm:col-span-3 pt-1.5 flex flex-wrap items-center gap-2 font-sans">
+                      <p className="leading-relaxed">
+                        {job.lastError
+                          ? getFriendlyMediaError(job.lastError)
+                          : diag?.slidesFound !== undefined
+                          ? `Saved ${diag.slidesCached ?? 0} of ${diag.slidesFound} slides.`
+                          : 'Saved and ready to view offline.'}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
                         {job.postUrl && (
                           <a
                             href={job.postUrl}
@@ -1039,7 +788,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                             className="ios-btn-tinted px-2.5 min-h-[30px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1.5"
                           >
                             <Upload className="w-3 h-3" />
-                            <span>Attach Cover / Video</span>
+                            <span>Add photo / video</span>
                           </button>
                         )}
                         {(job.isPartialMetadata || job.reasonCode === 'oembed_partial') && (
@@ -1049,7 +798,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                             className="ios-btn-secondary px-2.5 min-h-[30px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1.5"
                           >
                             <RefreshCw className="w-3 h-3" />
-                            <span>Upgrade full info</span>
+                            <span>Refresh details</span>
                           </button>
                         )}
                       </div>

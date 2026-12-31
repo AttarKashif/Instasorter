@@ -38,6 +38,7 @@ interface CreatorsViewProps {
   onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
   onUpdateCollections: (postId: string, collectionIds: string[]) => void;
+  onUpdatePost?: (updated: Post) => void;
   onSelectPost: (post: Post, contextPosts?: Post[], highlightQuery?: string) => void;
   onRefreshPost?: (post: Post) => void;
   onRecheckCachedMedia?: (targetPostIds?: string[]) => Promise<PullToRefreshResult | void>;
@@ -55,6 +56,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
   onToggleFavorite,
   onDelete,
   onUpdateCollections,
+  onUpdatePost,
   onSelectPost,
   onRefreshPost,
   onRecheckCachedMedia,
@@ -70,6 +72,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
   const [postSearch, setPostSearch] = useState('');
   const [filterType, setFilterType] = useState<PostFilterType>('all');
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('grid');
+  const [localFocusPostId, setLocalFocusPostId] = useState<string | null>(null);
   const [dirSearchExpanded, setDirSearchExpanded] = useState(false);
   const [postSearchExpanded, setPostSearchExpanded] = useState(false);
   const [noteExpanded, setNoteExpanded] = useState(false);
@@ -541,12 +544,19 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
               onToggleFavorite={onToggleFavorite}
               onDelete={onDelete}
               onUpdateCollections={onUpdateCollections}
-              onSelectPost={post => onSelectPost(post, filteredCreatorPosts, postSearch)}
+              onUpdatePost={onUpdatePost}
+              onSelectPost={post => {
+                setLayoutMode('feed');
+                setLocalFocusPostId(post.id);
+                onSelectPost(post, filteredCreatorPosts, postSearch);
+              }}
               onRefreshPost={onRefreshPost}
               onRecheckCachedMedia={onRecheckCachedMedia}
               highlightQuery={postSearch}
               onTagClick={tag => setPostSearch(tag)}
               inspectedPostId={inspectedPostId}
+              focusPostId={localFocusPostId}
+              onFocusPostConsumed={() => setLocalFocusPostId(null)}
             />
           ) : (
             <div className="ios-grouped py-14 text-center text-xs" style={{ color: 'var(--ios-secondary-label)' }}>

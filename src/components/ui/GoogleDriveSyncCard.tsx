@@ -448,7 +448,7 @@ export const GoogleDriveSyncCard: React.FC<GoogleDriveSyncCardProps> = ({
           onClick={() => setConfirmOverwrite(null)}
         >
           <div
-            className="ios-card rounded-[20px] p-5 max-w-sm w-full space-y-3.5"
+            className="ios-card rounded-[16px] p-5 max-w-sm w-full space-y-3.5"
             onClick={e => e.stopPropagation()}
           >
             <h4 className="text-sm font-bold" style={{ color: 'var(--ios-label)' }}>
@@ -487,7 +487,7 @@ export const GoogleDriveSyncCard: React.FC<GoogleDriveSyncCardProps> = ({
           onClick={() => setConfirmDelete(null)}
         >
           <div
-            className="ios-card rounded-[20px] p-5 max-w-sm w-full space-y-3.5"
+            className="ios-card rounded-[16px] p-5 max-w-sm w-full space-y-3.5"
             onClick={e => e.stopPropagation()}
           >
             <h4 className="text-sm font-bold" style={{ color: 'var(--ios-label)' }}>

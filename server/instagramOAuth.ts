@@ -56,13 +56,6 @@ export function getInstagramRedirectUri(callbackPath = '/auth/callback'): string
   return `${getAppUrl()}${callbackPath}`;
 }
 
-export function isInstagramOAuthConfigured(): boolean {
-  return Boolean(
-    process.env['INSTAGRAM_CLIENT_ID']?.trim() &&
-      process.env['INSTAGRAM_CLIENT_SECRET']?.trim()
-  );
-}
-
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }

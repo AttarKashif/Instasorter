@@ -819,7 +819,7 @@ export const InstagramAccountCard: React.FC<InstagramAccountCardProps> = ({
 
           {checkpointPrompt && (
             <div
-              className="rounded-[8px] p-3 space-y-2.5 border"
+              className="rounded-[10px] p-3 space-y-2.5 border"
               style={{
                 backgroundColor: 'var(--ios-orange-tint)',
                 borderColor: 'var(--ios-separator)',
@@ -887,7 +887,7 @@ export const InstagramAccountCard: React.FC<InstagramAccountCardProps> = ({
                   value={loginUsername}
                   onChange={e => setLoginUsername(e.target.value)}
                   disabled={loggingIn}
-                  className="ios-input w-full pl-9 pr-3 min-h-[42px] rounded-[8px] text-[13.5px]"
+                  className="ios-input w-full pl-9 pr-3 min-h-[42px] rounded-[10px] text-[13.5px]"
                 />
               </div>
               <div className="relative">
@@ -904,13 +904,13 @@ export const InstagramAccountCard: React.FC<InstagramAccountCardProps> = ({
                   value={loginPassword}
                   onChange={e => setLoginPassword(e.target.value)}
                   disabled={loggingIn}
-                  className="ios-input w-full pl-9 pr-10 min-h-[42px] rounded-[8px] text-[13.5px]"
+                  className="ios-input w-full pl-9 pr-10 min-h-[42px] rounded-[10px] text-[13.5px]"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(prev => !prev)}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-[6px] hover:bg-[var(--ios-fill)]"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-[7px] hover:bg-[var(--ios-fill)]"
                   style={{ color: 'var(--ios-tertiary-label)' }}
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -921,7 +921,7 @@ export const InstagramAccountCard: React.FC<InstagramAccountCardProps> = ({
             <button
               type="submit"
               disabled={loggingIn || !loginUsername.trim() || !loginPassword}
-              className="ios-btn-primary w-full min-h-[42px] rounded-[8px] text-[13.5px] font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+              className="ios-btn-primary w-full min-h-[42px] rounded-[10px] text-[13.5px] font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {loggingIn ? (
                 <>
@@ -1063,7 +1063,7 @@ export const InstagramAccountCard: React.FC<InstagramAccountCardProps> = ({
   if (compact) {
     return (
       <div
-        className="rounded-[8px] overflow-hidden border"
+        className="rounded-[12px] overflow-hidden border"
         style={{
           backgroundColor: 'var(--ios-surface)',
           borderColor: 'var(--ios-separator)',

@@ -5,13 +5,23 @@ import { PostGalleryTile } from './PostGalleryTile';
 import { PostCompactRow } from './PostCompactRow';
 import { PostContextMenu } from './PostContextMenu';
 import { PullToRefresh, PullToRefreshResult } from '../ios/PullToRefresh';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+} from 'lucide-react';
+
+const PAGE_SIZE_OPTIONS = [36, 60, 120] as const;
 
 interface VirtualizedBookmarkFeedProps {
   posts: Post[];
   collections: Collection[];
   layoutMode: LayoutMode;
   pageSize?: number;
+  onPageSizeChange?: (size: number) => void;
+  /** Group square grid and table rows under sticky Month/Year headers */
+  groupByMonth?: boolean;
   gridColumnsDesktop?: number;
   gridColumnsMobile?: number;
   gridStyle?: 'square' | 'masonry';
@@ -19,6 +29,7 @@ interface VirtualizedBookmarkFeedProps {
   onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
   onUpdateCollections: (postId: string, collectionIds: string[]) => void;
+  onUpdatePost?: (updated: Post) => void;
   onSelectPost: (post: Post) => void;
   onSelectCreator?: (creatorUsername: string) => void;
   onRefreshPost?: (post: Post) => void;
@@ -32,6 +43,8 @@ interface VirtualizedBookmarkFeedProps {
   onToggleSelect?: (id: string, shiftKey?: boolean) => void;
   onMarqueeSelect?: (ids: string[]) => void;
   inspectedPostId?: string | null;
+  focusPostId?: string | null;
+  onFocusPostConsumed?: () => void;
 }
 
 function getPostTimestampMs(post: Post): number {
@@ -46,6 +59,8 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
   collections,
   layoutMode,
   pageSize = 60,
+  onPageSizeChange,
+  groupByMonth = false,
   gridColumnsDesktop = 4,
   gridColumnsMobile = 3,
   gridStyle = 'square',
@@ -53,6 +68,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
   onToggleFavorite,
   onDelete,
   onUpdateCollections,
+  onUpdatePost,
   onSelectPost,
   onSelectCreator,
   onRefreshPost,
@@ -66,6 +82,8 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
   onToggleSelect,
   onMarqueeSelect,
   inspectedPostId = null,
+  focusPostId = null,
+  onFocusPostConsumed,
 }) => {
   const dragSelectedIds = useMemo(
     () => (selectedIds && selectedIds.size > 0 ? Array.from(selectedIds) : undefined),
@@ -78,6 +96,9 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
   const [scrubberLabel, setScrubberLabel] = useState<string | null>(null);
   const [scrubberRatio, setScrubberRatio] = useState(0);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [marquee, setMarquee] = useState<{
     x0: number;
     y0: number;
@@ -87,31 +108,115 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
 
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const gridContainerRef = useRef<HTMLDivElement>(null);
-  const isDesktop =
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
+
+  // React to viewport resizes so grid column counts never get stale
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
   const activeCols = Math.max(
     2,
     Math.min(isDesktop ? 6 : 4, isDesktop ? gridColumnsDesktop : gridColumnsMobile)
   );
 
+  // Cap live DOM nodes per page window so 1,000s of posts stay snappy without endless memory growth
+  const maxMounted = pageSize * 2;
   const totalPages = Math.max(1, Math.ceil(posts.length / pageSize));
 
   useEffect(() => {
+    if (skipNextLayoutResetRef.current) {
+      skipNextLayoutResetRef.current = false;
+      return;
+    }
     setPage(1);
     setExtraLoaded(0);
-  }, [layoutMode]);
+  }, [layoutMode, pageSize]);
 
   useEffect(() => {
     setPage(prev => (prev > totalPages ? totalPages : prev));
   }, [totalPages]);
 
+  const [highlightedPostId, setHighlightedPostId] = useState<string | null>(null);
+  const skipNextLayoutResetRef = useRef(false);
+
+  // Jump directly to the page containing focusPostId and scroll it smoothly into view
+  useEffect(() => {
+    if (!focusPostId) return;
+    const idx = posts.findIndex(p => p.id === focusPostId);
+    if (idx === -1) {
+      onFocusPostConsumed?.();
+      return;
+    }
+    const targetPage = Math.max(1, Math.min(totalPages, Math.floor(idx / pageSize) + 1));
+    if (targetPage !== page) {
+      skipNextLayoutResetRef.current = true;
+      setPage(targetPage);
+      setExtraLoaded(0);
+    }
+    setHighlightedPostId(focusPostId);
+    let attempts = 0;
+    let rafId = 0;
+    let timerId = 0;
+    const scrollToTarget = () => {
+      const el = document.querySelector<HTMLElement>(`[data-post-id="${CSS.escape(focusPostId)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        onFocusPostConsumed?.();
+        timerId = window.setTimeout(() => {
+          setHighlightedPostId(prev => (prev === focusPostId ? null : prev));
+        }, 2000);
+        return;
+      }
+      if (attempts < 18) {
+        attempts += 1;
+        rafId = window.requestAnimationFrame(scrollToTarget);
+      } else {
+        onFocusPostConsumed?.();
+      }
+    };
+    rafId = window.requestAnimationFrame(scrollToTarget);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [focusPostId, posts, pageSize, totalPages, layoutMode]);
+
   const safePage = Math.min(page, totalPages);
   const startIdx = (safePage - 1) * pageSize;
-  const endIdx = Math.min(posts.length, startIdx + pageSize + extraLoaded);
+  const cappedExtra = Math.min(extraLoaded, Math.max(0, maxMounted - pageSize));
+  const endIdx = Math.min(posts.length, startIdx + pageSize + cappedExtra);
+  const atWindowCap = endIdx < posts.length && pageSize + cappedExtra >= maxMounted;
+  const nextPageFromWindow = Math.min(totalPages, Math.floor(endIdx / pageSize) + 1);
+
   const visibleSlice = useMemo(
     () => posts.slice(startIdx, endIdx),
     [posts, startIdx, endIdx]
   );
+
+  // Memoize Month/Year chronological sections for instant orientation across large libraries
+  const monthSections = useMemo(() => {
+    if (!groupByMonth || visibleSlice.length === 0) return null;
+    const sections: { label: string; startIndex: number; items: Post[] }[] = [];
+    let currentLabel = '';
+    visibleSlice.forEach((post, idx) => {
+      const label = new Date(getPostTimestampMs(post)).toLocaleDateString(undefined, {
+        month: 'long',
+        year: 'numeric',
+      });
+      if (label !== currentLabel) {
+        currentLabel = label;
+        sections.push({ label, startIndex: idx, items: [post] });
+      } else {
+        sections[sections.length - 1].items.push(post);
+      }
+    });
+    return sections.length > 1 || (sections.length === 1 && posts.length >= 12) ? sections : null;
+  }, [groupByMonth, visibleSlice, posts.length]);
 
   // Build month/year markers for the sticky timeline scrubber
   const timelineStops = useMemo(() => {
@@ -146,22 +251,22 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
     return () => window.removeEventListener('scroll', onScroll);
   }, [timelineStops.length, isScrubbing]);
 
-  // Seamless progressive infinite scroll when the user reaches the bottom
+  // Bounded progressive load inside the current page window
   useEffect(() => {
-    if (endIdx >= posts.length || typeof IntersectionObserver === 'undefined') return;
+    if (endIdx >= posts.length || atWindowCap || typeof IntersectionObserver === 'undefined') return;
     const node = loadMoreRef.current;
     if (!node) return;
     const observer = new IntersectionObserver(
       entries => {
         if (entries[0]?.isIntersecting) {
-          setExtraLoaded(prev => prev + pageSize);
+          setExtraLoaded(prev => Math.min(maxMounted - pageSize, prev + pageSize));
         }
       },
-      { rootMargin: '260px 0px' }
+      { rootMargin: '280px 0px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [endIdx, posts.length, pageSize]);
+  }, [endIdx, posts.length, pageSize, maxMounted, atWindowCap]);
 
   // Desktop marquee (rubber-band) multi-select inside grid view
   useEffect(() => {
@@ -205,12 +310,11 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
     const targetIdx = Math.min(posts.length - 1, Math.floor(ratio * posts.length));
     const targetPost = posts[targetIdx];
     if (targetPost) {
-      setScrubberLabel(
-        new Date(getPostTimestampMs(targetPost)).toLocaleDateString(undefined, {
-          month: 'short',
-          year: 'numeric',
-        })
-      );
+      const dateLabel = new Date(getPostTimestampMs(targetPost)).toLocaleDateString(undefined, {
+        month: 'short',
+        year: 'numeric',
+      });
+      setScrubberLabel(`${dateLabel} · #${(targetIdx + 1).toLocaleString()}`);
     }
     const targetPage = Math.max(1, Math.min(totalPages, Math.floor(targetIdx / pageSize) + 1));
     if (targetPage !== safePage) {
@@ -249,111 +353,315 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
 
   const startMarquee = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!onMarqueeSelect || layoutMode !== 'grid' || e.button !== 0) return;
-    // Only trigger when dragging from grid gutter/background, not directly inside a tile button
     if ((e.target as HTMLElement).closest('[data-post-id]')) return;
     e.preventDefault();
     setMarquee({ x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY });
   };
 
+  // Subtle inline header row for large multi-page libraries
+  const showCompactTopSummary = totalPages > 1;
+
   const feedBody = (
     <div className="relative space-y-3 sm:space-y-4">
+      {showCompactTopSummary && (
+        <div
+          className="flex items-center justify-between gap-3 px-1 sm:px-0 text-[12px]"
+          style={{ color: 'var(--ios-tertiary-label)' }}
+        >
+          <span className="tabular-nums truncate">
+            Showing{' '}
+            <span className="font-medium" style={{ color: 'var(--ios-secondary-label)' }}>
+              {(startIdx + 1).toLocaleString()}–{endIdx.toLocaleString()}
+            </span>{' '}
+            of{' '}
+            <span className="font-medium" style={{ color: 'var(--ios-secondary-label)' }}>
+              {posts.length.toLocaleString()}
+            </span>
+          </span>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono tabular-nums text-[11.5px] whitespace-nowrap">
+              Page {safePage.toLocaleString()} / {totalPages.toLocaleString()}
+            </span>
+            <div className="hidden sm:flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 1}
+                aria-label="Previous page"
+                className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--ios-fill)] disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                style={{ color: 'var(--ios-label)' }}
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= totalPages}
+                aria-label="Next page"
+                className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--ios-fill)] disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                style={{ color: 'var(--ios-label)' }}
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {layoutMode === 'grid' && (
         <div
           ref={gridContainerRef}
           onMouseDown={startMarquee}
-          className={
-            gridStyle === 'masonry'
-              ? 'w-full px-1 sm:px-0'
-              : 'grid gap-[2px] sm:gap-1 px-0'
-          }
-          style={
-            gridStyle === 'masonry'
-              ? { columnCount: activeCols, columnGap: '8px' }
-              : { gridTemplateColumns: `repeat(${activeCols}, minmax(0, 1fr))` }
-          }
+          className={gridStyle === 'masonry' ? 'w-full px-1 sm:px-0' : 'space-y-4'}
         >
-          {visibleSlice.map((post, idx) => (
+          {gridStyle !== 'masonry' && monthSections ? (
+            monthSections.map(section => (
+              <section key={section.label} className="space-y-1.5">
+                <div
+                  className="sticky top-[52px] lg:top-[54px] z-10 px-1 sm:px-0 py-1.5 flex items-baseline justify-between gap-2 border-b"
+                  style={{
+                    backgroundColor: 'var(--ios-bg)',
+                    borderColor: 'var(--ios-separator)',
+                  }}
+                >
+                  <h3 className="text-[12px] font-semibold tracking-wide" style={{ color: 'var(--ios-label)' }}>
+                    {section.label}
+                  </h3>
+                  <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                    {section.items.length}
+                  </span>
+                </div>
+                <div
+                  className="grid gap-[2px] sm:gap-1 px-0"
+                  style={{ gridTemplateColumns: `repeat(${activeCols}, minmax(0, 1fr))` }}
+                >
+                  {section.items.map((post, localIdx) => {
+                    const idx = section.startIndex + localIdx;
+                    return (
+                      <div
+                        key={post.id}
+                        className={`contain-grid-tile ${idx < 12 && extraLoaded === 0 ? 'animate-stagger-item' : ''}`}
+                        style={
+                          idx < 12 && extraLoaded === 0
+                            ? { ['--stagger-i' as string]: Math.min(idx, 8) }
+                            : undefined
+                        }
+                      >
+                        <PostGalleryTile
+                          post={post}
+                          onSelect={onSelectPost}
+                          onToggleFavorite={onToggleFavorite}
+                          selectionMode={selectionMode}
+                          selected={Boolean(selectedIds?.has(post.id))}
+                          dragSelectedIds={dragSelectedIds}
+                          onToggleSelect={onToggleSelect}
+                          isInspected={inspectedPostId === post.id}
+                          naturalAspect={false}
+                          hoverVideoPreview={hoverVideoPreview}
+                          onContextMenu={handleContextMenu}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))
+          ) : (
             <div
-              key={post.id}
-              className={`contain-card animate-stagger-item ${
-                gridStyle === 'masonry' ? 'break-inside-avoid mb-2' : ''
-              }`}
-              style={{ ['--stagger-i' as string]: Math.min(idx, 8) }}
+              className={
+                gridStyle === 'masonry'
+                  ? 'w-full'
+                  : 'grid gap-[2px] sm:gap-1 px-0'
+              }
+              style={
+                gridStyle === 'masonry'
+                  ? { columnCount: activeCols, columnGap: '10px' }
+                  : { gridTemplateColumns: `repeat(${activeCols}, minmax(0, 1fr))` }
+              }
             >
-              <PostGalleryTile
-                post={post}
-                onSelect={onSelectPost}
-                onToggleFavorite={onToggleFavorite}
-                selectionMode={selectionMode}
-                selected={Boolean(selectedIds?.has(post.id))}
-                dragSelectedIds={dragSelectedIds}
-                onToggleSelect={onToggleSelect}
-                isInspected={inspectedPostId === post.id}
-                naturalAspect={gridStyle === 'masonry'}
-                hoverVideoPreview={hoverVideoPreview}
-                onContextMenu={handleContextMenu}
-              />
+              {visibleSlice.map((post, idx) => (
+                <div
+                  key={post.id}
+                  className={`contain-grid-tile ${
+                    idx < 12 && extraLoaded === 0 ? 'animate-stagger-item' : ''
+                  } ${gridStyle === 'masonry' ? 'break-inside-avoid mb-2.5' : ''}`}
+                  style={
+                    idx < 12 && extraLoaded === 0
+                      ? { ['--stagger-i' as string]: Math.min(idx, 8) }
+                      : undefined
+                  }
+                >
+                  <PostGalleryTile
+                    post={post}
+                    onSelect={onSelectPost}
+                    onToggleFavorite={onToggleFavorite}
+                    selectionMode={selectionMode}
+                    selected={Boolean(selectedIds?.has(post.id))}
+                    dragSelectedIds={dragSelectedIds}
+                    onToggleSelect={onToggleSelect}
+                    isInspected={inspectedPostId === post.id}
+                    naturalAspect={gridStyle === 'masonry'}
+                    hoverVideoPreview={hoverVideoPreview}
+                    onContextMenu={handleContextMenu}
+                  />
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       )}
 
       {layoutMode === 'feed' && (
-        <div className="w-full max-w-[600px] mx-auto space-y-0 sm:space-y-5">
-          {visibleSlice.map((post, idx) => (
-            <div
-              key={post.id}
-              className="contain-card animate-stagger-item"
-              style={{ ['--stagger-i' as string]: Math.min(idx, 6) }}
-            >
-              <PostCard
-                post={post}
-                collections={collections}
-                onToggleFavorite={onToggleFavorite}
-                onDelete={onDelete}
-                onUpdateCollections={onUpdateCollections}
-                onSelect={onSelectPost}
-                onSelectCreator={onSelectCreator}
-                onRefreshPost={onRefreshPost}
-                highlightQuery={highlightQuery}
-                onTagClick={onTagClick}
-                selectionMode={selectionMode}
-                selected={Boolean(selectedIds?.has(post.id))}
-                dragSelectedIds={dragSelectedIds}
-                onToggleSelect={onToggleSelect}
-                onContextMenu={handleContextMenu}
-              />
-            </div>
-          ))}
+        <div className="w-full max-w-[780px] mx-auto space-y-0 sm:space-y-6">
+          {visibleSlice.map((post, idx) => {
+            const isHighlighted = highlightedPostId === post.id;
+            return (
+              <div
+                key={post.id}
+                className={`contain-feed-card rounded-none sm:rounded-[12px] transition-shadow duration-500 ${
+                  idx < 6 && extraLoaded === 0 ? 'animate-stagger-item' : ''
+                }`}
+                style={{
+                  ...(idx < 6 && extraLoaded === 0
+                    ? { ['--stagger-i' as string]: Math.min(idx, 5) }
+                    : undefined),
+                  ...(isHighlighted
+                    ? { boxShadow: '0 0 0 2px var(--ios-blue)' }
+                    : undefined),
+                }}
+              >
+                <PostCard
+                  post={post}
+                  collections={collections}
+                  onToggleFavorite={onToggleFavorite}
+                  onDelete={onDelete}
+                  onUpdateCollections={onUpdateCollections}
+                  onUpdatePost={onUpdatePost}
+                  onSelect={onSelectPost}
+                  onSelectCreator={onSelectCreator}
+                  onRefreshPost={onRefreshPost}
+                  highlightQuery={highlightQuery}
+                  onTagClick={onTagClick}
+                  selectionMode={selectionMode}
+                  selected={Boolean(selectedIds?.has(post.id))}
+                  dragSelectedIds={dragSelectedIds}
+                  onToggleSelect={onToggleSelect}
+                  onContextMenu={handleContextMenu}
+                />
+              </div>
+            );
+          })}
         </div>
       )}
 
       {layoutMode === 'list' && (
         <div
-          className="ios-card rounded-none sm:rounded-[8px] border-x-0 sm:border-x overflow-hidden divide-y"
+          className="ios-card rounded-none sm:rounded-[10px] border-x-0 sm:border-x overflow-hidden"
           style={{ borderColor: 'var(--ios-separator)' }}
         >
-          {visibleSlice.map((post, idx) => (
-            <div
-              key={post.id}
-              className="contain-card animate-stagger-item"
-              style={{ ['--stagger-i' as string]: Math.min(idx, 8) }}
-            >
-              <PostCompactRow
-                post={post}
-                collections={collections}
-                onSelect={onSelectPost}
-                onToggleFavorite={onToggleFavorite}
-                highlightQuery={highlightQuery}
-                selectionMode={selectionMode}
-                selected={Boolean(selectedIds?.has(post.id))}
-                dragSelectedIds={dragSelectedIds}
-                onToggleSelect={onToggleSelect}
-                isInspected={inspectedPostId === post.id}
-                onContextMenu={handleContextMenu}
-              />
+          {/* Quiet desktop table column headers */}
+          <div
+            className="hidden md:flex items-center gap-3 px-4 py-2 text-[11px] font-medium border-b"
+            style={{
+              borderColor: 'var(--ios-separator)',
+              color: 'var(--ios-tertiary-label)',
+              backgroundColor: 'var(--ios-fill-secondary)',
+            }}
+          >
+            {selectionMode && <div className="w-5 shrink-0" aria-hidden="true" />}
+            <div className="w-12 shrink-0" aria-hidden="true" />
+            <div className="flex-1 min-w-0">Post</div>
+            <div className="flex items-center gap-4 shrink-0 whitespace-nowrap">
+              <span className="w-[72px] text-right">Format</span>
+              <span className="w-[68px] text-right">Saved</span>
+              <span className="w-5 text-center" title="Exception-only cache status">•</span>
             </div>
-          ))}
+            <div className="w-9 shrink-0" aria-hidden="true" />
+          </div>
+          {monthSections ? (
+            <div>
+              {monthSections.map(section => (
+                <div key={section.label}>
+                  <div
+                    className="px-4 py-1.5 text-[11px] font-semibold tracking-wide border-b flex items-center justify-between"
+                    style={{
+                      backgroundColor: 'var(--ios-bg)',
+                      borderColor: 'var(--ios-separator)',
+                      color: 'var(--ios-secondary-label)',
+                    }}
+                  >
+                    <span>{section.label}</span>
+                    <span className="font-mono tabular-nums font-normal" style={{ color: 'var(--ios-tertiary-label)' }}>
+                      {section.items.length}
+                    </span>
+                  </div>
+                  <div className="divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
+                    {section.items.map((post, localIdx) => {
+                      const idx = section.startIndex + localIdx;
+                      return (
+                        <div
+                          key={post.id}
+                          className={`contain-compact-row ${
+                            idx < 12 && extraLoaded === 0 ? 'animate-stagger-item' : ''
+                          }`}
+                          style={
+                            idx < 12 && extraLoaded === 0
+                              ? { ['--stagger-i' as string]: Math.min(idx, 8) }
+                              : undefined
+                          }
+                        >
+                          <PostCompactRow
+                            post={post}
+                            collections={collections}
+                            onSelect={onSelectPost}
+                            onToggleFavorite={onToggleFavorite}
+                            highlightQuery={highlightQuery}
+                            selectionMode={selectionMode}
+                            selected={Boolean(selectedIds?.has(post.id))}
+                            dragSelectedIds={dragSelectedIds}
+                            onToggleSelect={onToggleSelect}
+                            isInspected={inspectedPostId === post.id}
+                            onContextMenu={handleContextMenu}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="divide-y" style={{ borderColor: 'var(--ios-separator)' }}>
+              {visibleSlice.map((post, idx) => (
+                <div
+                  key={post.id}
+                  className={`contain-compact-row ${
+                    idx < 12 && extraLoaded === 0 ? 'animate-stagger-item' : ''
+                  }`}
+                  style={
+                    idx < 12 && extraLoaded === 0
+                      ? { ['--stagger-i' as string]: Math.min(idx, 8) }
+                      : undefined
+                  }
+                >
+                  <PostCompactRow
+                    post={post}
+                    collections={collections}
+                    onSelect={onSelectPost}
+                    onToggleFavorite={onToggleFavorite}
+                    highlightQuery={highlightQuery}
+                    selectionMode={selectionMode}
+                    selected={Boolean(selectedIds?.has(post.id))}
+                    dragSelectedIds={dragSelectedIds}
+                    onToggleSelect={onToggleSelect}
+                    isInspected={inspectedPostId === post.id}
+                    onContextMenu={handleContextMenu}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -428,89 +736,149 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
         </div>
       )}
 
-      {endIdx < posts.length && (
+      {endIdx < posts.length && !atWindowCap && (
         <div ref={loadMoreRef} className="flex justify-center pt-1 px-3 sm:px-0">
           <button
             type="button"
-            onClick={() => setExtraLoaded(prev => prev + pageSize)}
-            className="ios-btn-secondary px-5 py-2.5 rounded-[8px] text-xs font-semibold tabular-nums"
+            onClick={() => setExtraLoaded(prev => Math.min(maxMounted - pageSize, prev + pageSize))}
+            className="ios-btn-secondary px-5 py-2.5 min-h-[44px] sm:min-h-[38px] rounded-[8px] text-xs font-semibold tabular-nums whitespace-nowrap"
           >
-            Show more ({(posts.length - endIdx).toLocaleString()} remaining)
+            Load more ({(posts.length - endIdx).toLocaleString()} left)
           </button>
         </div>
       )}
 
-      {totalPages > 1 && (
+      {atWindowCap && (
         <div
-          className="ios-card flex flex-col sm:flex-row items-center justify-between gap-3 rounded-none sm:rounded-[8px] border-x-0 sm:border-x px-4 py-3 text-xs"
+          className="ios-card rounded-none sm:rounded-[10px] border-x-0 sm:border-x px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs"
           style={{ color: 'var(--ios-secondary-label)' }}
         >
-          <div className="tabular-nums">
-            Showing{' '}
-            <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
-              {(startIdx + 1).toLocaleString()}
-            </span>
-            –
-            <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
-              {endIdx.toLocaleString()}
-            </span>{' '}
-            of{' '}
-            <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
-              {posts.length.toLocaleString()}
-            </span>{' '}
-            posts
-          </div>
+          <span className="tabular-nums text-center sm:text-left">
+            Loaded {visibleSlice.length.toLocaleString()} posts in this view to keep scrolling smooth.
+          </span>
+          <button
+            type="button"
+            onClick={() => goToPage(nextPageFromWindow)}
+            className="ios-btn-primary px-4 py-2 min-h-[44px] sm:min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1"
+          >
+            <span>Continue on page {nextPageFromWindow.toLocaleString()}</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => goToPage(Math.max(1, safePage - 1))}
-              disabled={safePage <= 1}
-              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[8px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
-            >
-              <ChevronLeft className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              <span>Prev</span>
-            </button>
-
-            {totalPages > 5 ? (
-              <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5">
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  max={totalPages}
-                  value={pageInput}
-                  onChange={e => setPageInput(e.target.value)}
-                  placeholder={String(safePage)}
-                  aria-label="Jump to page number"
-                  className="ios-input w-14 text-center px-1.5 py-1 min-h-[36px] sm:min-h-[30px] rounded-[8px] font-mono tabular-nums text-xs"
-                />
-                <span
-                  className="font-mono tabular-nums font-medium"
-                  style={{ color: 'var(--ios-tertiary-label)' }}
-                >
-                  / {totalPages.toLocaleString()}
-                </span>
-              </form>
-            ) : (
-              <span
-                className="px-2 font-mono tabular-nums font-medium"
-                style={{ color: 'var(--ios-label)' }}
-              >
-                {safePage} / {totalPages}
+      {(totalPages > 1 || (onPageSizeChange && posts.length > PAGE_SIZE_OPTIONS[0])) && (
+        <div
+          className="ios-card flex flex-col md:flex-row items-center justify-between gap-3 rounded-none sm:rounded-[10px] border-x-0 sm:border-x px-4 py-3 text-xs"
+          style={{ color: 'var(--ios-secondary-label)' }}
+        >
+          <div className="flex flex-wrap items-center justify-center md:justify-start gap-x-3 gap-y-2 tabular-nums">
+            <span>
+              Showing{' '}
+              <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
+                {(startIdx + 1).toLocaleString()}
               </span>
-            )}
+              –
+              <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
+                {endIdx.toLocaleString()}
+              </span>{' '}
+              of{' '}
+              <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
+                {posts.length.toLocaleString()}
+              </span>
+            </span>
 
-            <button
-              type="button"
-              onClick={() => goToPage(Math.min(totalPages, safePage + 1))}
-              disabled={safePage >= totalPages}
-              className="ios-btn-secondary flex items-center gap-1 px-4 sm:px-3 py-2 min-h-[44px] sm:min-h-[34px] rounded-[8px] font-medium disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
-            >
-              <span>Next</span>
-              <ChevronRight className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-            </button>
+            {onPageSizeChange && (
+              <label className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span style={{ color: 'var(--ios-tertiary-label)' }}>Per page</span>
+                <select
+                  aria-label="Posts per page"
+                  value={pageSize}
+                  onChange={e => onPageSizeChange(Number(e.target.value))}
+                  className="ios-input px-2 py-1 min-h-[36px] sm:min-h-[28px] rounded-[7px] text-xs font-mono tabular-nums cursor-pointer"
+                >
+                  {PAGE_SIZE_OPTIONS.map(opt => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => goToPage(1)}
+                disabled={safePage <= 1}
+                aria-label="First page"
+                className="ios-btn-secondary w-10 h-10 sm:w-[32px] sm:h-[32px] rounded-[8px] flex items-center justify-center disabled:opacity-35 disabled:pointer-events-none shrink-0"
+              >
+                <ChevronsLeft className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 1}
+                className="ios-btn-secondary flex items-center gap-1 px-3.5 sm:px-3 min-h-[44px] sm:min-h-[32px] rounded-[8px] font-medium disabled:opacity-35 disabled:pointer-events-none whitespace-nowrap shrink-0"
+              >
+                <ChevronLeft className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <span>Prev</span>
+              </button>
+
+              {totalPages > 4 ? (
+                <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 px-1">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={totalPages}
+                    value={pageInput}
+                    onChange={e => setPageInput(e.target.value)}
+                    placeholder={String(safePage)}
+                    aria-label="Jump to page number"
+                    className="ios-input w-14 text-center px-1.5 py-1 min-h-[36px] sm:min-h-[32px] rounded-[8px] font-mono tabular-nums text-xs"
+                  />
+                  <span
+                    className="font-mono tabular-nums font-medium whitespace-nowrap"
+                    style={{ color: 'var(--ios-tertiary-label)' }}
+                  >
+                    / {totalPages.toLocaleString()}
+                  </span>
+                </form>
+              ) : (
+                <span
+                  className="px-2.5 font-mono tabular-nums font-medium whitespace-nowrap"
+                  style={{ color: 'var(--ios-label)' }}
+                >
+                  {safePage} / {totalPages}
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= totalPages}
+                className="ios-btn-secondary flex items-center gap-1 px-3.5 sm:px-3 min-h-[44px] sm:min-h-[32px] rounded-[8px] font-medium disabled:opacity-35 disabled:pointer-events-none whitespace-nowrap shrink-0"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goToPage(totalPages)}
+                disabled={safePage >= totalPages}
+                aria-label="Last page"
+                className="ios-btn-secondary w-10 h-10 sm:w-[32px] sm:h-[32px] rounded-[8px] flex items-center justify-center disabled:opacity-35 disabled:pointer-events-none shrink-0"
+              >
+                <ChevronsRight className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 

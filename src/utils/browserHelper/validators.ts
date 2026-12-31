@@ -74,6 +74,21 @@ export function sanitizeAppOrigin(raw: string): string | null {
   }
 }
 
+export function isPrivateDevOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.startsWith('ais-dev-') &&
+      parsed.hostname.endsWith('.run.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
+
+
 export function sanitizeCollectedLinks(rawLinks: unknown): string[] {
   if (!Array.isArray(rawLinks)) return [];
   const seen = new Set<string>();

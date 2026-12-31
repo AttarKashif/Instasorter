@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Copy,
   Download,
   Globe,
   Loader2,
@@ -33,18 +34,36 @@ import {
   sanitizeAppOrigin,
 } from '../../utils/browserHelperExtension';
 
+import {
+  HELPER_SAFETY_LIMITS,
+  HELPER_SAFETY_PRESETS,
+  HelperSafetyPresetId,
+  HelperSafetyRules,
+  HelperSafetyStatus,
+  describeHelperSafetyRules,
+  formatCooldownDuration,
+} from '../../utils/helperSafety';
+import { LibraryFetchFlowSummary } from '../../utils/fetchFlow';
+
 interface BrowserHelperCardProps {
   connected: boolean;
   helperVersion?: string;
   blockedPostCount: number;
+  waitingForScraperCount?: number;
+  flowSummary?: LibraryFetchFlowSummary;
+  deletedPostCount?: number;
   pendingQueueCount?: number;
   lastSkipped?: HelperSkippedItem[];
   diagnostics?: HelperDiagnosticsResult | null;
   syncProgress: HelperSyncProgress | null;
   autoFetchUnavailable?: boolean;
+  safetyRules?: HelperSafetyRules;
+  safetyStatus?: HelperSafetyStatus;
+  onUpdateSafetyRules?: (next: HelperSafetyRules) => void;
   onToggleAutoFetch?: (enabled: boolean) => void;
   onPingHelper: () => void;
   onStartSync: () => void;
+  onRecheckDeleted?: () => void;
   onResumeSavedQueue?: () => void;
   onRetrySkipped?: () => void;
   onPauseSync: () => void;
@@ -67,14 +86,21 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
   connected,
   helperVersion,
   blockedPostCount,
+  waitingForScraperCount = 0,
+  flowSummary,
+  deletedPostCount = 0,
   pendingQueueCount = 0,
   lastSkipped = [],
   diagnostics = null,
   syncProgress,
-  autoFetchUnavailable = true,
+  autoFetchUnavailable = false,
+  safetyRules,
+  safetyStatus,
+  onUpdateSafetyRules,
   onToggleAutoFetch,
   onPingHelper,
   onStartSync,
+  onRecheckDeleted,
   onResumeSavedQueue,
   onRetrySkipped,
   onPauseSync,
@@ -103,11 +129,18 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
   const [showMultiOrigin, setShowMultiOrigin] = useState(false);
   const [extraOrigin, setExtraOrigin] = useState('');
   const [showSkippedList, setShowSkippedList] = useState(false);
+  const [showSafetyCustom, setShowSafetyCustom] = useState(false);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [jsonInput, setJsonInput] = useState('');
   const [importingJson, setImportingJson] = useState(false);
 
   const isSyncing = Boolean(syncProgress?.active);
+  const activeRules = safetyRules || HELPER_SAFETY_PRESETS.safe;
+  const isCoolingDown = Boolean(safetyStatus && !safetyStatus.canFetch && safetyStatus.cooldownRemainingMs > 0);
+  const syncBatchPreview = safetyStatus
+    ? Math.min(blockedPostCount, safetyStatus.allowedNow)
+    : Math.min(blockedPostCount, activeRules.maxPerBatch);
+  const retryableSkippedCount = lastSkipped.filter(item => item.reason !== 'deleted').length;
   const progressPct =
     syncProgress && syncProgress.total > 0
       ? Math.min(100, Math.round((syncProgress.completed / syncProgress.total) * 100))
@@ -190,23 +223,19 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
 
   return (
     <div
-      className="rounded-[8px] overflow-hidden border"
-      style={{
-        backgroundColor: 'var(--ios-surface)',
-        borderColor: 'var(--ios-separator)',
-      }}
+      className="ios-card rounded-[16px] overflow-hidden"
     >
       {/* Header Row */}
       <div className="px-4 py-3.5 flex items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
+        <div className="flex items-start gap-3 min-w-0">
           <div
-            className="w-8 h-8 rounded-[8px] flex items-center justify-center shrink-0"
+            className="w-9 h-9 rounded-[11px] flex items-center justify-center shrink-0"
             style={{
               backgroundColor: connected ? 'var(--ios-green-tint, rgba(34,197,94,0.12))' : 'var(--ios-fill)',
               color: connected ? 'var(--ios-green)' : 'var(--ios-label)',
             }}
           >
-            {connected ? <CheckCircle2 className="w-4 h-4" /> : <Puzzle className="w-4 h-4" />}
+            {connected ? <CheckCircle2 className="w-[18px] h-[18px]" /> : <Puzzle className="w-[18px] h-[18px]" />}
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
@@ -222,8 +251,8 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
             </div>
             <p className="text-xs leading-relaxed mt-0.5" style={{ color: 'var(--ios-secondary-label)' }}>
               {connected
-                ? 'Ready to capture age-restricted posts, full HD carousels, Reels metadata, and Saved folders straight from your browser.'
-                : 'Captures restricted posts, full carousels, and Saved collections straight from your logged-in browser — no password or cookie needed.'}
+                ? 'Public posts load without your account. This helper only checks posts that stay unavailable, using strict safety limits.'
+                : 'Backup fetcher for posts that cannot load publicly. Strict limits and cooldowns keep your account safe.'}
             </p>
           </div>
         </div>
@@ -235,7 +264,7 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
               onClick={onOpenOptions}
               aria-label="Open Browser Helper options"
               title="Extension options"
-              className="ios-btn-secondary w-8 h-8 rounded-[8px] flex items-center justify-center"
+              className="ios-btn-secondary w-8 h-8 rounded-[10px] flex items-center justify-center"
             >
               <Settings2 className="w-3.5 h-3.5" />
             </button>
@@ -245,7 +274,7 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
             onClick={onPingHelper}
             aria-label="Check Browser Helper connection"
             title="Re-check extension"
-            className="ios-btn-secondary w-8 h-8 rounded-[8px] flex items-center justify-center"
+            className="ios-btn-secondary w-8 h-8 rounded-[10px] flex items-center justify-center"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -346,45 +375,276 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
       <div className="px-4 pb-3.5 space-y-2.5">
         {needsUpdate && (
           <div
-            className="rounded-[8px] px-3 py-2 flex items-center justify-between gap-2 text-xs border"
+            className="rounded-[10px] px-3 py-2.5 flex items-center justify-between gap-3 text-xs border"
             style={{
               backgroundColor: 'var(--ios-orange-tint)',
               borderColor: 'var(--ios-separator)',
               color: 'var(--ios-label)',
             }}
           >
-            <span>
-              Helper v{helperVersion} detected — <strong>v{HELPER_BUNDLE_VERSION}</strong> downloads real playable Reel MP4s offline (fixing thumbnail-only Reels) and automatically re-fetches any unplayable or expired Reel.
+            <span className="leading-relaxed">
+              Update available (v{HELPER_BUNDLE_VERSION}) — safer single-request syncing and stricter pacing to help prevent automated-behavior warnings.
             </span>
             <button
               type="button"
               onClick={() => handleDownload()}
-              className="ios-btn-primary px-2.5 min-h-[30px] rounded-[8px] text-[11.5px] font-semibold whitespace-nowrap shrink-0"
+              className="ios-btn-primary px-3 min-h-[32px] rounded-[8px] text-[11.5px] font-semibold whitespace-nowrap shrink-0"
             >
               Update
             </button>
           </div>
         )}
 
-        {/* Auto-fetch Unavailable Posts Toggle */}
-        {onToggleAutoFetch && (
-          <label
-            className="flex items-center justify-between gap-3 rounded-[8px] px-3 py-2 border cursor-pointer"
+
+
+        {/* Account Protection Rules */}
+        {safetyRules && safetyStatus && onUpdateSafetyRules && (
+          <div
+            className="rounded-[12px] px-3.5 py-3 border space-y-2.5"
             style={{
               backgroundColor: 'var(--ios-fill-secondary)',
               borderColor: 'var(--ios-separator)',
             }}
           >
-            <span className="text-[12px] font-medium" style={{ color: 'var(--ios-label)' }}>
-              Auto-fetch unavailable posts when connected
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: isCoolingDown ? 'var(--ios-orange)' : 'var(--ios-green)' }} />
+                <span className="text-[12.5px] font-semibold" style={{ color: 'var(--ios-label)' }}>
+                  Account Protection
+                </span>
+              </div>
+              <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--ios-secondary-label)' }}>
+                {safetyStatus.usedHour}/{activeRules.maxPerHour} hr · {safetyStatus.usedDay}/{activeRules.maxPerDay} day
+              </span>
+            </div>
+
+            {flowSummary && flowSummary.total > 0 && (
+              <div className="grid grid-cols-3 gap-2 text-[11px]">
+                <div
+                  className="rounded-[10px] px-2 py-2 text-center border"
+                  style={{
+                    backgroundColor: 'var(--ios-surface)',
+                    borderColor: 'var(--ios-separator)',
+                  }}
+                >
+                  <div className="text-[13px] font-semibold font-mono tabular-nums" style={{ color: 'var(--ios-label)' }}>
+                    {flowSummary.waitingForPublic}
+                  </div>
+                  <div style={{ color: 'var(--ios-secondary-label)' }}>1. Public</div>
+                </div>
+                <div
+                  className="rounded-[10px] px-2 py-2 text-center border"
+                  style={{
+                    backgroundColor: 'var(--ios-surface)',
+                    borderColor: 'var(--ios-separator)',
+                  }}
+                >
+                  <div className="text-[13px] font-semibold font-mono tabular-nums" style={{ color: 'var(--ios-label)' }}>
+                    {flowSummary.needsExtension}
+                  </div>
+                  <div style={{ color: 'var(--ios-secondary-label)' }}>2. Unavailable</div>
+                </div>
+                <div
+                  className="rounded-[10px] px-2 py-2 text-center border"
+                  style={{
+                    backgroundColor: 'var(--ios-surface)',
+                    borderColor: 'var(--ios-separator)',
+                  }}
+                >
+                  <div className="text-[13px] font-semibold font-mono tabular-nums" style={{ color: 'var(--ios-green)' }}>
+                    {flowSummary.saved}
+                  </div>
+                  <div style={{ color: 'var(--ios-secondary-label)' }}>3. Saved</div>
+                </div>
+              </div>
+            )}
+
+            {isCoolingDown && safetyStatus.blockMessage ? (
+              <div
+                className="rounded-[8px] px-2.5 py-2 text-[11.5px] leading-snug border"
+                style={{
+                  backgroundColor: 'var(--ios-orange-tint)',
+                  borderColor: 'var(--ios-separator)',
+                  color: 'var(--ios-label)',
+                }}
+              >
+                {safetyStatus.blockMessage}
+              </div>
+            ) : (
+              <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ios-secondary-label)' }}>
+                {describeHelperSafetyRules(activeRules)}
+              </p>
+            )}
+
+            {!flowSummary && waitingForScraperCount > 0 && (
+              <p className="text-[11px] leading-snug" style={{ color: 'var(--ios-secondary-label)' }}>
+                Public fetcher is checking <strong style={{ color: 'var(--ios-label)' }}>{waitingForScraperCount}</strong>{' '}
+                {waitingForScraperCount === 1 ? 'post' : 'posts'} first before using your account.
+              </p>
+            )}
+
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="inline-flex items-center gap-1">
+                {(['strict', 'safe', 'moderate'] as HelperSafetyPresetId[]).map(presetId => {
+                  const label =
+                    presetId === 'strict' ? 'Strict' : presetId === 'safe' ? 'Safe' : 'Moderate';
+                  const active = activeRules.preset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      onClick={() => onUpdateSafetyRules({ ...HELPER_SAFETY_PRESETS[presetId] })}
+                      className={`px-2.5 min-h-[28px] rounded-[8px] text-[11.5px] font-semibold transition-colors ${
+                        active ? 'ios-btn-primary' : 'ios-btn-secondary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              {!compact && (
+                <button
+                  type="button"
+                  onClick={() => setShowSafetyCustom(prev => !prev)}
+                  className="text-[11.5px] font-medium hover:underline"
+                  style={{ color: 'var(--ios-blue)' }}
+                >
+                  {showSafetyCustom ? 'Hide limits' : 'Adjust limits'}
+                </button>
+              )}
+            </div>
+
+            {showSafetyCustom && !compact && (
+              <div
+                className="pt-2 border-t grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11.5px]"
+                style={{ borderColor: 'var(--ios-separator)' }}
+              >
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Max per run</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.maxPerBatch.min}
+                    max={HELPER_SAFETY_LIMITS.maxPerBatch.max}
+                    value={activeRules.maxPerBatch}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, maxPerBatch: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Max per hour</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.maxPerHour.min}
+                    max={HELPER_SAFETY_LIMITS.maxPerHour.max}
+                    value={activeRules.maxPerHour}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, maxPerHour: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Max per day</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.maxPerDay.min}
+                    max={HELPER_SAFETY_LIMITS.maxPerDay.max}
+                    value={activeRules.maxPerDay}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, maxPerDay: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Gap (seconds)</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.minDelaySec.min}
+                    max={HELPER_SAFETY_LIMITS.minDelaySec.max}
+                    value={activeRules.minDelaySec}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, minDelaySec: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Rest after run (min)</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.batchCooldownMin.min}
+                    max={HELPER_SAFETY_LIMITS.batchCooldownMin.max}
+                    value={activeRules.batchCooldownMin}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, batchCooldownMin: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--ios-secondary-label)' }}>Error pause (min)</span>
+                  <input
+                    type="number"
+                    min={HELPER_SAFETY_LIMITS.errorCooldownMin.min}
+                    max={HELPER_SAFETY_LIMITS.errorCooldownMin.max}
+                    value={activeRules.errorCooldownMin}
+                    onChange={e =>
+                      onUpdateSafetyRules({ ...activeRules, errorCooldownMin: Number(e.target.value) })
+                    }
+                    className="ios-input w-full px-2.5 min-h-[32px] rounded-[8px] text-xs tabular-nums"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Manual-only safety notice */}
+        <div
+          className="rounded-[10px] px-3 py-2.5 border"
+          style={{
+            backgroundColor: 'var(--ios-fill-secondary)',
+            borderColor: 'var(--ios-separator)',
+          }}
+        >
+          <div className="text-[12px] font-medium" style={{ color: 'var(--ios-label)' }}>
+            Manual sync only (safer for your account)
+          </div>
+          <div className="text-[11px] leading-snug mt-0.5" style={{ color: 'var(--ios-secondary-label)' }}>
+            Automatic background fetching is turned off and your Instagram login is never sent from the server. If you see an automated-behavior notice in Instagram, dismiss it there and wait before syncing again.
+          </div>
+        </div>
+
+        {/* Deleted Posts Skip Notice */}
+        {connected && deletedPostCount > 0 && (
+          <div
+            className="rounded-[10px] px-3 py-2 flex items-center justify-between gap-2 text-xs border"
+            style={{
+              backgroundColor: 'var(--ios-fill-secondary)',
+              borderColor: 'var(--ios-separator)',
+              color: 'var(--ios-secondary-label)',
+            }}
+          >
+            <span>
+              <strong style={{ color: 'var(--ios-label)' }}>{deletedPostCount}</strong>{' '}
+              deleted {deletedPostCount === 1 ? 'post' : 'posts'} skipped permanently
             </span>
-            <input
-              type="checkbox"
-              checked={autoFetchUnavailable}
-              onChange={e => onToggleAutoFetch(e.target.checked)}
-              className="w-4 h-4 accent-[#0095f6] shrink-0"
-            />
-          </label>
+            {onRecheckDeleted && (
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={onRecheckDeleted}
+                className="text-[11.5px] font-semibold hover:underline disabled:opacity-50 shrink-0"
+                style={{ color: 'var(--ios-blue)' }}
+              >
+                Re-check
+              </button>
+            )}
+          </div>
         )}
 
         {/* Resumable Queue Banner */}
@@ -459,21 +719,23 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isSyncing || blockedPostCount === 0}
+              disabled={isSyncing || blockedPostCount === 0 || isCoolingDown}
               onClick={onStartSync}
-              className="ios-btn-primary flex-1 min-h-[40px] px-4 rounded-[8px] text-[13px] font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+              className="ios-btn-primary flex-1 min-h-[40px] px-4 rounded-[10px] text-[13px] font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
               <span>
-                {blockedPostCount > 0
-                  ? `Sync ${blockedPostCount} blocked ${blockedPostCount === 1 ? 'post' : 'posts'}`
+                {isCoolingDown && safetyStatus
+                  ? `Ready in ${formatCooldownDuration(safetyStatus.cooldownRemainingMs)}`
+                  : blockedPostCount > 0
+                  ? `Try ${syncBatchPreview} unavailable (${blockedPostCount} waiting)`
                   : 'All posts synced'}
               </span>
             </button>
             <button
               type="button"
               onClick={() => handleDownload()}
-              className="ios-btn-secondary min-h-[40px] px-3 rounded-[8px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="ios-btn-secondary min-h-[40px] px-3 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{needsUpdate ? `Get v${HELPER_BUNDLE_VERSION}` : 'Download'}</span>
@@ -483,7 +745,7 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
                 type="button"
                 onClick={onRunDiagnostics}
                 title="Run Browser Helper self-test"
-                className="ios-btn-secondary min-h-[40px] px-3 rounded-[8px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="ios-btn-secondary min-h-[40px] px-3 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Activity className="w-3.5 h-3.5" />
                 <span>Self-Test</span>
@@ -491,28 +753,33 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
             )}
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={() => handleDownload()}
-            className="ios-btn-primary w-full min-h-[42px] px-4 rounded-[8px] text-[13.5px] font-semibold flex items-center justify-center gap-2"
-          >
-            <Download className="w-4 h-4" />
-            <span>
-              Download Helper v{HELPER_BUNDLE_VERSION} (
-              {downloadTarget === 'chromium'
-                ? 'Chrome / Kiwi'
-                : downloadTarget === 'firefox'
-                ? 'Firefox'
-                : 'Safari'}
-              )
-            </span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onPingHelper();
+                onNotify('Pinging extension… If installed, it will connect instantly.', 'success');
+              }}
+              className="ios-btn-primary flex-1 min-h-[42px] px-4 rounded-[10px] text-[13.5px] font-semibold flex items-center justify-center gap-2"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>Connect with Extension</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDownload()}
+              className="ios-btn-secondary min-h-[42px] px-3.5 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-4 h-4" />
+              <span>Get v{HELPER_BUNDLE_VERSION}</span>
+            </button>
+          </div>
         )}
 
         {/* Skipped Items Summary + Retry */}
         {connected && lastSkipped.length > 0 && (
           <div
-            className="rounded-[8px] border overflow-hidden"
+            className="rounded-[10px] border overflow-hidden"
             style={{
               backgroundColor: 'var(--ios-fill-secondary)',
               borderColor: 'var(--ios-separator)',
@@ -530,7 +797,7 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
                 </span>
                 {showSkippedList ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
               </button>
-              {onRetrySkipped && (
+              {onRetrySkipped && retryableSkippedCount > 0 ? (
                 <button
                   type="button"
                   disabled={isSyncing}
@@ -538,13 +805,17 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
                   className="ios-btn-secondary px-2.5 min-h-[28px] rounded-[8px] text-[11.5px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  <span>Retry skipped</span>
+                  <span>Retry {retryableSkippedCount}</span>
                 </button>
+              ) : (
+                <span className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                  Deleted posts won&apos;t retry
+                </span>
               )}
             </div>
             {showSkippedList && (
               <ul
-                className="px-3 pb-2.5 pt-1 border-t space-y-1 max-h-36 overflow-y-auto text-[11.5px]"
+                className="px-3 pb-2.5 pt-1.5 border-t space-y-1 max-h-36 overflow-y-auto text-[11.5px]"
                 style={{ borderColor: 'var(--ios-separator)', color: 'var(--ios-secondary-label)' }}
               >
                 {lastSkipped.map(item => (
@@ -552,7 +823,12 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
                     <span className="font-mono truncate" style={{ color: 'var(--ios-label)' }}>
                       {item.shortcode}
                     </span>
-                    <span className="truncate text-right">{item.reason}</span>
+                    <span
+                      className="truncate text-right"
+                      style={item.reason === 'deleted' ? { color: 'var(--ios-tertiary-label)' } : undefined}
+                    >
+                      {item.reason === 'deleted' ? "Deleted (won't retry)" : item.reason}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -609,14 +885,14 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
             style={{ color: 'var(--ios-secondary-label)' }}
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
-            <span>{showPasteBox ? 'Hide paste import' : 'Paste JSON / link'}</span>
+            <span>{showPasteBox ? 'Hide paste box' : 'Paste import data'}</span>
           </button>
         </div>
 
         {/* Collapsible Install Steps */}
         {showGuide && (
           <div
-            className="rounded-[8px] p-3 space-y-2.5 border"
+            className="rounded-[10px] p-3 space-y-2.5 border"
             style={{
               backgroundColor: 'var(--ios-fill-secondary)',
               borderColor: 'var(--ios-separator)',
@@ -679,10 +955,9 @@ export const BrowserHelperCard: React.FC<BrowserHelperCardProps> = ({
                 className="text-[11.5px] leading-relaxed list-decimal pl-4 space-y-1"
                 style={{ color: 'var(--ios-secondary-label)' }}
               >
-                <li>Unzip the file using your Files app (or load the .zip directly).</li>
-                <li>Open <strong>Kiwi Browser</strong> → Menu → <strong>Extensions</strong> → turn on <strong>Developer mode</strong>.</li>
-                <li>Tap <strong>+ (from .zip/.crx)</strong> or <strong>Load</strong> and pick the file or folder.</li>
-                <li>Open this app in Kiwi Browser while signed in to Instagram in another tab.</li>
+                <li>Download <strong>v{HELPER_BUNDLE_VERSION}</strong> above, then install it in <strong>Kiwi Browser</strong> → Menu → <strong>Extensions</strong> (turn on <strong>Developer mode</strong> and tap <strong>+ (from .zip/.crx)</strong>).</li>
+                <li>Open this app URL in Kiwi Browser and <strong>sign in with your Google account</strong> if prompted by Cloud Run security.</li>
+                <li>Tap <strong>Connect with Extension</strong> inside InstaSorter (and keep your Instagram tab open).</li>
               </ol>
             )}
             {guideDevice === 'firefox' && (

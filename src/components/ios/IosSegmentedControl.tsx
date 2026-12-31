@@ -56,7 +56,7 @@ export function IosSegmentedControl<T extends string>({
             onClick={() => onChange(opt.id)}
             className={`relative z-10 ${fullWidth ? 'flex-1 justify-center' : ''} ${
               compact ? 'px-2.5' : 'px-3.5'
-            } py-2 sm:py-1.5 min-h-[40px] sm:min-h-[34px] rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors`}
+            } py-2 sm:py-1.5 min-h-[38px] sm:min-h-[32px] rounded-[8px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors`}
             style={{
               color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
             }}
@@ -66,7 +66,7 @@ export function IosSegmentedControl<T extends string>({
                 layoutId={thumbLayoutId}
                 aria-hidden="true"
                 transition={SPRING_SNAPPY}
-                className="ios-segmented-item-active pointer-events-none absolute inset-0 rounded-full -z-10"
+                className="ios-segmented-item-active pointer-events-none absolute inset-0 rounded-[8px] -z-10"
               />
             )}
             {opt.icon && (

@@ -143,7 +143,9 @@ function isDataSaverEnabled(): boolean {
   if (typeof navigator === 'undefined') return false;
   const conn = (navigator as any).connection;
   if (!conn) return false;
-  return Boolean(conn.saveData || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g');
+  const eff = conn.effectiveType;
+  const slowDownlink = typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5;
+  return Boolean(conn.saveData || eff === '2g' || eff === 'slow-2g' || eff === '3g' || slowDownlink);
 }
 
 function isLikelyHtmlOrJsonBytes(bytes: Uint8Array): boolean {
@@ -665,7 +667,7 @@ export class MediaRetrievalPipeline {
     try {
       const existing = await localDb.getMediaBlob(`avatar__${clean}`);
       if (existing && existing.byteSize > 64) return;
-      const proxied = `/api/proxy-image?url=${encodeURIComponent(avatarUrl)}`;
+      const proxied = `/api/proxy-image?url=${encodeURIComponent(avatarUrl)}&w=160&q=74`;
       const blob = await this.tryFetchBinary(proxied, false, 9000);
       if (blob && blob.size > 64) {
         await localDb.saveCreatorAvatarBlob(clean, blob, blob.type || 'image/jpeg');
@@ -2524,7 +2526,7 @@ export class MediaRetrievalPipeline {
             // For videos/Reels: always prefer caching a tiny poster separately when lazyVideoCaching is on
             if (isVideoPost && !shouldDownloadVideoBinary && (safePosterUrl || (safePrimaryUrl && !isVideoMediaUrl(safePrimaryUrl)))) {
               const posterCandidate = safePosterUrl || safePrimaryUrl!;
-              const posterProxied = `/api/proxy-image?url=${encodeURIComponent(posterCandidate)}`;
+              const posterProxied = `/api/proxy-image?url=${encodeURIComponent(posterCandidate)}&w=720&q=78`;
               const res = await this.tryFetchBinaryDetailed(posterProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
               lastBinaryFailureReason = res.failureReason;
               if (res.blob) {
@@ -2545,7 +2547,7 @@ export class MediaRetrievalPipeline {
 
               if (targetUrl && shouldFetchPosterInParallel && safePosterUrl) {
                 const videoProxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
-                const posterProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
+                const posterProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}&w=720&q=78`;
                 const [vidRes, pBlob] = await Promise.all([
                   this.tryFetchBinaryDetailed(videoProxied, true, PROXY_VIDEO_TIMEOUT_MS, signal),
                   this.tryFetchBinary(posterProxied, false, PROXY_MEDIA_TIMEOUT_MS, signal),
@@ -3112,13 +3114,30 @@ export class MediaRetrievalPipeline {
     slides: { url: string; type: 'image' | 'video'; width?: number; height?: number }[];
   }> {
     const clonedSlides = slides.map(s => ({ ...s }));
-    const candidateIndices =
-      onlyIndices && onlyIndices.length > 0
-        ? onlyIndices.filter(idx => idx > 0 && idx < Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES))
-        : Array.from(
-            { length: Math.max(0, Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES) - 1) },
-            (_, i) => i + 1
-          );
+    const isExplicitSlideRequest = Boolean(onlyIndices && onlyIndices.length > 0);
+    if (!isExplicitSlideRequest && isDataSaverEnabled()) {
+      return {
+        cachedBytes: 0,
+        cachedSlideIndices: [0],
+        failedSlideIndices: [],
+        slides: clonedSlides,
+      };
+    }
+    const allowEagerVideoSlides =
+      this.settings.downloadVideos && !this.settings.lazyVideoCaching && !isDataSaverEnabled();
+    const candidateIndices = isExplicitSlideRequest
+      ? onlyIndices!.filter(
+          idx => idx > 0 && idx < Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES)
+        )
+      : Array.from(
+          { length: Math.max(0, Math.min(clonedSlides.length, MAX_CACHED_CAROUSEL_SLIDES) - 1) },
+          (_, i) => i + 1
+        ).filter(idx => {
+          const slide = clonedSlides[idx];
+          if (!slide) return false;
+          const slideIsVideo = slide.type === 'video' || isVideoMediaUrl(slide.url);
+          return !slideIsVideo || allowEagerVideoSlides;
+        });
     if (candidateIndices.length === 0) {
       return {
         cachedBytes: 0,
@@ -3159,7 +3178,8 @@ export class MediaRetrievalPipeline {
           const proxied = `/api/proxy-image?url=${encodeURIComponent(decodeHtmlEntities(slide.url))}`;
           const slideIsVideo = slide.type === 'video' || isVideoMediaUrl(slide.url);
           const slideTimeoutMs = slideIsVideo ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
-          let slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal);
+          const slideMaxBytes = slideIsVideo ? (isExplicitSlideRequest ? 35 * 1024 * 1024 : 20 * 1024 * 1024) : 8 * 1024 * 1024;
+          let slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal, slideMaxBytes);
           if (
             !slideRes.blob &&
             !signal?.aborted &&
@@ -3169,7 +3189,7 @@ export class MediaRetrievalPipeline {
           ) {
             await new Promise(resolve => setTimeout(resolve, 350));
             if (!signal?.aborted) {
-              slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal);
+              slideRes = await this.tryFetchBinaryDetailed(proxied, false, slideTimeoutMs, signal, slideMaxBytes);
             }
           }
           const blob = slideRes.blob;
@@ -3225,7 +3245,8 @@ export class MediaRetrievalPipeline {
     url: string,
     throwOnTransient = false,
     timeoutMs = PROXY_MEDIA_TIMEOUT_MS,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    maxBytes?: number
   ): Promise<BinaryFetchResult> {
     try {
       const res = await fetchWithTimeout(url, { signal }, timeoutMs);
@@ -3250,9 +3271,20 @@ export class MediaRetrievalPipeline {
       if (!ct.startsWith('image/') && !ct.startsWith('video/') && !ct.includes('octet-stream')) {
         return { blob: null, status: res.status, failureReason: 'bad_content_type' };
       }
+      if (maxBytes && maxBytes > 0) {
+        const clHeader = res.headers.get('content-length');
+        const cl = clHeader ? Number(clHeader) : 0;
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          try { await res.body?.cancel(); } catch {}
+          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+        }
+      }
       const blob = await res.blob();
       if (blob.size < 64) {
         return { blob: null, status: res.status, failureReason: 'bad_content_type' };
+      }
+      if (maxBytes && maxBytes > 0 && blob.size > maxBytes) {
+        return { blob: null, status: res.status, failureReason: 'proxy_failed' };
       }
       // Reject disguised HTML/XML/JSON error pages returned with image/* headers
       try {

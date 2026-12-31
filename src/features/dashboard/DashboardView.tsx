@@ -47,6 +47,8 @@ import {
   LayoutGrid,
   ArrowUpDown,
   Tag,
+  Inbox,
+  Plus,
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -59,6 +61,7 @@ interface DashboardViewProps {
   onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
   onUpdateCollections: (postId: string, collectionIds: string[]) => void;
+  onUpdatePost?: (updated: Post) => void;
   onSelectPost: (post: Post, contextPosts?: Post[], highlightQuery?: string) => void;
   onSelectCreator?: (creatorUsername: string) => void;
   onOpenCreatorView?: () => void;
@@ -75,6 +78,8 @@ interface DashboardViewProps {
   onConsumeExternalTag?: () => void;
   defaultLayout?: LayoutMode;
   inspectedPostId?: string | null;
+  focusPostId?: string | null;
+  onFocusPostConsumed?: () => void;
   onSaveSmartCollection?: (name: string, rules: SmartCollectionRules) => void;
   onOpenReelsFeed?: (contextPosts: Post[], label: string) => void;
   onOpenBulkImporter: () => void;
@@ -87,6 +92,10 @@ interface DashboardViewProps {
   onUpdateSettings?: (patch: Partial<StorageSettings>) => void;
   onAttachCover?: (postId: string) => void;
   onNotify?: (message: string) => void;
+  /** Controlled inbox preset driven from the desktop sidebar */
+  inboxPreset?: 'all' | 'unsorted' | 'favorites' | 'offline' | 'needs_refresh';
+  unsortedCount?: number;
+  onOpenTriage?: () => void;
 }
 
 const SORT_OPTIONS: { id: NonNullable<SearchFilters['sortBy']>; label: string; shortLabel: string }[] = [
@@ -137,6 +146,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onToggleFavorite,
   onDelete,
   onUpdateCollections,
+  onUpdatePost,
   onSelectPost,
   onSelectCreator,
   onOpenCreatorView,
@@ -153,6 +163,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onConsumeExternalTag,
   defaultLayout = 'feed',
   inspectedPostId,
+  focusPostId = null,
+  onFocusPostConsumed,
   onSaveSmartCollection,
   onOpenReelsFeed,
   onOpenBulkImporter,
@@ -164,6 +176,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onUpdateSettings,
   onAttachCover,
   onNotify,
+  inboxPreset,
+  unsortedCount = 0,
+  onOpenTriage,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<PostFilterType>('all');
@@ -190,17 +205,72 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [tagSearch, setTagSearch] = useState('');
   const [showFilterSheet, setShowFilterSheet] = useState(false);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(defaultLayout);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    if (typeof window === 'undefined') return 60;
+    const saved = Number(window.localStorage.getItem('instasorter_page_size'));
+    return saved === 36 || saved === 60 || saved === 120 ? saved : 60;
+  });
   const [showViewMenu, setShowViewMenu] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [savingSmart, setSavingSmart] = useState(false);
   const [smartName, setSmartName] = useState('');
-  const [searchExpanded, setSearchExpanded] = useState(false);
+  const [showFacetMenu, setShowFacetMenu] = useState(false);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
+
+  // Apply smart inbox preset from the left rail
+  React.useEffect(() => {
+    if (!inboxPreset) return;
+    if (inboxPreset === 'all') {
+      setUncollectedOnly(false);
+      setFavoritesOnly(false);
+      setMediaStatusFilter('all');
+    } else if (inboxPreset === 'unsorted') {
+      setUncollectedOnly(true);
+      setFavoritesOnly(false);
+      setMediaStatusFilter('all');
+    } else if (inboxPreset === 'favorites') {
+      setUncollectedOnly(false);
+      setFavoritesOnly(true);
+      setMediaStatusFilter('all');
+    } else if (inboxPreset === 'needs_refresh') {
+      setUncollectedOnly(false);
+      setFavoritesOnly(false);
+      setMediaStatusFilter('failed');
+    }
+  }, [inboxPreset]);
+
+  const appendSearchOperator = (token: string) => {
+    setSearchQuery(prev => {
+      const trimmed = prev.trim();
+      if (trimmed.toLowerCase().includes(token.toLowerCase())) return prev;
+      return trimmed ? `${trimmed} ${token} ` : `${token} `;
+    });
+    setShowFacetMenu(false);
+    searchInputRef.current?.focus();
+  };
+
+  const handlePageSizeChange = (next: number) => {
+    const valid = next === 36 || next === 120 ? next : 60;
+    setPageSize(valid);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('instasorter_page_size', String(valid));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  };
 
   React.useEffect(() => {
     setLayoutMode(defaultLayout);
   }, [defaultLayout]);
+
+  React.useEffect(() => {
+    if (focusPostId) {
+      setLayoutMode('feed');
+    }
+  }, [focusPostId]);
 
   React.useEffect(() => {
     if (externalTag) {
@@ -409,122 +479,161 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setSelectedTag(prev => (prev === clean ? 'all' : clean));
   };
 
+  const isChronologicalSort =
+    sortBy === 'recently_added' ||
+    sortBy === 'oldest_added' ||
+    sortBy === 'newest' ||
+    sortBy === 'oldest';
+
   return (
-    <div className="space-y-1 sm:space-y-2.5">
-      {/* Compact Toolbar: Media Tabs + Search + Quick View Switch + Filter + More */}
+    <div className="space-y-2 sm:space-y-3">
+      {/* Always-visible Smart Command Search Bar + Facet Inserter + Triage */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1 min-w-0">
+          <IosSearchBar
+            id="library-inline-search"
+            inputRef={searchInputRef}
+            value={searchQuery}
+            onChange={setSearchQuery}
+            placeholder="Search captions, @creator, #tag, type:reel, is:unsorted…"
+            ariaLabel="Search library"
+            className="w-full"
+          />
+        </div>
+
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowFacetMenu(prev => !prev)}
+            aria-label="Insert quick search facet"
+            aria-expanded={showFacetMenu}
+            className="ios-btn-secondary px-2.5 sm:px-3 min-h-[42px] sm:min-h-[38px] rounded-[10px] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Facet</span>
+          </button>
+
+          {showFacetMenu && (
+            <>
+              <div className="fixed inset-0 z-30" onClick={() => setShowFacetMenu(false)} />
+              <div
+                role="menu"
+                aria-label="Quick search operators"
+                className="ios-glass absolute right-0 top-11 z-40 w-48 rounded-[10px] py-1.5 border"
+                style={{
+                  borderColor: 'var(--ios-separator)',
+                  boxShadow: 'var(--ios-shadow-sheet)',
+                }}
+              >
+                {(
+                  [
+                    { token: 'is:unsorted', label: 'Unsorted posts' },
+                    { token: 'is:fav', label: 'Favorites only' },
+                    { token: 'is:offline', label: 'Cached offline' },
+                    { token: 'is:untagged', label: 'Untagged' },
+                    { token: 'type:reel', label: 'Reels & videos' },
+                    { token: 'type:carousel', label: 'Carousels' },
+                    { token: 'has:notes', label: 'Has notes' },
+                    { token: 'slides:3', label: '3+ slides' },
+                  ] as const
+                ).map(item => (
+                  <button
+                    key={item.token}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => appendSearchOperator(item.token)}
+                    className="w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)] transition-colors"
+                    style={{ color: 'var(--ios-label)' }}
+                  >
+                    <span>{item.label}</span>
+                    <span className="font-mono text-[10.5px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                      {item.token}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+
+        {onOpenTriage && unsortedCount > 0 && (
+          <button
+            type="button"
+            data-testid="open-triage-btn"
+            onClick={onOpenTriage}
+            title={`Sort ${unsortedCount.toLocaleString()} unsorted posts with keyboard shortcuts`}
+            className="ios-btn-tinted px-2.5 sm:px-3 min-h-[42px] sm:min-h-[38px] rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Inbox className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Triage</span>
+            <span className="font-mono tabular-nums text-[11px]">{unsortedCount.toLocaleString()}</span>
+          </button>
+        )}
+      </div>
+
+      {/* Compact Toolbar: Media Tabs + Count + Sort + View Switch + Filter + More */}
       <div
-        className="flex items-center justify-between gap-2 px-2.5 sm:px-0 border-b min-h-[42px] sm:min-h-[38px]"
+        className="flex items-center justify-between gap-2 px-0 border-b min-h-[42px] sm:min-h-[40px]"
         style={{ borderColor: 'var(--ios-separator)' }}
       >
-        {searchExpanded ? (
-          <div className="flex items-center gap-2 w-full py-1 animate-search-expand">
-            <IosSearchBar
-              id="library-inline-search"
-              inputRef={searchInputRef}
-              value={searchQuery}
-              onChange={setSearchQuery}
-              autoFocus
-              placeholder="Search or try type:reel, is:fav, has:notes, @creator"
-              ariaLabel="Search library"
-              className="flex-1 min-w-0"
-              onKeyDown={e => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setSearchExpanded(false);
-                }
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => setSearchExpanded(false)}
-              className="px-2.5 min-h-[44px] sm:min-h-[36px] text-xs font-semibold whitespace-nowrap shrink-0 rounded-[10px] hover:bg-[var(--ios-fill)] transition-colors"
-              style={{ color: 'var(--ios-blue)' }}
-            >
-              Done
-            </button>
-          </div>
-        ) : (
-          <>
-            <div
-              className="flex items-center gap-4 sm:gap-5 overflow-x-auto no-scrollbar min-w-0 flex-1"
-              role="tablist"
-              aria-label="Media Type Filter"
-            >
-              {(
-                [
-                  { id: 'all', label: 'All', icon: <Grid className="w-3.5 h-3.5" /> },
-                  { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
-                  { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
-                  { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
-                ] as const
-              ).map(tab => {
-                const active = filterType === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => {
-                      setFilterType(tab.id);
-                      if (tab.id === 'video') setReelsOnly(false);
-                    }}
-                    className="relative flex items-center gap-1.5 pb-2 pt-1.5 -mb-px text-[13px] whitespace-nowrap transition-colors duration-200 active:scale-[0.96] min-h-[44px] sm:min-h-[40px] shrink-0"
-                    style={{
-                      color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
-                      fontWeight: active ? 600 : 500,
-                    }}
-                  >
-                    <span className="hidden sm:inline-flex">{tab.icon}</span>
-                    <span>{tab.label}</span>
-                    {active && (
-                      <motion.span
-                        layoutId="dashboard-media-tab-underline"
-                        transition={SPRING_SNAPPY}
-                        aria-hidden="true"
-                        className="absolute left-0 right-0 -bottom-px h-[1.5px]"
-                        style={{ backgroundColor: 'var(--ios-label)' }}
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 pb-0.5">
-              {!hasActiveFilters && filteredPosts.length > 0 && (
-                <span
-                  className="hidden lg:inline text-[12px] tabular-nums whitespace-nowrap mr-2"
-                  style={{ color: 'var(--ios-tertiary-label)' }}
-                >
-                  {filteredPosts.length.toLocaleString()} {filteredPosts.length === 1 ? 'post' : 'posts'}
-                  {stats.offlineReady > 0 && !offlineOnlyMode
-                    ? ` · ${stats.offlineReady.toLocaleString()} offline`
-                    : ''}
-                </span>
-              )}
-
+        <div
+          className="flex items-center gap-4 sm:gap-5 overflow-x-auto no-scrollbar min-w-0 flex-1"
+          role="tablist"
+          aria-label="Media Type Filter"
+        >
+          {(
+            [
+              { id: 'all', label: 'All', icon: <Grid className="w-3.5 h-3.5" /> },
+              { id: 'image', label: 'Photos', icon: <Image className="w-3.5 h-3.5" /> },
+              { id: 'carousel', label: 'Carousels', icon: <Layers className="w-3.5 h-3.5" /> },
+              { id: 'video', label: 'Reels', icon: <Play className="w-3.5 h-3.5" /> },
+            ] as const
+          ).map(tab => {
+            const active = filterType === tab.id;
+            return (
               <button
+                key={tab.id}
                 type="button"
-                data-testid="library-search-toggle"
-                onClick={() => setSearchExpanded(true)}
-                aria-label={searchQuery.trim() ? 'Edit library search' : 'Search library'}
-                aria-expanded={searchExpanded}
-                aria-controls="library-inline-search"
-                title="Search library"
-                className={`relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0 transition-opacity active:opacity-70 ${
-                  searchQuery.trim() ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-label)]'
-                }`}
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setFilterType(tab.id);
+                  if (tab.id === 'video') setReelsOnly(false);
+                }}
+                className="relative flex items-center gap-1.5 pb-2 pt-1.5 -mb-px text-[13px] whitespace-nowrap transition-colors duration-200 active:scale-[0.96] min-h-[42px] sm:min-h-[38px] shrink-0"
+                style={{
+                  color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                  fontWeight: active ? 600 : 500,
+                }}
               >
-                <Search className="w-[17px] h-[17px] sm:w-[15px] sm:h-[15px]" />
-                {searchQuery.trim() && (
-                  <span
+                <span className="hidden sm:inline-flex">{tab.icon}</span>
+                <span>{tab.label}</span>
+                {active && (
+                  <motion.span
+                    layoutId="dashboard-media-tab-underline"
+                    transition={SPRING_SNAPPY}
                     aria-hidden="true"
-                    className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-1.5 h-1.5 rounded-full"
-                    style={{ backgroundColor: 'var(--ios-blue)' }}
+                    className="absolute left-0 right-0 -bottom-px h-[1.5px]"
+                    style={{ backgroundColor: 'var(--ios-label)' }}
                   />
                 )}
               </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 pb-0.5">
+          {!hasActiveFilters && filteredPosts.length > 0 && (
+            <span
+              className="hidden lg:inline text-[12px] tabular-nums whitespace-nowrap mr-2"
+              style={{ color: 'var(--ios-tertiary-label)' }}
+            >
+              {filteredPosts.length.toLocaleString()} {filteredPosts.length === 1 ? 'post' : 'posts'}
+              {stats.offlineReady > 0 && !offlineOnlyMode
+                ? ` · ${stats.offlineReady.toLocaleString()} offline`
+                : ''}
+            </span>
+          )}
 
               <div className="relative shrink-0 hidden md:flex items-center">
                 <ArrowUpDown
@@ -535,9 +644,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   aria-label="Quick sort order"
                   value={sortBy}
                   onChange={e => setSortBy(e.target.value as NonNullable<SearchFilters['sortBy']>)}
-                  className={`min-h-[32px] pl-7 pr-5 rounded-[8px] text-xs font-semibold cursor-pointer appearance-none transition-colors ${
-                    sortBy !== 'recently_added' ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-secondary-label)]'
+                  className={`min-h-[34px] pl-8 pr-3 rounded-[10px] text-xs font-medium cursor-pointer appearance-none transition-colors border ${
+                    sortBy !== 'recently_added' ? 'text-[var(--ios-label)]' : 'text-[var(--ios-secondary-label)] hover:text-[var(--ios-label)]'
                   }`}
+                  style={{
+                    backgroundColor: sortBy !== 'recently_added' ? 'var(--ios-fill)' : 'var(--ios-surface)',
+                    borderColor: 'var(--ios-separator)',
+                  }}
                 >
                   {SORT_OPTIONS.map(opt => (
                     <option key={opt.id} value={opt.id}>
@@ -548,8 +661,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
 
               <div
-                className="hidden sm:flex items-center rounded-[8px] p-0.5 shrink-0"
-                style={{ backgroundColor: 'var(--ios-fill)' }}
+                className="hidden sm:flex items-center rounded-[10px] p-[3px] shrink-0 border"
+                style={{ backgroundColor: 'var(--ios-fill)', borderColor: 'var(--ios-separator)' }}
                 role="group"
                 aria-label="View layout"
               >
@@ -562,10 +675,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   aria-label="Card feed view"
                   aria-pressed={layoutMode === 'feed'}
                   title="Card feed"
-                  className="w-7 h-6 rounded-[6px] flex items-center justify-center transition-colors"
+                  className="w-7 h-[26px] rounded-[7px] flex items-center justify-center transition-colors"
                   style={{
-                    backgroundColor: layoutMode === 'feed' ? 'var(--ios-bg)' : 'transparent',
+                    backgroundColor: layoutMode === 'feed' ? 'var(--ios-surface)' : 'transparent',
                     color: layoutMode === 'feed' ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                    boxShadow: layoutMode === 'feed' ? 'var(--ios-shadow-sm)' : 'none',
                   }}
                 >
                   <Rows3 className="w-3.5 h-3.5" />
@@ -579,13 +693,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   aria-label="Grid view"
                   aria-pressed={layoutMode === 'grid'}
                   title="Grid"
-                  className="w-7 h-6 rounded-[6px] flex items-center justify-center transition-colors"
+                  className="w-7 h-[26px] rounded-[7px] flex items-center justify-center transition-colors"
                   style={{
-                    backgroundColor: layoutMode === 'grid' ? 'var(--ios-bg)' : 'transparent',
+                    backgroundColor: layoutMode === 'grid' ? 'var(--ios-surface)' : 'transparent',
                     color: layoutMode === 'grid' ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                    boxShadow: layoutMode === 'grid' ? 'var(--ios-shadow-sm)' : 'none',
                   }}
                 >
                   <Grid className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLayoutMode('list');
+                    onUpdateSettings?.({ defaultLayout: 'list' });
+                  }}
+                  aria-label="Compact list view"
+                  aria-pressed={layoutMode === 'list'}
+                  title="Compact list"
+                  className="w-7 h-[26px] rounded-[7px] flex items-center justify-center transition-colors"
+                  style={{
+                    backgroundColor: layoutMode === 'list' ? 'var(--ios-surface)' : 'transparent',
+                    color: layoutMode === 'list' ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
+                    boxShadow: layoutMode === 'list' ? 'var(--ios-shadow-sm)' : 'none',
+                  }}
+                >
+                  <ListIcon className="w-3.5 h-3.5" />
                 </button>
               </div>
 
@@ -593,8 +726,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 type="button"
                 data-testid="filter-sort-button"
                 onClick={() => setShowFilterSheet(true)}
-                className={`min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-[32px] px-2 sm:px-2.5 rounded-[8px] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-opacity active:opacity-70 ${
-                  sheetFilterCount > 0 ? 'bg-[var(--ios-fill)] text-[var(--ios-label)]' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-label)]'
+                className={`min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-[34px] px-2.5 rounded-[10px] text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors active:opacity-70 ${
+                  sheetFilterCount > 0 ? 'bg-[var(--ios-fill)] text-[var(--ios-label)] font-semibold' : 'hover:bg-[var(--ios-fill)] text-[var(--ios-label)]'
                 }`}
                 aria-label="Open sort and filter options"
                 aria-haspopup="dialog"
@@ -614,7 +747,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <button
               type="button"
               onClick={clearSelection}
-              className="ios-btn-secondary px-3 min-h-[38px] sm:min-h-[32px] rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0"
+              className="ios-btn-secondary px-3 min-h-[38px] sm:min-h-[34px] rounded-[10px] text-xs font-semibold whitespace-nowrap shrink-0"
             >
               Done
             </button>
@@ -624,7 +757,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 type="button"
                 data-testid="home-actions-menu-button"
                 onClick={() => setShowViewMenu(prev => !prev)}
-                className="relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0 hover:bg-[var(--ios-fill)] transition-opacity active:opacity-70"
+                className="relative w-10 h-10 sm:w-[34px] sm:h-[34px] rounded-[10px] flex items-center justify-center shrink-0 hover:bg-[var(--ios-fill)] transition-opacity active:opacity-70"
                 style={{ color: 'var(--ios-label)' }}
                 aria-label="Layout, organize, and library options"
                 aria-haspopup="menu"
@@ -645,7 +778,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div
                       role="menu"
                       aria-label="Layout, organize, and library options"
-                      className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[26px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] max-h-[82dvh] overflow-y-auto animate-sheet-in sm:animate-popover-in sm:inset-auto sm:absolute sm:right-0 sm:top-11 sm:w-60 sm:rounded-[14px] sm:p-0 sm:py-1.5 sm:z-40 sm:max-h-none"
+                      className="ios-glass fixed inset-x-0 bottom-0 z-[65] rounded-t-[20px] px-2 pt-2 pb-[calc(18px+env(safe-area-inset-bottom,0px))] max-h-[82dvh] overflow-y-auto animate-sheet-in sm:animate-popover-in sm:inset-auto sm:absolute sm:right-0 sm:top-11 sm:w-60 sm:rounded-[12px] sm:p-0 sm:py-1.5 sm:z-40 sm:max-h-none"
                       style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
                     >
                       <div className="sm:hidden flex justify-center pt-1 pb-2">
@@ -657,7 +790,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {/* Layout */}
                       <div
                         role="presentation"
-                        className="px-3 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        className="px-3 pt-1 pb-1 text-[11px] font-semibold"
                         style={{ color: 'var(--ios-tertiary-label)' }}
                       >
                         Layout
@@ -676,6 +809,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           aria-checked={layoutMode === opt.id}
                           onClick={() => {
                             setLayoutMode(opt.id);
+                            onUpdateSettings?.({ defaultLayout: opt.id });
                             setShowViewMenu(false);
                           }}
                           className="w-full px-3 min-h-[46px] sm:min-h-[38px] text-left text-[13.5px] sm:text-xs font-medium flex items-center justify-between gap-2 rounded-[10px] sm:rounded-none hover:bg-[var(--ios-fill)]"
@@ -784,7 +918,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       />
                       <div
                         role="presentation"
-                        className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        className="px-3 pt-0.5 pb-1 text-[11px] font-semibold"
                         style={{ color: 'var(--ios-tertiary-label)' }}
                       >
                         Organize
@@ -811,7 +945,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       />
                       <div
                         role="presentation"
-                        className="px-3 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        className="px-3 pt-0.5 pb-1 text-[11px] font-semibold"
                         style={{ color: 'var(--ios-tertiary-label)' }}
                       >
                         Library
@@ -891,8 +1025,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
             </div>
-          </>
-        )}
       </div>
 
       {/* Conditional Active-Filter Strip & Smart Filter Form */}
@@ -1156,6 +1288,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           posts={filteredPosts}
           collections={collections}
           layoutMode={layoutMode}
+          pageSize={pageSize}
+          onPageSizeChange={handlePageSizeChange}
+          groupByMonth={isChronologicalSort}
           gridColumnsDesktop={gridColumnsDesktop}
           gridColumnsMobile={gridColumnsMobile}
           gridStyle={gridStyle}
@@ -1163,7 +1298,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           onToggleFavorite={onToggleFavorite}
           onDelete={onDelete}
           onUpdateCollections={onUpdateCollections}
-          onSelectPost={post => onSelectPost(post, filteredPosts, searchQuery)}
+          onUpdatePost={onUpdatePost}
+          onSelectPost={post => {
+            if (layoutMode !== 'feed') {
+              setLayoutMode('feed');
+            }
+            onSelectPost(post, filteredPosts, searchQuery);
+          }}
           onSelectCreator={onSelectCreator}
           onRefreshPost={onRefreshPost}
           onAttachCover={onAttachCover}
@@ -1184,6 +1325,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             });
           }}
           inspectedPostId={inspectedPostId}
+          focusPostId={focusPostId}
+          onFocusPostConsumed={onFocusPostConsumed}
         />
       ) : (
         <div className="ios-grouped text-center py-14 sm:py-16 px-5 space-y-3.5 animate-pop-in">

@@ -64,6 +64,7 @@ export function buildAppBridgeJs(): string {
         chrome.runtime.sendMessage({
           type: 'start_batch_sync',
           urls: data.payload.urls.slice(0, ${HELPER_MAX_BATCH_SIZE}),
+          safetyRules: data.payload.safetyRules && typeof data.payload.safetyRules === 'object' ? data.payload.safetyRules : undefined,
         }).catch(() => {
           postToApp('helper_sync_error', { error: 'Extension worker did not respond. Try refreshing this tab.' });
         });
@@ -113,9 +114,20 @@ export function buildAppBridgeJs(): string {
         chrome.runtime.sendMessage({
           type: 'recapture_single_post',
           url: data.payload.url,
+          force: Boolean(data.payload.force),
         }).catch(() => {
           postToApp('helper_sync_error', { error: 'Could not reach Browser Helper for HD re-capture.' });
         });
+      } catch (_) {}
+      return;
+    }
+
+    if (data.type === 'helper_clear_deleted') {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'clear_deleted_shortcodes',
+          shortcodes: Array.isArray(data.payload?.shortcodes) ? data.payload.shortcodes : undefined,
+        }).catch(() => {});
       } catch (_) {}
       return;
     }
@@ -125,8 +137,10 @@ export function buildAppBridgeJs(): string {
         chrome.runtime.sendMessage({
           type: 'sync_library_meta',
           shortcodes: Array.isArray(data.payload.shortcodes) ? data.payload.shortcodes.slice(0, 5000) : [],
+          deletedShortcodes: Array.isArray(data.payload.deletedShortcodes) ? data.payload.deletedShortcodes.slice(0, 5000) : [],
           collectionNames: Array.isArray(data.payload.collectionNames) ? data.payload.collectionNames.slice(0, 100) : [],
           unavailableUrls: Array.isArray(data.payload.unavailableUrls) ? data.payload.unavailableUrls.slice(0, ${HELPER_MAX_BATCH_SIZE}) : [],
+          safetyRules: data.payload.safetyRules && typeof data.payload.safetyRules === 'object' ? data.payload.safetyRules : undefined,
           theme: data.payload.theme,
         }).catch(() => {});
       } catch (_) {}
@@ -153,6 +167,7 @@ export function buildAppBridgeJs(): string {
     if (!msg || typeof msg !== 'object') return;
     if (
       msg.type === 'helper_post_captured' ||
+      msg.type === 'helper_post_deleted' ||
       msg.type === 'helper_links_collected' ||
       msg.type === 'helper_collect_progress' ||
       msg.type === 'helper_progress' ||

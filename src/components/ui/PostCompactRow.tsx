@@ -43,13 +43,32 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
     .map(id => collections.find(c => c.id === id)?.name)
     .find(Boolean);
 
-  const dateStr = new Date(
-    post.originalTimestamp
-      ? post.originalTimestamp < 1e12
-        ? post.originalTimestamp * 1000
-        : post.originalTimestamp
-      : post.importedAt || post.createdAt
-  ).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const rawTs = post.originalTimestamp
+    ? post.originalTimestamp < 1e12
+      ? post.originalTimestamp * 1000
+      : post.originalTimestamp
+    : post.importedAt || post.createdAt;
+  const dateStr = new Date(rawTs).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: new Date(rawTs).getFullYear() === new Date().getFullYear() ? undefined : '2-digit',
+  });
+  const mediaLabel = isCarousel
+    ? post.additionalSlides && post.additionalSlides.length > 1
+      ? `${post.additionalSlides.length} slides`
+      : 'Carousel'
+    : isVideo
+    ? post.isReel
+      ? 'Reel'
+      : 'Video'
+    : 'Photo';
+
+  const statusLabel = getFriendlyMediaStatusLabel(post.mediaStatus);
+  const showStatusWarning =
+    post.mediaStatus === 'failed' ||
+    post.mediaStatus === 'not_available' ||
+    post.mediaStatus === 'pending' ||
+    post.mediaStatus === 'downloading';
 
   return (
     <div
@@ -81,7 +100,7 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
         }
       }}
       aria-label={`Open post by @${handle}${post.caption ? `: ${post.caption.slice(0, 60)}` : ''}`}
-      className="group w-full px-3 sm:px-4 py-2.5 min-h-[68px] flex items-center gap-3 text-left transition-[background-color,transform] duration-200 hover:bg-[var(--ios-fill-secondary)] active:scale-[0.985] cursor-pointer"
+      className="group w-full px-3 sm:px-4 py-2 min-h-[64px] flex items-center gap-3 text-left transition-colors duration-150 hover:bg-[var(--ios-fill-secondary)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ios-blue)]"
       style={{
         backgroundColor: selected || isInspected ? 'var(--ios-blue-tint)' : 'transparent',
       }}
@@ -94,7 +113,7 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
             onToggleSelect?.(post.id);
           }}
           aria-label={selected ? 'Deselect post' : 'Select post'}
-          className={`w-7 h-7 sm:w-5 sm:h-5 rounded-full flex items-center justify-center border shrink-0 transition-all duration-200 active:scale-90 ${
+          className={`w-7 h-7 sm:w-5 sm:h-5 rounded-full flex items-center justify-center border shrink-0 transition-colors duration-150 active:scale-90 ${
             selected
               ? 'bg-[var(--ios-blue)] border-[var(--ios-blue)] text-white animate-check-pop'
               : 'border-[var(--ios-separator-strong)] text-transparent'
@@ -104,7 +123,10 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
         </button>
       )}
 
-      <div className="relative w-12 h-12 rounded-[10px] overflow-hidden shrink-0 bg-black/5 transition-transform duration-300 group-hover:scale-105">
+      <div
+        className="relative w-12 h-12 rounded-[8px] overflow-hidden shrink-0"
+        style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
+      >
         <InstagramImage
           src={displayUrl}
           alt=""
@@ -112,10 +134,15 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
           shortcode={post.shortcode}
           mediaStatus={post.mediaStatus}
           preferThumb
+          thumbWidth={160}
+          thumbQuality={74}
           className="w-full h-full object-cover"
         />
         {(isCarousel || isVideo) && (
-          <span className="absolute bottom-1 right-1 w-4 h-4 rounded-full bg-black/55 text-white flex items-center justify-center">
+          <span
+            aria-hidden="true"
+            className="absolute bottom-1 right-1 w-4 h-4 rounded-full bg-black/60 text-white flex items-center justify-center"
+          >
             {isCarousel ? (
               <Layers className="w-2.5 h-2.5" />
             ) : (
@@ -125,9 +152,10 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
         )}
       </div>
 
+      {/* Primary content: caption + compact meta */}
       <div className="flex-1 min-w-0 space-y-0.5">
         <div
-          className="text-[13.5px] font-medium truncate"
+          className="text-[13.5px] font-medium truncate leading-snug"
           style={{ color: 'var(--ios-label)' }}
         >
           {post.caption ? (
@@ -137,23 +165,47 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
           )}
         </div>
         <div
-          className="text-[12px] truncate tabular-nums"
+          className="text-[12px] truncate tabular-nums leading-snug"
           style={{ color: 'var(--ios-tertiary-label)' }}
         >
-          <span>@{handle}</span>
-          <span aria-hidden="true"> · </span>
-          <span>{dateStr}</span>
+          <span style={{ color: 'var(--ios-secondary-label)' }}>@{handle}</span>
           {firstCol && (
             <>
               <span aria-hidden="true"> · </span>
               <span>{firstCol}</span>
             </>
           )}
-          <span className="hidden sm:inline">
+          <span className="md:hidden">
             <span aria-hidden="true"> · </span>
-            <span>{getFriendlyMediaStatusLabel(post.mediaStatus)}</span>
+            <span>{mediaLabel}</span>
+            <span aria-hidden="true"> · </span>
+            <span>{dateStr}</span>
           </span>
+          {showStatusWarning && (
+            <>
+              <span aria-hidden="true"> · </span>
+              <span>{statusLabel}</span>
+            </>
+          )}
         </div>
+      </div>
+
+      {/* Desktop aligned table columns (zero pills, quiet tabular text) */}
+      <div
+        className="hidden md:flex items-center gap-4 shrink-0 text-[12px] tabular-nums whitespace-nowrap"
+        style={{ color: 'var(--ios-tertiary-label)' }}
+      >
+        <span className="w-[72px] text-right truncate">{mediaLabel}</span>
+        <span className="w-[68px] text-right font-mono text-[11.5px]">{dateStr}</span>
+        <span className="w-5 flex items-center justify-center" title={showStatusWarning ? statusLabel : 'Cached & ready'}>
+          {post.mediaStatus === 'failed' || post.mediaStatus === 'not_available' ? (
+            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--ios-red)' }} />
+          ) : post.isPartialMetadata ? (
+            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--ios-orange)' }} />
+          ) : post.mediaStatus === 'downloading' ? (
+            <span className="w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: 'var(--ios-blue)' }} />
+          ) : null}
+        </span>
       </div>
 
       <button
@@ -164,7 +216,7 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
           onToggleFavorite(post.id);
         }}
         aria-label={post.isFavorite ? 'Remove favorite' : 'Favorite post'}
-        className="relative w-11 h-11 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center hover:bg-[var(--ios-fill)] active:scale-90 transition-all duration-200 shrink-0"
+        className="relative w-11 h-11 sm:w-9 sm:h-9 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-fill)] active:scale-90 transition-colors duration-150 shrink-0"
         style={{ color: post.isFavorite ? 'var(--ios-red)' : 'var(--ios-tertiary-label)' }}
       >
         {heartKey > 0 && post.isFavorite && (
@@ -172,7 +224,7 @@ export const PostCompactRow: React.FC<PostCompactRowProps> = React.memo(({
         )}
         <Heart
           key={`heart-${heartKey}`}
-          className={`w-[19px] h-[19px] sm:w-4 sm:h-4 ${post.isFavorite ? 'fill-current' : ''} ${
+          className={`w-[18px] h-[18px] sm:w-4 sm:h-4 ${post.isFavorite ? 'fill-current' : ''} ${
             heartKey > 0 && post.isFavorite ? 'animate-heart-bounce' : ''
           }`}
         />

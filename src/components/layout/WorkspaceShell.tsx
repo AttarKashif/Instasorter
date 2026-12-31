@@ -25,6 +25,12 @@ import {
   Film,
   Instagram,
   Loader2,
+  Heart,
+  Inbox,
+  AlertCircle,
+  MoreHorizontal,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 
 export type IosTheme = 'light' | 'dark';
@@ -40,6 +46,8 @@ function viewHasLocalSearch(viewMode: ViewMode): boolean {
   );
 }
 
+export type InboxPreset = 'all' | 'unsorted' | 'favorites' | 'offline' | 'needs_refresh';
+
 interface WorkspaceShellProps {
   viewMode: ViewMode;
   onSelectView: (mode: ViewMode) => void;
@@ -47,6 +55,11 @@ interface WorkspaceShellProps {
   onChangeTheme: (next: IosTheme) => void;
   totalBookmarks: number;
   offlineReadyCount: number;
+  unsortedCount?: number;
+  favoritesCount?: number;
+  needsRefreshCount?: number;
+  activeInboxPreset?: InboxPreset;
+  onSelectInboxPreset?: (preset: InboxPreset) => void;
   activeQueueCount: number;
   onQuickAddUrl: () => void;
   onQuickImportArchive: () => void;
@@ -62,6 +75,8 @@ interface WorkspaceShellProps {
   igSession?: { connected: boolean; username?: string; needsReconnect?: boolean } | null;
   helperConnected?: boolean;
   onOpenInstagramLogin?: () => void;
+  onOpenSyncHub?: () => void;
+  inspectorNode?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -76,7 +91,8 @@ function getActiveMobileTab(viewMode: ViewMode): MobileTab {
     viewMode === 'storage' ||
     viewMode === 'media-queue' ||
     viewMode === 'import' ||
-    viewMode === 'history'
+    viewMode === 'history' ||
+    viewMode === 'creators'
   ) {
     return 'settings';
   }
@@ -116,6 +132,11 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   onChangeTheme,
   totalBookmarks,
   offlineReadyCount,
+  unsortedCount = 0,
+  favoritesCount = 0,
+  needsRefreshCount = 0,
+  activeInboxPreset = 'all',
+  onSelectInboxPreset,
   activeQueueCount,
   onQuickAddUrl,
   collections = [],
@@ -130,6 +151,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   igSession,
   helperConnected = false,
   onOpenInstagramLogin,
+  onOpenSyncHub,
+  inspectorNode,
   children,
 }) => {
   const isOnline = useOnlineStatus();
@@ -270,7 +293,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     items: {
       id: string;
       targetView: ViewMode;
-      activeMatch: ViewMode[];
+      inboxPreset?: InboxPreset;
+      isActive: boolean;
       label: string;
       icon: React.ReactNode;
       activeIcon: React.ReactNode;
@@ -278,47 +302,92 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     }[];
   }[] = [
     {
-      label: 'Browse',
+      label: 'Library',
       items: [
         {
           id: 'library',
           targetView: 'dashboard',
-          activeMatch: ['dashboard'],
-          label: 'Library',
+          inboxPreset: 'all',
+          isActive: viewMode === 'dashboard' && activeInboxPreset === 'all',
+          label: 'All Posts',
           icon: <Bookmark className="w-[17px] h-[17px]" strokeWidth={1.8} />,
           activeIcon: <Bookmark className="w-[17px] h-[17px] fill-current" strokeWidth={2} />,
           count: totalBookmarks,
         },
+        ...(onSelectInboxPreset
+          ? [
+              {
+                id: 'unsorted',
+                targetView: 'dashboard' as ViewMode,
+                inboxPreset: 'unsorted' as InboxPreset,
+                isActive: viewMode === 'dashboard' && activeInboxPreset === 'unsorted',
+                label: 'Unsorted',
+                icon: <Inbox className="w-[17px] h-[17px]" strokeWidth={1.8} />,
+                activeIcon: <Inbox className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+                count: unsortedCount > 0 ? unsortedCount : undefined,
+              },
+              {
+                id: 'favorites',
+                targetView: 'dashboard' as ViewMode,
+                inboxPreset: 'favorites' as InboxPreset,
+                isActive: viewMode === 'dashboard' && activeInboxPreset === 'favorites',
+                label: 'Favorites',
+                icon: <Heart className="w-[17px] h-[17px]" strokeWidth={1.8} />,
+                activeIcon: <Heart className="w-[17px] h-[17px] fill-current" strokeWidth={2} />,
+                count: favoritesCount > 0 ? favoritesCount : undefined,
+              },
+            ]
+          : []),
         {
           id: 'offline',
           targetView: 'offline',
-          activeMatch: ['offline'],
-          label: 'Offline',
+          inboxPreset: 'offline',
+          isActive: viewMode === 'offline',
+          label: 'Offline Ready',
           icon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={2.35} />,
+          activeIcon: <HardDrive className="w-[17px] h-[17px]" strokeWidth={2.2} />,
           count: offlineReadyCount > 0 ? offlineReadyCount : undefined,
         },
-        {
-          id: 'creators',
-          targetView: 'creators',
-          activeMatch: ['creators'],
-          label: 'Creators',
-          icon: <Users className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Users className="w-[17px] h-[17px]" strokeWidth={2.35} />,
-        },
+        ...(onSelectInboxPreset && needsRefreshCount > 0
+          ? [
+              {
+                id: 'needs-refresh',
+                targetView: 'dashboard' as ViewMode,
+                inboxPreset: 'needs_refresh' as InboxPreset,
+                isActive: viewMode === 'dashboard' && activeInboxPreset === 'needs_refresh',
+                label: 'Needs Refresh',
+                icon: <AlertCircle className="w-[17px] h-[17px]" strokeWidth={1.8} style={{ color: 'var(--ios-orange)' }} />,
+                activeIcon: <AlertCircle className="w-[17px] h-[17px]" strokeWidth={2.2} style={{ color: 'var(--ios-orange)' }} />,
+                count: needsRefreshCount,
+              },
+            ]
+          : []),
+      ],
+    },
+    {
+      label: 'Organize',
+      items: [
         {
           id: 'collections',
           targetView: 'collections',
-          activeMatch: ['collections'],
+          isActive: viewMode === 'collections',
           label: 'Collections',
           icon: <Folder className="w-[17px] h-[17px]" strokeWidth={1.8} />,
           activeIcon: <Folder className="w-[17px] h-[17px] fill-current" strokeWidth={2} />,
           count: collections.length > 0 ? collections.length : undefined,
         },
         {
+          id: 'creators',
+          targetView: 'creators',
+          isActive: viewMode === 'creators',
+          label: 'Creators',
+          icon: <Users className="w-[17px] h-[17px]" strokeWidth={1.8} />,
+          activeIcon: <Users className="w-[17px] h-[17px]" strokeWidth={2.2} />,
+        },
+        {
           id: 'reels',
           targetView: 'reels',
-          activeMatch: ['reels'],
+          isActive: viewMode === 'reels',
           label: 'Reels',
           icon: <Film className="w-[17px] h-[17px]" strokeWidth={1.8} />,
           activeIcon: <Film className="w-[17px] h-[17px]" strokeWidth={2.2} />,
@@ -326,40 +395,20 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         {
           id: 'insights',
           targetView: 'insights',
-          activeMatch: ['insights'],
+          isActive: viewMode === 'insights',
           label: 'Insights',
           icon: <BarChart3 className="w-[17px] h-[17px]" strokeWidth={1.8} />,
           activeIcon: <BarChart3 className="w-[17px] h-[17px]" strokeWidth={2.2} />,
         },
       ],
     },
-    {
-      label: 'System',
-      items: [
-        {
-          id: 'downloads',
-          targetView: 'media-queue',
-          activeMatch: ['media-queue'],
-          label: 'Downloads',
-          icon: <Download className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Download className="w-[17px] h-[17px]" strokeWidth={2.2} />,
-          count: activeQueueCount > 0 ? activeQueueCount : undefined,
-        },
-        {
-          id: 'settings',
-          targetView: 'settings',
-          activeMatch: ['settings', 'storage', 'import', 'history'],
-          label: 'Settings',
-          icon: <Settings className="w-[17px] h-[17px]" strokeWidth={1.8} />,
-          activeIcon: <Settings className="w-[17px] h-[17px]" strokeWidth={2.2} />,
-        },
-      ],
-    },
   ];
 
+  // Clean 4-tab mobile navigation bar (keeping Collections right in the nav bar!)
   const mobileTabs: {
     id: MobileTab;
-    targetView: ViewMode;
+    targetView?: ViewMode;
+    opensSyncHub?: boolean;
     label: string;
     renderIcon: (active: boolean) => React.ReactNode;
   }[] = [
@@ -367,31 +416,31 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       id: 'library',
       targetView: 'dashboard',
       label: 'Library',
-      renderIcon: active => <Bookmark className={`w-[22px] h-[22px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
+      renderIcon: active => <Bookmark className={`w-[21px] h-[21px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
     },
     {
       id: 'collections',
       targetView: 'collections',
-      label: 'Saved',
-      renderIcon: active => <Folder className={`w-[22px] h-[22px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
+      label: 'Collections',
+      renderIcon: active => <Folder className={`w-[21px] h-[21px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
     },
     {
       id: 'reels',
       targetView: 'reels',
       label: 'Reels',
-      renderIcon: active => <Film className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
+      renderIcon: active => <Film className="w-[21px] h-[21px]" strokeWidth={active ? 2.25 : 1.75} />,
     },
     {
       id: 'insights',
       targetView: 'insights',
-      label: 'Insights',
-      renderIcon: active => <BarChart3 className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
+      label: 'Analysis',
+      renderIcon: active => <BarChart3 className={`w-[21px] h-[21px] ${active ? 'fill-current' : ''}`} strokeWidth={active ? 2 : 1.75} />,
     },
     {
       id: 'settings',
       targetView: 'settings',
       label: 'Settings',
-      renderIcon: active => <Settings className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.75} />,
+      renderIcon: active => <Settings className="w-[21px] h-[21px]" strokeWidth={active ? 2.35 : 1.75} />,
     },
   ];
 
@@ -410,14 +459,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         <aside
           aria-label="Sidebar"
           className={`hidden lg:flex lg:flex-col lg:shrink-0 ios-glass-rail transition-[width] duration-200 ease-out ${
-            collapsed ? 'lg:w-[62px]' : 'lg:w-[204px]'
+            collapsed ? 'lg:w-[64px]' : 'lg:w-[232px]'
           }`}
         >
           <div className="sticky top-0 h-screen flex flex-col">
             {/* Brand Header */}
             <div
-              className={`h-[48px] flex items-center shrink-0 ${
-                collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
+              className={`h-[54px] flex items-center shrink-0 ${
+                collapsed ? 'justify-center px-2' : 'justify-between px-4'
               }`}
             >
               <button
@@ -428,14 +477,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 title="Instasorter"
               >
                 <div
-                  className="brand-mark-animated w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 text-white cursor-pointer"
+                  className="brand-mark-animated w-7 h-7 rounded-[10px] flex items-center justify-center shrink-0 text-white cursor-pointer shadow-sm"
                   style={{ background: 'var(--ig-gradient)' }}
                 >
                   <Bookmark className="w-3.5 h-3.5 fill-current" />
                 </div>
                 {!collapsed && (
                   <span
-                    className="ios-display text-[16.5px] font-bold tracking-tight whitespace-nowrap shrink-0"
+                    className="ios-display text-[16.5px] font-bold tracking-[-0.02em] whitespace-nowrap shrink-0"
                     style={{ color: 'var(--ios-label)' }}
                   >
                     Instasorter
@@ -487,23 +536,30 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   )}
 
                   {group.items.map(item => {
-                    const active = item.activeMatch.includes(viewMode);
-                    const isDownloadsWithActive = item.id === 'downloads' && activeQueueCount > 0;
+                    const active = item.isActive;
                     return (
                       <div key={item.id} className="relative group/dl">
                         <button
                           type="button"
                           data-testid={`nav-${item.id}`}
-                          onClick={() => onSelectView(item.targetView)}
+                          onClick={() => {
+                            if (item.inboxPreset && onSelectInboxPreset) {
+                              onSelectInboxPreset(item.inboxPreset);
+                            } else {
+                              onSelectView(item.targetView);
+                            }
+                          }}
                           aria-current={active ? 'page' : undefined}
                           aria-label={collapsed ? item.label : undefined}
                           title={collapsed ? item.label : undefined}
-                          className={`group relative w-full flex items-center rounded-[8px] text-[14px] transition-colors duration-150 ease-out whitespace-nowrap min-h-[40px] hover:bg-[var(--ios-fill)] active:opacity-70 ${
+                          className={`group relative w-full flex items-center rounded-[11px] text-[13px] transition-colors duration-150 ease-out whitespace-nowrap min-h-[38px] ${
+                            active ? '' : 'hover:bg-[var(--ios-fill)]'
+                          } active:opacity-75 ${
                             collapsed ? 'justify-center px-0' : 'justify-between gap-2.5 px-3'
                           }`}
                           style={{
                             color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
-                            fontWeight: active ? 700 : 400,
+                            fontWeight: active ? 600 : 500,
                           }}
                         >
                           {active && (
@@ -511,8 +567,11 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                               layoutId="sidebar-active-pill"
                               transition={SPRING_SNAPPY}
                               aria-hidden="true"
-                              className="pointer-events-none absolute inset-0 rounded-[8px] -z-10"
-                              style={{ backgroundColor: 'var(--ios-fill)' }}
+                              className="pointer-events-none absolute inset-0 rounded-[11px] -z-10"
+                              style={{
+                                backgroundColor: 'var(--ios-fill)',
+                                boxShadow: 'inset 0 0 0 1px var(--ios-separator)',
+                              }}
                             />
                           )}
                           <span className={`flex items-center min-w-0 ${collapsed ? '' : 'gap-3'}`}>
@@ -522,27 +581,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                                 active ? 'scale-[1.03]' : 'group-hover:scale-105'
                               }`}
                             >
-                              {isDownloadsWithActive ? (
-                                <span
-                                  className="relative inline-flex items-center justify-center w-[20px] h-[20px]"
-                                  title={`${Math.round(downloadProgressPct)}%`}
-                                >
-                                  <Loader2
-                                    className="w-[20px] h-[20px] animate-spin"
-                                    style={{ color: 'var(--ios-label)' }}
-                                    strokeWidth={1.75}
-                                  />
-                                  <Download
-                                    className="w-[9px] h-[9px] absolute"
-                                    style={{ color: 'var(--ios-label)' }}
-                                    strokeWidth={2.5}
-                                  />
-                                </span>
-                              ) : (
-                                <>
-                                  {active ? item.activeIcon : item.icon}
-                                </>
-                              )}
+                              {active ? item.activeIcon : item.icon}
                             </span>
                             {!collapsed && <span className="truncate">{item.label}</span>}
                           </span>
@@ -559,10 +598,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                         </button>
 
                         {/* Floating label tooltip when rail is collapsed */}
-                        {collapsed && !isDownloadsWithActive && (
+                        {collapsed && (
                           <div
                             role="tooltip"
-                            className="pointer-events-none opacity-0 -translate-x-1 group-hover/dl:opacity-100 group-hover/dl:translate-x-0 transition-[opacity,transform] duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1.5 rounded-[9px] text-[12px] font-medium whitespace-nowrap z-50 ios-glass border"
+                            className="pointer-events-none opacity-0 -translate-x-1 group-hover/dl:opacity-100 group-hover/dl:translate-x-0 transition-[opacity,transform] duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1.5 rounded-[10px] text-[12px] font-medium whitespace-nowrap z-50 ios-glass border"
                             style={{
                               borderColor: 'var(--ios-separator)',
                               color: 'var(--ios-label)',
@@ -570,48 +609,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                             }}
                           >
                             {item.label}
-                          </div>
-                        )}
-
-                        {/* Hover popover for live downloads (#34) */}
-                        {isDownloadsWithActive && (
-                          <div
-                            className="hidden group-hover/dl:block absolute left-full top-0 ml-2 w-52 rounded-[14px] p-3 z-50 ios-glass border text-xs space-y-2"
-                            style={{ borderColor: 'var(--ios-separator)', boxShadow: 'var(--ios-shadow-sheet)' }}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
-                                {downloadPaused ? 'Paused' : 'Downloading'}
-                              </span>
-                              <span className="font-mono tabular-nums text-[11px]" style={{ color: 'var(--ios-blue)' }}>
-                                {Math.round(downloadProgressPct)}%
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ios-fill)' }}>
-                              <div
-                                className="h-full rounded-full transition-[width] duration-300"
-                                style={{
-                                  width: `${Math.max(4, Math.min(100, downloadProgressPct))}%`,
-                                  backgroundColor: 'var(--ios-blue)',
-                                }}
-                              />
-                            </div>
-                            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
-                              <span>{activeQueueCount} left</span>
-                              <span>{downloadSpeedLabel || downloadEtaLabel || ''}</span>
-                            </div>
-                            {onToggleDownloadPause && (
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  onToggleDownloadPause();
-                                }}
-                                className="ios-btn-tinted w-full py-1.5 rounded-[8px] text-[11.5px] font-semibold"
-                              >
-                                {downloadPaused ? 'Resume queue' : 'Pause queue'}
-                              </button>
-                            )}
                           </div>
                         )}
                       </div>
@@ -659,7 +656,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                           if (dropColId === col.id) setDropColId(null);
                         }}
                         onDrop={e => handleSidebarDrop(e, col)}
-                        className={`flex items-center rounded-[10px] text-[13px] transition-all text-left ${
+                        className={`flex items-center rounded-[8px] text-[13px] transition-all text-left ${
                           collapsed
                             ? 'w-10 h-10 justify-center p-0'
                             : 'w-full gap-2.5 px-3 py-1.5 min-h-[34px]'
@@ -705,24 +702,60 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
               )}
             </nav>
 
-            {/* Quiet Footer (no duplicate Save Post or theme segmented bar) */}
-            {!collapsed && (
-              <div
-                className="px-3.5 py-3 border-t shrink-0 space-y-2 empty:hidden"
-                style={{ borderColor: 'var(--ios-separator)' }}
+            {/* Unified Sync & Data Footer */}
+            <div
+              className={`border-t shrink-0 ${collapsed ? 'p-2 flex flex-col items-center gap-1.5' : 'px-3 py-2.5 space-y-2'}`}
+              style={{ borderColor: 'var(--ios-separator)' }}
+            >
+              {!collapsed && <PWAInstallButton />}
+              <button
+                type="button"
+                data-testid="sidebar-sync-hub-btn"
+                onClick={() => (onOpenSyncHub ? onOpenSyncHub() : onSelectView('settings'))}
+                title="Sync & Data Hub"
+                aria-label="Open Sync and Data Hub"
+                className={`w-full rounded-[9px] hover:bg-[var(--ios-fill)] transition-colors flex items-center ${
+                  collapsed ? 'w-10 h-10 justify-center p-0' : 'justify-between gap-2 px-2.5 py-2'
+                }`}
               >
-                <PWAInstallButton />
-                {!isOnline && (
-                  <div
-                    className="flex items-center gap-1.5 text-xs px-1"
-                    style={{ color: 'var(--ios-orange)' }}
-                  >
-                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                    <span>Offline mode</span>
-                  </div>
+                <span className="flex items-center gap-2 min-w-0">
+                  {activeQueueCount > 0 && !downloadPaused ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" style={{ color: 'var(--ios-blue)' }} />
+                  ) : !isOnline ? (
+                    <WifiOff className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-orange)' }} />
+                  ) : helperConnected ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-green)' }} />
+                  ) : (
+                    <RefreshCw className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-tertiary-label)' }} />
+                  )}
+                  {!collapsed && (
+                    <span className="text-[12.5px] font-medium truncate" style={{ color: 'var(--ios-label)' }}>
+                      {activeQueueCount > 0
+                        ? downloadPaused
+                          ? `Paused · ${activeQueueCount}`
+                          : `Syncing · ${Math.round(downloadProgressPct)}%`
+                        : !isOnline
+                        ? 'Offline mode'
+                        : 'Sync & Data'}
+                    </span>
+                  )}
+                </span>
+                {!collapsed && (
+                  <Settings className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ios-tertiary-label)' }} />
                 )}
-              </div>
-            )}
+              </button>
+              {!collapsed && activeQueueCount > 0 && (
+                <div className="h-1 rounded-full overflow-hidden mx-1" style={{ backgroundColor: 'var(--ios-fill)' }}>
+                  <div
+                    className="h-full rounded-full transition-[width] duration-300"
+                    style={{
+                      width: `${Math.max(4, Math.min(100, downloadProgressPct))}%`,
+                      backgroundColor: downloadPaused ? 'var(--ios-orange)' : 'var(--ios-blue)',
+                    }}
+                  />
+                </div>
+              )}
+            </div>
           </div>
         </aside>
 
@@ -740,21 +773,21 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 headerFocusRef.current = false;
               }
             }}
-            className={`pt-safe border-b ios-material-nav sticky top-0 z-30 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
+            className={`pt-safe border-b ios-material-nav sticky top-0 z-30 shrink-0 transition-[transform,box-shadow,border-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
               headerHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
             }`}
             style={{
-              borderColor: 'var(--ios-separator)',
-              boxShadow: 'none',
+              borderColor: scrolled ? 'var(--ios-separator-strong)' : 'var(--ios-separator)',
+              boxShadow: scrolled ? 'var(--ios-shadow-sm)' : 'none',
             }}
           >
-            <div className="h-[44px] lg:h-[46px] px-3 sm:px-4 lg:px-5 flex items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2 min-w-0">
+            <div className="h-[54px] lg:h-[56px] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
                 {collapsed && (
                   <button
                     type="button"
                     onClick={toggleCollapsed}
-                    className="hidden lg:flex w-9 h-9 rounded-[8px] items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
+                    className="hidden lg:flex w-9 h-9 rounded-[11px] items-center justify-center hover:bg-[var(--ios-fill)] transition-colors shrink-0"
                     style={{ color: 'var(--ios-secondary-label)' }}
                     aria-label="Expand sidebar"
                     aria-expanded={!collapsed}
@@ -766,16 +799,16 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 )}
 
                 <div
-                  className="brand-mark-animated lg:hidden w-6 h-6 rounded-[7px] flex items-center justify-center shrink-0 text-white"
+                  className="brand-mark-animated lg:hidden w-7 h-7 rounded-[9px] flex items-center justify-center shrink-0 text-white shadow-sm"
                   style={{ background: 'var(--ig-gradient)' }}
                   aria-hidden="true"
                 >
-                  <Bookmark className="w-3 h-3 fill-current" />
+                  <Bookmark className="w-3.5 h-3.5 fill-current" />
                 </div>
 
                 <h1
                   key={pageTitle}
-                  className="ios-display text-[17px] lg:text-[17.5px] font-bold tracking-tight truncate whitespace-nowrap animate-view-enter"
+                  className="ios-display text-[18px] lg:text-[18.5px] font-semibold tracking-[-0.02em] truncate whitespace-nowrap animate-view-enter"
                   style={{ color: 'var(--ios-label)' }}
                 >
                   {pageTitle}
@@ -789,7 +822,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                     onClick={onOpenCommandPalette}
                     aria-label="Open quick jump search"
                     title="Quick jump (⌘K)"
-                    className="ios-pill-action w-10 h-10 sm:w-auto sm:h-8 sm:px-2.5 rounded-[8px] flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                    className="ios-pill-action w-10 h-10 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
                     style={{ color: 'var(--ios-label)' }}
                   >
                     <Search className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
@@ -820,17 +853,17 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                         ? 'Reconnect Instagram'
                         : 'Connect Instagram'
                     }
-                    className="ios-pill-action relative w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0"
+                    className="ios-pill-action relative w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
                     style={{ color: 'var(--ios-label)' }}
                   >
                     <Instagram className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
                     {(helperConnected || igSession?.connected) && (
                       <span
                         aria-hidden="true"
-                        className="absolute top-1.5 right-1.5 sm:top-1 sm:right-1 w-2 h-2 rounded-full ring-2"
+                        className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-2"
                         style={{
                           backgroundColor:
-                            !helperConnected && igSession?.needsReconnect ? '#f59e0b' : '#22c55e',
+                            !helperConnected && igSession?.needsReconnect ? 'var(--ios-orange)' : 'var(--ios-green)',
                           ['--tw-ring-color' as string]: 'var(--ios-surface)',
                         }}
                       />
@@ -843,7 +876,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onClick={() => onChangeTheme(theme === 'light' ? 'dark' : 'light')}
                   aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
                   title={theme === 'light' ? 'Dark mode' : 'Light mode'}
-                  className="ios-pill-action w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center shrink-0"
+                  className="ios-pill-action w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
                   style={{ color: 'var(--ios-label)' }}
                 >
                   <span key={theme} className="inline-flex animate-theme-swap">
@@ -860,7 +893,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   data-testid="header-save-btn"
                   onClick={onQuickAddUrl}
                   aria-label="Save new Instagram post"
-                  className="ios-pill-primary px-3 rounded-[8px] text-[13px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0 min-h-[34px] sm:min-h-[32px]"
+                  className="ios-pill-primary px-3.5 rounded-[11px] text-[13px] font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-[34px]"
                 >
                   <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" strokeWidth={2.5} />
                   <span>Save</span>
@@ -875,23 +908,31 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           <main
             id="main-content"
             tabIndex={-1}
-            className={`flex-1 w-full pb-[calc(54px+env(safe-area-inset-bottom,0px))] lg:pb-6 focus:outline-none ${
+            className={`flex-1 w-full pb-[calc(88px+env(safe-area-inset-bottom,0px))] lg:pb-10 focus:outline-none ${
               isFullBleedView
-                ? 'max-w-[1680px] mx-auto px-0 sm:px-3 lg:px-4 pt-0 sm:pt-1.5'
-                : 'max-w-[980px] mx-auto px-3 sm:px-6 lg:px-8 pt-2.5 sm:pt-4'
+                ? 'max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-5'
+                : 'max-w-[1040px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-5'
             }`}
           >
             {children}
           </main>
         </div>
+
+        {/* Optional Docked Right Post Inspector (xl+ desktop 3-pane studio) */}
+        {inspectorNode}
       </div>
 
-      {/* Flat Edge-to-Edge Instagram Mobile Bottom Navigation Bar */}
+      {/* Floating Pill-Shaped Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Primary mobile navigation"
-        className="lg:hidden fixed inset-x-0 bottom-0 z-40 ios-bottom-nav pb-safe"
+        className="lg:hidden fixed inset-x-0 bottom-3 z-40 px-3.5 pb-safe pointer-events-none"
       >
-        <div className="grid grid-cols-5 h-[50px] items-center">
+        <div
+          className="max-w-[390px] mx-auto ios-glass rounded-full px-1.5 py-1.5 pointer-events-auto grid grid-cols-5 items-center"
+          style={{
+            boxShadow: 'var(--ios-shadow-bottom-nav)',
+          }}
+        >
           {mobileTabs.map(tab => {
             const active = activeMobileTab === tab.id;
             return (
@@ -902,11 +943,20 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 aria-current={active ? 'page' : undefined}
                 aria-label={tab.label}
                 onClick={() => onSelectView(tab.targetView)}
-                className="relative h-full min-h-[44px] flex flex-col items-center justify-center transition-opacity duration-150 active:opacity-60"
+                className="relative h-11 min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full transition-colors duration-150 active:scale-95"
                 style={{
-                  color: active ? 'var(--ios-label)' : 'var(--ios-secondary-label)',
+                  color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)',
                 }}
               >
+                {active && (
+                  <motion.span
+                    layoutId="mobile-nav-pill"
+                    transition={SPRING_SNAPPY}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-full -z-10"
+                    style={{ backgroundColor: 'var(--ios-blue-tint)' }}
+                  />
+                )}
                 <span
                   key={active ? `${tab.id}-active` : `${tab.id}-idle`}
                   className={`relative flex items-center justify-center ${active ? 'animate-nav-bounce' : ''}`}
@@ -915,13 +965,16 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   {tab.id === 'settings' && activeQueueCount > 0 && (
                     <span
                       aria-label={`${activeQueueCount} active downloads`}
-                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full animate-soft-pulse"
+                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
                       style={{
-                        backgroundColor: 'var(--ios-red)',
-                        boxShadow: '0 0 0 1.5px var(--ios-bg)',
+                        backgroundColor: 'var(--ios-blue)',
+                        boxShadow: '0 0 0 1.5px var(--ios-surface)',
                       }}
                     />
                   )}
+                </span>
+                <span className={`text-[10px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+                  {tab.label}
                 </span>
               </button>
             );

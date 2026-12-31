@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
 import net from 'net';
+import sharp from 'sharp';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import {
@@ -16,7 +17,6 @@ import {
   getInstagramRedirectUri,
   getInstagramSession,
   isAllowedRequestOrigin,
-  isInstagramOAuthConfigured,
   renderOAuthCallbackHtml,
   sanitizeInstagramAuthCode,
   saveInstagramSession,
@@ -851,14 +851,23 @@ function pickBestCandidate(
     });
     return sorted[0];
   }
+  const scoreVideoQuality = (c: { url: string; width?: number; height?: number }): number => {
+    const w = c.width || 0;
+    const h = c.height || 0;
+    const shortEdge = w > 0 && h > 0 ? Math.min(w, h) : w || h;
+    if (shortEdge <= 0) return 0;
+    // Prefer progressive ~720p (480p-720p) to drastically cut data while staying crisp
+    if (shortEdge >= 480 && shortEdge <= 720) return 10000 - Math.abs(720 - shortEdge);
+    if (shortEdge > 720 && shortEdge <= 900) return 8500 - (shortEdge - 720);
+    if (shortEdge > 900) return 7000 - Math.min(shortEdge - 900, 2000);
+    return 4000 + shortEdge;
+  };
   const sorted = [...candidates].sort((a, b) => {
     const vidA = isLikelyVideoUrl(a.url) ? 1 : 0;
     const vidB = isLikelyVideoUrl(b.url) ? 1 : 0;
     if (vidB !== vidA) return vidB - vidA;
-    const areaA = (a.width || 0) * (a.height || 0);
-    const areaB = (b.width || 0) * (b.height || 0);
-    if (areaB !== areaA) return areaB - areaA;
-    if ((b.width || 0) !== (a.width || 0)) return (b.width || 0) - (a.width || 0);
+    const qDiff = scoreVideoQuality(b) - scoreVideoQuality(a);
+    if (qDiff !== 0) return qDiff;
     const hintDiff = getVideoQualityHintScore(b.url) - getVideoQualityHintScore(a.url);
     if (hintDiff !== 0) return hintDiff;
     return (isCroppedInstagramUrl(a.url) ? 1 : 0) - (isCroppedInstagramUrl(b.url) ? 1 : 0);
@@ -2906,22 +2915,6 @@ async function fetchPublicInstagramPost(
                 }),
                 label: 'media-info',
               },
-              {
-                url: `https://i.instagram.com/api/v1/media/${mediaId}/info/`,
-                headers: {
-                  'User-Agent': IG_MOBILE_UA,
-                  Accept: 'application/json, */*',
-                  'Accept-Language': 'en-US,en;q=0.9',
-                  'X-IG-App-ID': IG_WEB_APP_ID,
-                  'X-IG-WWW-Claim': webSession.wwwClaim || '0',
-                  'X-Requested-With': 'XMLHttpRequest',
-                  ...(getCsrfFromJar(webSession.cookieJar)
-                    ? { 'X-CSRFToken': getCsrfFromJar(webSession.cookieJar) }
-                    : {}),
-                  Cookie: buildCookieHeader(webSession.cookieJar),
-                },
-                label: 'media-info-mobile',
-              },
             ]
           : [
               {
@@ -3932,29 +3925,6 @@ async function startServer() {
     path: '/auth/callback',
   };
 
-  const IG_OAUTH_AUTHORIZE_URL = 'https://www.instagram.com/oauth/authorize';
-  const IG_OAUTH_TOKEN_URL = 'https://api.instagram.com/oauth/access_token';
-  const IG_GRAPH_BASE_URL = 'https://graph.instagram.com/v22.0';
-  const IG_OAUTH_SCOPE = 'instagram_business_basic';
-
-  app.get('/api/auth/instagram/status', (req, res) => {
-    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-      ? req.cookies[SESSION_COOKIE_NAME]
-      : undefined;
-    const session = getInstagramSession(sid);
-    res.json({
-      configured: isInstagramOAuthConfigured(),
-      connected: Boolean(session),
-      redirectUri: getInstagramRedirectUri('/auth/callback'),
-      ...(session
-        ? {
-            user: session.user,
-            expiresAt: session.expiresAt,
-          }
-        : {}),
-    });
-  });
-
   // Instagram Web Session Login (password, 2FA, or sessionid cookie fallback)
   // Credentials are never stored or logged; only the resulting session cookie jar is kept in server memory.
   app.get('/api/auth/instagram-web/status', (req, res) => {
@@ -4142,343 +4112,6 @@ async function startServer() {
     res.json({ ok: true, connected: false });
   });
 
-  app.get('/api/auth/instagram/url', (_req, res) => {
-    const clientId = process.env['INSTAGRAM_CLIENT_ID']?.trim();
-    const clientSecret = process.env['INSTAGRAM_CLIENT_SECRET']?.trim();
-    if (!clientId || !clientSecret) {
-      res.status(400).json({
-        configured: false,
-        redirectUri: getInstagramRedirectUri('/auth/callback'),
-        error: 'INSTAGRAM_CLIENT_ID and INSTAGRAM_CLIENT_SECRET are not configured in Settings > Secrets.',
-      });
-      return;
-    }
-
-    const { state, nonce } = createOAuthState();
-    res.cookie(STATE_COOKIE_NAME, nonce, {
-      ...OAUTH_STATE_COOKIE_OPTIONS,
-      maxAge: 10 * 60 * 1000,
-    });
-
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: getInstagramRedirectUri('/auth/callback'),
-      response_type: 'code',
-      scope: IG_OAUTH_SCOPE,
-      state,
-    });
-
-    res.json({
-      configured: true,
-      url: `${IG_OAUTH_AUTHORIZE_URL}?${params.toString()}`,
-      redirectUri: getInstagramRedirectUri('/auth/callback'),
-    });
-  });
-
-  // Register both with and without trailing slash per AI Studio proxy guidance
-  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
-    const error = typeof req.query['error_description'] === 'string'
-      ? req.query['error_description']
-      : typeof req.query['error'] === 'string'
-      ? req.query['error']
-      : undefined;
-    const rawCode = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
-    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
-    const stateNonce = typeof req.cookies?.[STATE_COOKIE_NAME] === 'string'
-      ? req.cookies[STATE_COOKIE_NAME]
-      : undefined;
-
-    res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_OPTIONS);
-
-    if (error || !rawCode || !consumeOAuthState(state, stateNonce)) {
-      res
-        .status(400)
-        .type('html')
-        .send(renderOAuthCallbackHtml(false, error || 'Invalid or expired sign-in state.'));
-      return;
-    }
-
-    const clientId = process.env['INSTAGRAM_CLIENT_ID']?.trim();
-    const clientSecret = process.env['INSTAGRAM_CLIENT_SECRET']?.trim();
-    if (!clientId || !clientSecret) {
-      res
-        .status(500)
-        .type('html')
-        .send(renderOAuthCallbackHtml(false, 'Instagram OAuth credentials are missing on the server.'));
-      return;
-    }
-
-    const code = sanitizeInstagramAuthCode(rawCode);
-    const redirectUri = getInstagramRedirectUri('/auth/callback');
-
-    try {
-      const tokenResp = await fetch(IG_OAUTH_TOKEN_URL, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          client_id: clientId,
-          client_secret: clientSecret,
-          grant_type: 'authorization_code',
-          redirect_uri: redirectUri,
-          code,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
-
-      const tokenText = await tokenResp.text();
-      let tokenData: { access_token?: string; user_id?: string | number; error_message?: string } = {};
-      try {
-        tokenData = JSON.parse(tokenText);
-      } catch {
-        throw new Error('Instagram returned an unexpected token response.');
-      }
-
-      if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(tokenData.error_message || 'Instagram token exchange failed.');
-      }
-
-      let finalAccessToken = tokenData.access_token;
-      let sessionTtlMs = 60 * 60 * 1000;
-
-      // Upgrade short-lived (1h) token to long-lived (60d) token when possible
-      try {
-        const exchangeUrl = new URL('https://graph.instagram.com/access_token');
-        exchangeUrl.searchParams.set('grant_type', 'ig_exchange_token');
-        exchangeUrl.searchParams.set('client_secret', clientSecret);
-        exchangeUrl.searchParams.set('access_token', tokenData.access_token);
-        const longResp = await fetch(exchangeUrl.toString(), {
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (longResp.ok) {
-          const longData = (await longResp.json()) as {
-            access_token?: string;
-            expires_in?: number;
-          };
-          if (longData.access_token) {
-            finalAccessToken = longData.access_token;
-            if (typeof longData.expires_in === 'number' && longData.expires_in > 0) {
-              sessionTtlMs = longData.expires_in * 1000;
-            } else {
-              sessionTtlMs = 60 * 24 * 60 * 60 * 1000;
-            }
-          }
-        }
-      } catch {
-        // Keep short-lived token if long-lived exchange fails
-      }
-
-      // Fetch authenticated user's profile info
-      let userProfile = {
-        id: String(tokenData.user_id || 'me'),
-        username: 'instagram_user',
-        accountType: undefined as string | undefined,
-        mediaCount: undefined as number | undefined,
-      };
-      try {
-        const meUrl = new URL(`${IG_GRAPH_BASE_URL}/me`);
-        meUrl.searchParams.set('fields', 'id,username,account_type,media_count');
-        meUrl.searchParams.set('access_token', finalAccessToken);
-        const meResp = await fetch(meUrl.toString(), {
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (meResp.ok) {
-          const me = (await meResp.json()) as {
-            id?: string;
-            username?: string;
-            account_type?: string;
-            media_count?: number;
-          };
-          userProfile = {
-            id: me.id ? String(me.id) : userProfile.id,
-            username: me.username ? String(me.username).replace(/^@/, '') : userProfile.username,
-            accountType: me.account_type ? String(me.account_type) : undefined,
-            mediaCount: typeof me.media_count === 'number' ? me.media_count : undefined,
-          };
-        }
-      } catch {
-        // Profile metadata is optional; proceed with session creation
-      }
-
-      const sessionId = crypto.randomBytes(32).toString('hex');
-      saveInstagramSession(sessionId, finalAccessToken, userProfile, sessionTtlMs);
-      res.cookie(SESSION_COOKIE_NAME, sessionId, {
-        ...OAUTH_SESSION_COOKIE_OPTIONS,
-        maxAge: sessionTtlMs,
-      });
-      res.type('html').send(renderOAuthCallbackHtml(true));
-    } catch (err: any) {
-      console.error('Instagram OAuth callback error:', err?.message || err);
-      // Avoid 502/503/504 because AI Studio's Nginx proxy intercepts them with warmup.html
-      res
-        .status(500)
-        .type('html')
-        .send(renderOAuthCallbackHtml(false, err?.message || 'Instagram token exchange failed.'));
-    }
-  });
-
-  app.post('/api/auth/instagram/logout', (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-      ? req.cookies[SESSION_COOKIE_NAME]
-      : undefined;
-    deleteInstagramSession(sid);
-    res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTIONS);
-    res.json({ ok: true });
-  });
-
-  app.post('/api/auth/instagram/import-media', async (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const sid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-      ? req.cookies[SESSION_COOKIE_NAME]
-      : undefined;
-    const session = getInstagramSession(sid);
-    if (!session) {
-      res.status(401).json({ error: 'Not connected to Instagram.' });
-      return;
-    }
-
-    try {
-      const collected: {
-        id: string;
-        permalink: string;
-        mediaType: 'image' | 'video' | 'carousel';
-        mediaUrl?: string;
-        thumbnailUrl?: string;
-        slides?: { url: string; type: 'image' | 'video' }[];
-        caption: string;
-        username: string;
-        timestampMs?: number;
-      }[] = [];
-
-      let nextUrl: string | null = (() => {
-        const u = new URL(`${IG_GRAPH_BASE_URL}/me/media`);
-        u.searchParams.set(
-          'fields',
-          'id,caption,media_type,media_url,permalink,thumbnail_url,timestamp,username,children{id,media_type,media_url,thumbnail_url}'
-        );
-        u.searchParams.set('limit', '50');
-        u.searchParams.set('access_token', session.accessToken);
-        return u.toString();
-      })();
-
-      let pages = 0;
-      const MAX_PAGES = 2; // Cap at 100 items per sync
-
-      while (nextUrl && pages < MAX_PAGES) {
-        pages += 1;
-        const parsedNext = new URL(nextUrl);
-        if (parsedNext.hostname !== 'graph.instagram.com' || parsedNext.protocol !== 'https:') {
-          break;
-        }
-        const mediaResp = await fetch(parsedNext.toString(), {
-          signal: AbortSignal.timeout(12_000),
-        });
-        if (mediaResp.status === 401) {
-          deleteInstagramSession(sid);
-          res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTIONS);
-          res.status(401).json({ error: 'Instagram session expired. Please reconnect.' });
-          return;
-        }
-        if (!mediaResp.ok) {
-          throw new Error('Instagram Graph API could not return media.');
-        }
-
-        const payload = (await mediaResp.json()) as {
-          data?: any[];
-          paging?: { next?: string };
-        };
-
-        const rows = Array.isArray(payload.data) ? payload.data : [];
-        for (const row of rows) {
-          if (!row || typeof row !== 'object') continue;
-          const permalink =
-            typeof row.permalink === 'string' && validateAllowedUrl(row.permalink, 'instagram')
-              ? row.permalink
-              : undefined;
-          if (!permalink) continue;
-
-          const rawType = String(row.media_type || '').toUpperCase();
-          const mediaType: 'image' | 'video' | 'carousel' =
-            rawType === 'CAROUSEL_ALBUM'
-              ? 'carousel'
-              : rawType === 'VIDEO'
-              ? 'video'
-              : 'image';
-
-          const safeMediaUrl =
-            typeof row.media_url === 'string' && validateAllowedUrl(row.media_url, 'proxy')
-              ? row.media_url
-              : undefined;
-          const safeThumbUrl =
-            typeof row.thumbnail_url === 'string' && validateAllowedUrl(row.thumbnail_url, 'proxy')
-              ? row.thumbnail_url
-              : mediaType === 'image'
-              ? safeMediaUrl
-              : undefined;
-
-          const slides: { url: string; type: 'image' | 'video' }[] = [];
-          if (mediaType === 'carousel' && Array.isArray(row.children?.data)) {
-            for (const child of row.children.data) {
-              const childUrl =
-                typeof child?.media_url === 'string' && validateAllowedUrl(child.media_url, 'proxy')
-                  ? child.media_url
-                  : typeof child?.thumbnail_url === 'string' &&
-                    validateAllowedUrl(child.thumbnail_url, 'proxy')
-                  ? child.thumbnail_url
-                  : undefined;
-              if (!childUrl) continue;
-              const childType = String(child?.media_type || '').toUpperCase() === 'VIDEO'
-                ? 'video'
-                : 'image';
-              slides.push({ url: childUrl, type: childType });
-            }
-          }
-
-          const timestampMs =
-            typeof row.timestamp === 'string' && !Number.isNaN(Date.parse(row.timestamp))
-              ? Date.parse(row.timestamp)
-              : undefined;
-
-          collected.push({
-            id: String(row.id || ''),
-            permalink,
-            mediaType,
-            mediaUrl: safeMediaUrl || (slides[0]?.url ?? undefined),
-            thumbnailUrl: safeThumbUrl || (slides.find(s => s.type === 'image')?.url ?? slides[0]?.url),
-            slides: slides.length > 0 ? slides : undefined,
-            caption: typeof row.caption === 'string' ? row.caption.slice(0, 10000) : '',
-            username:
-              typeof row.username === 'string' && row.username.trim()
-                ? row.username.trim().replace(/^@/, '')
-                : session.user.username,
-            timestampMs,
-          });
-        }
-
-        nextUrl =
-          typeof payload.paging?.next === 'string' ? payload.paging.next : null;
-      }
-
-      res.json({
-        items: collected,
-        username: session.user.username,
-        hasMore: Boolean(nextUrl),
-      });
-    } catch (err: any) {
-      console.error('Instagram media import error:', err?.message || err);
-      res.status(500).json({ error: err?.message || 'Failed to sync media from Instagram.' });
-    }
-  });
-
   process.on('unhandledRejection', (reason) => {
     console.warn('Unhandled Rejection:', reason);
   });
@@ -4505,8 +4138,18 @@ async function startServer() {
       return res.status(400).send('URL is not an allowed HTTPS Instagram media origin');
     }
 
-    const cacheKey = safeUrl.toString();
     const shouldDownload = req.query.download === '1';
+    const rawW = Number(req.query.w);
+    const reqWidth =
+      !shouldDownload && Number.isFinite(rawW) && rawW >= 64 && rawW <= 1280
+        ? Math.round(rawW)
+        : 0;
+    const rawQ = Number(req.query.q);
+    const reqQuality =
+      reqWidth > 0 && Number.isFinite(rawQ) && rawQ >= 40 && rawQ <= 90
+        ? Math.round(rawQ)
+        : 78;
+    const cacheKey = reqWidth > 0 ? `${safeUrl.toString()}#w=${reqWidth}&q=${reqQuality}` : safeUrl.toString();
     const rawDownloadName = typeof req.query.filename === 'string' ? req.query.filename : '';
     const safeDownloadName = rawDownloadName
       .replace(/[^A-Za-z0-9._-]/g, '_')
@@ -4666,21 +4309,38 @@ async function startServer() {
             if (buf.length < 16) return null;
             const magic = inspectMediaMagicBytes(buf.subarray(0, 16));
             if (!magic.valid) return null;
-            if (recentProxyImages.size > 120) {
+            let outBuf = buf;
+            let outMime = magic.detectedMime || contentType;
+            if (reqWidth > 0 && !outMime.includes('gif')) {
+              try {
+                const resized = await sharp(buf)
+                  .rotate()
+                  .resize({ width: reqWidth, withoutEnlargement: true })
+                  .webp({ quality: reqQuality })
+                  .toBuffer();
+                if (resized.length > 0 && resized.length < buf.length) {
+                  outBuf = Buffer.from(resized);
+                  outMime = 'image/webp';
+                }
+              } catch {
+                // Keep original bytes if image cannot be transcoded
+              }
+            }
+            if (recentProxyImages.size > 160) {
               const oldest = recentProxyImages.keys().next().value;
               if (oldest) recentProxyImages.delete(oldest);
             }
             recentProxyImages.set(cacheKey, {
               expiresAt: Date.now() + 60_000,
-              contentType: magic.detectedMime || contentType,
-              body: buf,
+              contentType: outMime,
+              body: outBuf,
               etag,
               lastModified,
             });
             return {
               status: 200,
-              contentType: magic.detectedMime || contentType,
-              body: buf,
+              contentType: outMime,
+              body: outBuf,
               etag,
               lastModified,
             };
@@ -4823,8 +4483,9 @@ async function startServer() {
     }
 
     try {
-      const webSession = getWebSessionFromRequest(req);
-      const result = await fetchPublicInstagramPost(safeUrl, Boolean(forceRefresh), webSession);
+      // Strictly use unauthenticated public scraping on the server to protect the user's Instagram account
+      // from datacenter-IP automated-behavior warnings. Unavailable posts are handled manually via the Browser Helper.
+      const result = await fetchPublicInstagramPost(safeUrl, Boolean(forceRefresh), null);
       if (result.statusType === 'rate_limited') {
         if (result.retryAfterMs) {
           res.setHeader('Retry-After', String(Math.ceil(result.retryAfterMs / 1000)));
@@ -5017,8 +4678,8 @@ async function startServer() {
       return res.status(400).json({ success: false, statusType: 'error', error: 'Invalid Instagram username' });
     }
     try {
-      const webSession = getWebSessionFromRequest(req);
-      const result = await resolveCreatorAvatar(clean, forceRefresh, webSession);
+      // Public-only avatar resolution: never attach the user's Instagram session cookie during feed rendering
+      const result = await resolveCreatorAvatar(clean, forceRefresh, null);
       if (result.statusType === 'rate_limited') {
         return res.status(429).json(result);
       }
@@ -5087,7 +4748,7 @@ async function startServer() {
       }
     }
 
-    const batchWebSession = getWebSessionFromRequest(req);
+    // Batch imports are strictly unauthenticated public scraping — never blast the user's session cookie in parallel
     const workers = Math.min(FETCH_CONFIG.UPSTREAM_MAX_CONCURRENCY, Math.max(1, uniqueTasks.length));
     let cursor = 0;
 
@@ -5096,7 +4757,7 @@ async function startServer() {
         const task = uniqueTasks[cursor++];
         if (!task) break;
         try {
-          const result = await fetchPublicInstagramPost(task.safeUrl, forceRefresh, batchWebSession);
+          const result = await fetchPublicInstagramPost(task.safeUrl, forceRefresh, null);
           if (!clientClosed && !res.writableEnded) {
             for (const target of task.targets) {
               res.write(JSON.stringify({ index: target.index, url: target.rawUrl, result }) + '\n');

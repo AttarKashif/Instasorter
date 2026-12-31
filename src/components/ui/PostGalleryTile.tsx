@@ -165,7 +165,9 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
       }}
       aria-label={`Open post by @${handle}`}
       className={`group relative ${
-        naturalAspect ? 'w-full rounded-[8px]' : 'aspect-[4/5] w-full rounded-none'
+        naturalAspect
+          ? 'w-full rounded-[10px] ios-card border overflow-hidden transition-colors duration-150 hover:border-[var(--ios-separator-strong)]'
+          : 'aspect-[4/5] w-full rounded-none'
       } overflow-hidden cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ios-blue)] transition-opacity duration-150 active:opacity-85 ${
         selected
           ? 'ring-2 ring-inset ring-[var(--ios-blue)]'
@@ -173,7 +175,7 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
           ? 'ring-2 ring-inset ring-[var(--ios-blue)]'
           : ''
       }`}
-      style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
+      style={{ backgroundColor: 'var(--ios-surface)' }}
     >
       {previewVideoUrl ? (
         <video
@@ -195,7 +197,7 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
           postId={activeSlide.cacheKey}
           shortcode={hoverSlideIdx === 0 ? post.shortcode : undefined}
           mediaStatus={post.mediaStatus}
-          preferThumb={hoverSlideIdx === 0}
+          preferThumb={false}
           naturalAspect={naturalAspect}
           initialWidth={primaryRef?.width}
           initialHeight={primaryRef?.height}
@@ -236,14 +238,30 @@ export const PostGalleryTile: React.FC<PostGalleryTileProps> = React.memo(({
         </div>
       )}
 
-      {/* Subtle partial metadata upgrade indicator */}
-      {post.isPartialMetadata && !selectionMode && (
-        <div
-          title="Partial preview — open to load full caption and media"
-          className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-sm text-[9.5px] font-medium text-white/90 pointer-events-none group-hover:opacity-0 transition-opacity"
-        >
-          Partial
-        </div>
+      {/* Quiet exception-only status dot — healthy cached posts stay completely clean */}
+      {!selectionMode && (
+        post.mediaStatus === 'failed' || post.mediaStatus === 'not_available' ? (
+          <span
+            title="Preview unavailable — click to refresh"
+            aria-label="Preview unavailable"
+            className="absolute bottom-2 right-2 w-2.5 h-2.5 rounded-full ring-2 ring-black/45 pointer-events-none"
+            style={{ backgroundColor: 'var(--ios-red)' }}
+          />
+        ) : post.isPartialMetadata ? (
+          <span
+            title="Partial metadata — open to upgrade"
+            aria-label="Partial metadata"
+            className="absolute bottom-2 right-2 w-2.5 h-2.5 rounded-full ring-2 ring-black/45 pointer-events-none"
+            style={{ backgroundColor: 'var(--ios-orange)' }}
+          />
+        ) : post.mediaStatus === 'downloading' ? (
+          <span
+            title="Caching preview…"
+            aria-label="Caching preview"
+            className="absolute bottom-2 right-2 w-2 h-2 rounded-full ring-2 ring-black/45 animate-pulse pointer-events-none"
+            style={{ backgroundColor: 'var(--ios-blue)' }}
+          />
+        ) : null
       )}
 
       {/* Selection checkbox */}

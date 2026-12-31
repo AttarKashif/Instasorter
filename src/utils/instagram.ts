@@ -288,6 +288,16 @@ export function isReelPlayable(post: Post): boolean {
   return false;
 }
 
+/**
+ * Returns true if the post has been confirmed deleted on Instagram (HTTP 404 / "page isn't available")
+ * so the app and Browser Helper skip it instead of retrying on every sync.
+ */
+export function isPostDeleted(post: Post): boolean {
+  const code = post.fetchDiagnostic?.reasonCode;
+  const statusType = post.fetchDiagnostic?.statusType;
+  return code === 'deleted_404' || statusType === 'deleted';
+}
+
 export function getPostDisplayUrl(post: Post): string {
   const isVideo = isPostVideo(post);
   if (isVideo && isSafeMediaSource(post.thumbnailUrl) && !isVideoMediaUrl(post.thumbnailUrl)) {

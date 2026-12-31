@@ -22,6 +22,10 @@ interface InstagramImageProps {
   onDimensions?: (width: number, height: number) => void;
   /** Called once when the image enters the viewport (used to boost fetch queue priority) */
   onVisible?: () => void;
+  /** Optional target width for server-side WebP resizing when loading uncached remote images */
+  thumbWidth?: number;
+  /** Optional WebP quality (40-90) when loading uncached remote images */
+  thumbQuality?: number;
 }
 
 export const InstagramImage: React.FC<InstagramImageProps> = ({
@@ -38,6 +42,8 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
   initialHeight,
   onDimensions,
   onVisible,
+  thumbWidth,
+  thumbQuality,
 }) => {
   const isOnline = useOnlineStatus();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -106,13 +112,18 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
       list.push(src);
     } else if (isOnline && isSafeMediaSource(src) && !isCdnUrlExpired(src)) {
       if (src!.includes('cdninstagram.com') || src!.includes('instagram.') || src!.includes('fbcdn.net')) {
-        list.push(`/api/proxy-image?url=${encodeURIComponent(src!)}`);
+        const params = new URLSearchParams({ url: src! });
+        if (thumbWidth && thumbWidth > 0) {
+          params.set('w', String(Math.round(Math.max(64, Math.min(1280, thumbWidth)))));
+          params.set('q', String(Math.round(Math.max(40, Math.min(90, thumbQuality ?? 76)))));
+        }
+        list.push(`/api/proxy-image?${params.toString()}`);
       } else {
         list.push(src!);
       }
     }
     return Array.from(new Set(list));
-  }, [cachedObjectUrl, src, isOnline]);
+  }, [cachedObjectUrl, src, isOnline, thumbWidth, thumbQuality]);
 
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -176,8 +187,8 @@ export const InstagramImage: React.FC<InstagramImageProps> = ({
 
   if (naturalAspect && !showFallback && naturalSize) {
     containerStyle.aspectRatio = `${naturalSize.w} / ${naturalSize.h}`;
-  } else if (naturalAspect && isLoading && currentUrl) {
-    containerStyle.minHeight = '220px';
+  } else if (naturalAspect) {
+    containerStyle.aspectRatio = '4 / 5';
   }
 
   return (

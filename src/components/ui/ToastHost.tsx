@@ -23,7 +23,7 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
       role="status"
       aria-live="polite"
       aria-atomic="false"
-      className="fixed left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-24px)] max-w-md flex flex-col gap-2 pointer-events-none bottom-[calc(88px+env(safe-area-inset-bottom,0px))] lg:bottom-6"
+      className="fixed left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-24px)] max-w-md flex flex-col gap-2 pointer-events-none bottom-[calc(94px+env(safe-area-inset-bottom,0px))] lg:bottom-6"
     >
       <AnimatePresence mode="popLayout" initial={false}>
         {toasts.map(toast => (
@@ -85,7 +85,7 @@ const ToastItem = React.forwardRef<
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 12, scale: 0.94, transition: { duration: 0.16, ease: [0.32, 0, 0.67, 0] } }}
       transition={SPRING_SNAPPY}
-      className="pointer-events-auto relative overflow-hidden ios-glass rounded-[16px] px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs will-change-transform touch-pan-y cursor-grab active:cursor-grabbing"
+      className="pointer-events-auto relative overflow-hidden ios-glass rounded-[18px] px-4 py-3 flex items-center justify-between gap-3 text-[12.5px] will-change-transform touch-pan-y cursor-grab active:cursor-grabbing"
       style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
     >
       <div className="flex items-center gap-2 min-w-0">

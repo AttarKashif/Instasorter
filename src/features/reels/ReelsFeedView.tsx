@@ -30,6 +30,7 @@ import { localDb } from '../../storage/indexedDbStore';
 import {
   getPostDisplayUrl,
   isCdnUrlExpired,
+  isPostDeleted,
   isPostVideo,
   isSafeHttpUrl,
   isVideoMediaUrl,
@@ -210,6 +211,14 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         return;
       }
 
+      if (!forceRefresh && isPostDeleted(post)) {
+        setUnavailableReasons(prev => ({
+          ...prev,
+          [post.id]: 'Deleted on Instagram — skipped from future syncs.',
+        }));
+        return;
+      }
+
       if (
         (!forceRefresh && resolvedUrls[post.id]) ||
         resolvingRef.current.has(post.id) ||
@@ -240,6 +249,9 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
             delete next[post.id];
             return next;
           });
+          if (resolvedUrls[post.id] !== data.mediaUrl) {
+            videoErrorRetriedRef.current.delete(post.id);
+          }
           setResolvedUrls(prev => ({ ...prev, [post.id]: data.mediaUrl }));
           onUpdatePost({
             ...post,
@@ -702,7 +714,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                   playsInline
                   loop={!autoAdvance}
                   muted={isMuted}
-                  preload={idx === activeIndex ? 'auto' : 'metadata'}
+                  preload={idx === activeIndex ? 'auto' : 'none'}
                   autoPlay={idx === activeIndex}
                   onCanPlay={e => {
                     if (idx === activeIndex && !paused) {

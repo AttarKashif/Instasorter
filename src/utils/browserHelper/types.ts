@@ -1,8 +1,8 @@
 export const HELPER_MSG_SOURCE = 'instasorter-helper-extension' as const;
 export const HELPER_APP_SOURCE = 'instasorter-web-app' as const;
 export const HELPER_VERSION = 1 as const;
-export const HELPER_BUNDLE_VERSION = '3.2.0' as const;
-export const HELPER_MAX_BATCH_SIZE = 500;
+export const HELPER_BUNDLE_VERSION = '4.2.0' as const;
+export const HELPER_MAX_BATCH_SIZE = 10;
 
 export type HelperPacingPreset = 'gentle' | 'balanced' | 'fast';
 export type HelperQualityPreset = 'saver' | 'balanced' | 'hd';
@@ -75,6 +75,7 @@ export interface HelperSyncProgress {
   currentThumbUrl?: string;
   fetchMethod?: 'api' | 'html' | 'tab';
   skipped?: HelperSkippedItem[];
+  cooldownUntil?: number;
 }
 
 export interface HelperActivityEntry {
@@ -108,4 +109,10 @@ export interface HelperSettings {
   autoTagPrefix: string;
   allowedOrigins: string[];
   theme: 'auto' | 'light' | 'dark';
+  maxPerBatch?: number;
+  maxPerHour?: number;
+  maxPerDay?: number;
+  minDelaySec?: number;
+  batchCooldownMin?: number;
+  errorCooldownMin?: number;
 }
