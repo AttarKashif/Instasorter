@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MediaJob, Post, StorageSettings } from '../../types';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
@@ -29,6 +29,7 @@ import {
   Upload,
   Instagram,
   Puzzle,
+  HardDrive,
 } from 'lucide-react';
 
 interface MediaManagerViewProps {
@@ -80,7 +81,31 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   const [showActionsMenu, setShowActionsMenu] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [attachTargetPostId, setAttachTargetPostId] = useState<string | null>(null);
+  const [visibleJobLimit, setVisibleJobLimit] = useState(80);
+  const [quotaEstimate, setQuotaEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      navigator.storage
+        .estimate()
+        .then(est => {
+          if (!active) return;
+          if (typeof est.usage === 'number' && typeof est.quota === 'number' && est.quota > 0) {
+            setQuotaEstimate({ usage: est.usage, quota: est.quota });
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [snapshot.cached, snapshot.totalDownloadedBytes]);
+
+  useEffect(() => {
+    setVisibleJobLimit(80);
+  }, [statusFilter]);
 
   const jobs: MediaJob[] = useMemo(
     () => mediaPipeline.getJobsList(),
@@ -121,16 +146,53 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
     [posts]
   );
 
-  const filteredJobs = useMemo(
+  const reelDiagnostics = useMemo(() => {
+    let coverOnly = 0;
+    let needsLogin = 0;
+    let rateLimited = 0;
+    let retryable = 0;
+    let deleted = 0;
+    for (const j of jobs) {
+      if (
+        j.reasonCode === 'private_or_login' ||
+        j.reasonCode === 'age_restricted' ||
+        j.reasonCode === 'embed_blocked' ||
+        j.reasonCode === 'challenge'
+      ) {
+        needsLogin += 1;
+      } else if (j.reasonCode === 'rate_limited') {
+        rateLimited += 1;
+      } else if (j.reasonCode === 'deleted_404' || j.reasonCode === 'not_found') {
+        deleted += 1;
+      } else if (
+        j.status === 'failed' ||
+        j.reasonCode === 'cdn_expired' ||
+        j.reasonCode === 'timeout' ||
+        j.reasonCode === 'network' ||
+        j.reasonCode === 'proxy_failed' ||
+        j.reasonCode === 'oembed_partial'
+      ) {
+        retryable += 1;
+      }
+    }
+    coverOnly = thumbOnlyReelCount;
+    const totalIssues = coverOnly + needsLogin + rateLimited + retryable + deleted;
+    return { coverOnly, needsLogin, rateLimited, retryable, deleted, totalIssues };
+  }, [jobs, thumbOnlyReelCount]);
+
+  const matchingJobs = useMemo(
     () =>
-      jobs
-        .filter(j => {
-          if (statusFilter === 'all') return true;
-          if (statusFilter === 'needs_instagram') return isNeedsInstagramJob(j);
-          return j.status === statusFilter;
-        })
-        .slice(0, 100),
+      jobs.filter(j => {
+        if (statusFilter === 'all') return true;
+        if (statusFilter === 'needs_instagram') return isNeedsInstagramJob(j);
+        return j.status === statusFilter;
+      }),
     [jobs, statusFilter]
+  );
+
+  const filteredJobs = useMemo(
+    () => matchingJobs.slice(0, visibleJobLimit),
+    [matchingJobs, visibleJobLimit]
   );
 
   const triggerManualAttach = (postId: string) => {
@@ -507,14 +569,14 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           <button
             type="button"
             onClick={() =>
-              void runSmartRetry('favorite Reels', () =>
-                mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
+              void runSmartRetry('favorite & pinned Reels', () =>
+                mediaPipeline.cacheAllReelVideos({ pinnedOrFavoritesOnly: true })
               )
             }
             className="ios-btn-secondary px-3.5 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
           >
             <Heart className="w-3.5 h-3.5" />
-            <span>Favorites only</span>
+            <span>Favorites &amp; pinned</span>
           </button>
           <button
             type="button"
@@ -535,7 +597,164 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             <span>Check links</span>
           </button>
         </div>
+
+        {/* Browser Storage Quota Watchdog */}
+        {quotaEstimate && (() => {
+          const pct = Math.min(100, Math.round((quotaEstimate.usage / quotaEstimate.quota) * 100));
+          const isHigh = pct >= 80;
+          return (
+            <div
+              className="pt-3 border-t space-y-1.5"
+              style={{ borderColor: 'var(--ios-separator)' }}
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
+                <span className="flex items-center gap-1.5 font-medium" style={{ color: isHigh ? 'var(--ios-orange)' : 'var(--ios-secondary-label)' }}>
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isHigh ? 'Browser storage running low' : 'Browser storage quota'}</span>
+                </span>
+                <span className="font-mono" style={{ color: isHigh ? 'var(--ios-orange)' : 'var(--ios-tertiary-label)' }}>
+                  {formatBytes(quotaEstimate.usage)} / {formatBytes(quotaEstimate.quota)} ({pct}%)
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ios-fill)' }}>
+                <div
+                  className="h-full rounded-full transition-[width] duration-300"
+                  style={{
+                    width: `${Math.max(pct, 1)}%`,
+                    backgroundColor: isHigh ? 'var(--ios-orange)' : 'var(--ios-blue)',
+                  }}
+                />
+              </div>
+            </div>
+          );
+        })()}
       </section>
+
+      {/* Reels Failure Breakdown & 1-Click Fixes */}
+      {reelDiagnostics.totalIssues > 0 && (
+        <IosInsetGroup
+          title="Why Reels aren’t all saved yet"
+          description="Exact breakdown of cover-only, restricted, or stalled items with quick fixes."
+        >
+          {reelDiagnostics.coverOnly > 0 && (
+            <IosListRow
+              label="Cover-only (Save Data mode)"
+              subtitle={`${reelDiagnostics.coverOnly.toLocaleString()} ${reelDiagnostics.coverOnly === 1 ? 'Reel has' : 'Reels have'} a thumbnail saved; full MP4 wasn’t queued yet`}
+              stackOnMobile
+              trailing={
+                <div className="flex items-center gap-2 shrink-0">
+                  {settings.lazyVideoCaching !== false && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateSettings({ lazyVideoCaching: false, downloadVideos: true });
+                        void runSmartRetry('all Reels MP4', () => mediaPipeline.cacheAllReelVideos());
+                      }}
+                      className="ios-btn-primary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                    >
+                      Save MP4s now
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runSmartRetry('favorite & pinned Reels', () =>
+                        mediaPipeline.cacheAllReelVideos({ pinnedOrFavoritesOnly: true })
+                      )
+                    }
+                    className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                  >
+                    Favorites only
+                  </button>
+                </div>
+              }
+            />
+          )}
+          {reelDiagnostics.needsLogin > 0 && (
+            <IosListRow
+              label="Needs Instagram / Login"
+              subtitle={`${reelDiagnostics.needsLogin.toLocaleString()} private, age-gated, or embed-blocked posts`}
+              stackOnMobile
+              trailing={
+                helperConnected && onStartHelperSync ? (
+                  <button
+                    type="button"
+                    disabled={helperSyncActive}
+                    onClick={onStartHelperSync}
+                    className="ios-btn-tinted px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                  >
+                    {helperSyncActive ? 'Syncing…' : 'Sync with Helper'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('needs_instagram')}
+                    className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                  >
+                    Review
+                  </button>
+                )
+              }
+            />
+          )}
+          {reelDiagnostics.rateLimited > 0 && (
+            <IosListRow
+              label="Rate-limited by Instagram"
+              subtitle={`${reelDiagnostics.rateLimited.toLocaleString()} paused briefly to protect access — switch to Gentle speed`}
+              stackOnMobile
+              trailing={
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSpeedChange('gentle');
+                    void mediaPipeline.retryFailed(false);
+                    setActionNotice('Switched to Gentle speed and queued rate-limited posts for retry.');
+                    setTimeout(() => setActionNotice(null), 4000);
+                  }}
+                  className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                >
+                  Gentle &amp; retry
+                </button>
+              }
+            />
+          )}
+          {reelDiagnostics.retryable > 0 && (
+            <IosListRow
+              label="Expired links or transient errors"
+              subtitle={`${reelDiagnostics.retryable.toLocaleString()} can be refreshed or retried automatically`}
+              stackOnMobile
+              trailing={
+                <button
+                  type="button"
+                  onClick={() => {
+                    void mediaPipeline.retryFailed(false);
+                    setActionNotice('Queued expired and retryable posts for download.');
+                    setTimeout(() => setActionNotice(null), 4000);
+                  }}
+                  className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                >
+                  Retry now
+                </button>
+              }
+            />
+          )}
+          {reelDiagnostics.deleted > 0 && (
+            <IosListRow
+              label="Deleted or unavailable"
+              subtitle={`${reelDiagnostics.deleted.toLocaleString()} removed on Instagram — safe to review or clean up`}
+              trailing={
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('not_available')}
+                  className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-semibold whitespace-nowrap"
+                >
+                  Review
+                </button>
+              }
+            />
+          )}
+        </IosInsetGroup>
+      )}
 
       {/* Clean Download Preferences */}
       <IosInsetGroup title="Download Settings">
@@ -852,6 +1071,17 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
               );
             })}
             </AnimatePresence>
+          </div>
+        )}
+        {matchingJobs.length > filteredJobs.length && (
+          <div className="pt-2 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleJobLimit(prev => prev + 80)}
+              className="ios-btn-secondary px-4 min-h-[38px] rounded-[10px] text-xs font-semibold tabular-nums"
+            >
+              Show 80 more ({(matchingJobs.length - filteredJobs.length).toLocaleString()} remaining)
+            </button>
           </div>
         )}
       </section>

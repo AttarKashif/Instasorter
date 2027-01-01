@@ -1615,7 +1615,10 @@ export class MediaRetrievalPipeline {
   /**
    * Queues full MP4 video caching for Reels (all or favorites-only).
    */
-  public async cacheAllReelVideos(options?: { favoritesOnly?: boolean }): Promise<number> {
+  public async cacheAllReelVideos(options?: {
+    favoritesOnly?: boolean;
+    pinnedOrFavoritesOnly?: boolean;
+  }): Promise<number> {
     const db = await localDb.getDb();
     const bookmarks = await db.getAll('bookmarks');
     const now = Date.now();
@@ -1625,6 +1628,7 @@ export class MediaRetrievalPipeline {
       const isReelOrVid = post.isReel || post.mediaType === 'video';
       if (!isReelOrVid || post.hasVideoCache) continue;
       if (options?.favoritesOnly && !post.isFavorite) continue;
+      if (options?.pinnedOrFavoritesOnly && !post.isFavorite && !post.pinnedMedia) continue;
       if (!isSafeHttpUrl(post.postUrl)) continue;
       this.forceVideoDownloadSet.add(post.id);
       this.forceRefreshSet.add(post.id);

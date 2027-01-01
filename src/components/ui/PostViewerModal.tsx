@@ -14,6 +14,7 @@ import {
   popoverVariants,
 } from '../../utils/motion';
 import { HighlightedText } from './HighlightedText';
+import { PostTemplateCard } from './PostTemplateCard';
 import { localDb } from '../../storage/indexedDbStore';
 import { mediaPipeline } from '../../media/mediaPipeline';
 import {
@@ -2184,6 +2185,8 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
             )}
           </AnimatePresence>
         </div>
+
+        <PostTemplateCard post={post} />
 
         {/* More like this */}
         {relatedPosts.length > 0 && onSelectRelatedPost && (

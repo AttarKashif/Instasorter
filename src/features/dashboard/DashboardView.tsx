@@ -16,6 +16,7 @@ import { BookmarkSearchIndex } from '../../search/searchIndex';
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
 import { BulkActionBar } from '../../components/ui/BulkActionBar';
 import { ScrollToTopButton } from '../../components/ui/ScrollToTopButton';
+import { expandSmartSearchTerms, hasSmartConceptExpansion } from '../../utils/smartSearch';
 import { mediaPipeline, MediaQueueSnapshot } from '../../media/mediaPipeline';
 import { PullToRefreshResult } from '../../components/ios/PullToRefresh';
 import { IosSearchBar } from '../../components/ios/IosSearchBar';
@@ -49,6 +50,7 @@ import {
   Tag,
   Inbox,
   Plus,
+  Sparkles,
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -216,6 +218,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [savingSmart, setSavingSmart] = useState(false);
   const [smartName, setSmartName] = useState('');
   const [showFacetMenu, setShowFacetMenu] = useState(false);
+  const [smartSearchEnabled, setSmartSearchEnabled] = useState(true);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
 
   // Apply smart inbox preset from the left rail
@@ -303,9 +306,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const stats = searchIndex.getStats();
   const indexVersion = searchIndex.getVersion();
 
+  const smartTerms = useMemo(() => {
+    const trimmed = deferredSearchQuery.trim();
+    if (!smartSearchEnabled || !trimmed) return [];
+    return expandSmartSearchTerms(trimmed);
+  }, [deferredSearchQuery, smartSearchEnabled]);
+
+  const hasConceptMatch = useMemo(
+    () => Boolean(deferredSearchQuery.trim()) && hasSmartConceptExpansion(deferredSearchQuery),
+    [deferredSearchQuery]
+  );
+
   const filteredPosts = useMemo(() => {
-    return searchIndex.query({
-      query: deferredSearchQuery,
+    const baseFilters = {
       mediaType: filterType,
       collectionId: selectedCollection,
       author: selectedAuthor,
@@ -324,11 +337,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       dateFrom: dateFrom || undefined,
       dateTo: dateTo || undefined,
       sortBy,
-    });
+    };
+    const exact = searchIndex.query({ ...baseFilters, query: deferredSearchQuery });
+    if (smartTerms.length === 0 || exact.length >= 24) {
+      return exact;
+    }
+    const seen = new Set(exact.map(p => p.id));
+    const combined = exact.slice();
+    const operatorsOnly = deferredSearchQuery
+      .split(/\s+/)
+      .filter(t => t.includes(':'))
+      .join(' ');
+    for (const term of smartTerms) {
+      const q = operatorsOnly ? `${operatorsOnly} ${term}` : term;
+      const hits = searchIndex.query({ ...baseFilters, query: q });
+      for (const h of hits) {
+        if (!seen.has(h.id)) {
+          seen.add(h.id);
+          combined.push(h);
+        }
+      }
+      if (combined.length >= 240) break;
+    }
+    return combined;
   }, [
     indexVersion,
     searchIndex,
     deferredSearchQuery,
+    smartTerms,
     filterType,
     selectedCollection,
     selectedAuthor,
@@ -570,6 +606,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
         )}
       </div>
+
+      {/* Smart concept expansion hint (local-first, zero API keys) */}
+      {hasConceptMatch && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] px-1"
+          style={{ color: 'var(--ios-secondary-label)' }}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ios-blue)' }} />
+            <span className="truncate">
+              {smartSearchEnabled && smartTerms.length > 0
+                ? `Smart search also checks: ${smartTerms.slice(0, 4).join(', ')}`
+                : 'Related concepts available for broader matches'}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setSmartSearchEnabled(v => !v)}
+            className="font-semibold hover:underline whitespace-nowrap shrink-0"
+            style={{ color: 'var(--ios-blue)' }}
+          >
+            {smartSearchEnabled ? 'Exact only' : 'Enable smart search'}
+          </button>
+        </div>
+      )}
 
       {/* Compact Toolbar: Media Tabs + Count + Sort + View Switch + Filter + More */}
       <div

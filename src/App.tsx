@@ -117,6 +117,19 @@ import {
 import { runWorkerDuplicateScan } from './search/workerClient';
 import { isPostDeleted, isPostVideo, isReelPlayable, isVideoMediaUrl } from './utils/instagram';
 import { findDuplicatePosts, mergeDuplicateGroup } from './utils/libraryTools';
+import {
+  FolderSyncProgress,
+  FolderSyncResult,
+  syncLibraryToLocalFolder,
+} from './utils/folderSync';
+import {
+  buildDeltaSyncPayload,
+  downloadDeltaSyncFile,
+  loadLastDeltaSyncAt,
+  mergeDeltaSyncPayload,
+  parseDeltaSyncFile,
+  saveLastDeltaSyncAt,
+} from './utils/deltaSync';
 import { Link as LinkIcon, Layers, RefreshCw, AlertCircle, CheckCircle2, Bookmark, Instagram, ChevronDown, ChevronUp, Loader2, Pause, Play, Square } from 'lucide-react';
 
 const THEME_STORAGE_KEY = 'instasorter_ios_theme';
@@ -3662,6 +3675,67 @@ export function App() {
     };
   };
 
+  const handleSyncToLocalFolder = async (
+    onProgress?: (progress: FolderSyncProgress) => void,
+    signal?: AbortSignal
+  ): Promise<FolderSyncResult> => {
+    const mediaItems = await localDb.listMediaBlobsMeta({ includeAvatars: true });
+    return syncLibraryToLocalFolder({
+      posts: postsRef.current,
+      collections: collectionsRef.current,
+      smartCollections,
+      creatorProfiles,
+      autoRules: autoRulesRef.current,
+      mediaItems,
+      readMediaBlob: async key => (await localDb.getMediaBlob(key))?.blob || null,
+      onProgress,
+      signal,
+    });
+  };
+
+  const handleExportDeltaSync = (full = false): { postCount: number; bytes: number } => {
+    const since = full ? 0 : loadLastDeltaSyncAt();
+    const payload = buildDeltaSyncPayload({
+      posts: postsRef.current,
+      collections: collectionsRef.current,
+      smartCollections,
+      creatorProfiles,
+      autoRules: autoRulesRef.current,
+      sinceTimestamp: since,
+    });
+    const bytes = downloadDeltaSyncFile(payload);
+    return { postCount: payload.posts.length, bytes };
+  };
+
+  const handleImportDeltaSync = async (
+    file: File
+  ): Promise<{ addedCount: number; updatedCount: number }> => {
+    const raw = await file.text();
+    const incoming = parseDeltaSyncFile(raw);
+    if (!incoming) {
+      throw new Error('Selected file is not a valid InstaSorter delta sync file.');
+    }
+    const merged = mergeDeltaSyncPayload(
+      {
+        posts: postsRef.current,
+        collections: collectionsRef.current,
+        smartCollections,
+        creatorProfiles,
+        autoRules: autoRulesRef.current,
+      },
+      incoming
+    );
+    await saveSafetySnapshotNow('merging delta sync');
+    await localDb.bulkPutBookmarks(merged.mergedPosts);
+    await localDb.bulkPutCollections(merged.collections);
+    await localDb.saveSmartCollections(merged.smartCollections);
+    await localDb.saveCreatorProfiles(merged.creatorProfiles);
+    await localDb.saveAutoRules(merged.autoRules);
+    saveLastDeltaSyncAt(Math.max(loadLastDeltaSyncAt(), incoming.exportedAt));
+    await reloadFromIndexedDb();
+    return { addedCount: merged.addedCount, updatedCount: merged.updatedCount };
+  };
+
   // Handle PWA Share Target query params (?url=..., ?text=..., ?title=...)
   useEffect(() => {
     if (!isFullLibraryLoaded || typeof window === 'undefined') return;
@@ -4199,6 +4273,9 @@ export function App() {
                 duplicateGroupCount={duplicateGroupCount}
                 onMergeAllDuplicates={handleMergeAllDuplicates}
                 onRunIntegrityCheck={handleRunIntegrityCheck}
+                onSyncToFolder={handleSyncToLocalFolder}
+                onExportDeltaSync={handleExportDeltaSync}
+                onImportDeltaSync={handleImportDeltaSync}
                 onPreviewBackupRestore={handlePreviewBackupRestore}
                 onPreviewFullBackupZip={handlePreviewFullBackupZip}
                 onRestoreBackup={handleRestoreBackup}

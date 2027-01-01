@@ -21,6 +21,18 @@ import {
 } from '../../utils/fullBackupArchive';
 import { PWAInstallButton } from '../../components/pwa/PWAInstallButton';
 import {
+  FolderSyncProgress,
+  FolderSyncResult,
+  isFolderSyncSupported,
+} from '../../utils/folderSync';
+import { loadLastDeltaSyncAt } from '../../utils/deltaSync';
+import {
+  COMPANION_PORT,
+  CompanionHealth,
+  downloadCompanionScript,
+  pingLocalCompanion,
+} from '../../utils/desktopCompanion';
+import {
   Sun,
   Moon,
   Download,
@@ -56,6 +68,9 @@ import {
   Archive,
   Search,
   FileJson,
+  FolderSync,
+  ArrowLeftRight,
+  Monitor,
 } from 'lucide-react';
 
 export type SettingsTab =
@@ -118,6 +133,12 @@ interface StorageViewProps {
   duplicateGroupCount?: number;
   onMergeAllDuplicates?: () => Promise<number>;
   onRunIntegrityCheck?: () => Promise<{ missingCount: number; orphanCount: number; freedBytes: number }>;
+  onSyncToFolder?: (
+    onProgress?: (progress: FolderSyncProgress) => void,
+    signal?: AbortSignal
+  ) => Promise<FolderSyncResult>;
+  onExportDeltaSync?: (full?: boolean) => { postCount: number; bytes: number };
+  onImportDeltaSync?: (file: File) => Promise<{ addedCount: number; updatedCount: number }>;
   onPreviewBackupRestore?: (rawJson: string) => BackupRestorePreview | null;
   onPreviewFullBackupZip?: (file: File) => Promise<BackupRestorePreview | null>;
   onRestoreBackup?: (preview: BackupRestorePreview, mode: 'merge' | 'replace') => Promise<void>;
@@ -252,6 +273,8 @@ const SEARCH_INDEX: SearchableSetting[] = [
   { id: 'helper', section: 'connections', sectionLabel: 'Connections', groupLabel: 'External Accounts', label: 'Browser Helper & Instagram account', keywords: 'extension login connect session sync' },
   { id: 'drive', section: 'connections', sectionLabel: 'Connections', groupLabel: 'Cloud Sync', label: 'Google Drive sync', keywords: 'cloud backup oauth auto sync' },
   { id: 'pwa', section: 'connections', sectionLabel: 'Connections', groupLabel: 'App', label: 'Install app (PWA)', keywords: 'desktop home screen offline' },
+  { id: 'delta-sync', section: 'connections', sectionLabel: 'Connections', groupLabel: 'Cross-Device Delta Sync', label: 'Cross-Device Delta Sync (metadata JSON)', keywords: 'phone laptop sync merge delta lightweight' },
+  { id: 'companion', section: 'connections', sectionLabel: 'Connections', groupLabel: 'Local Desktop Companion', label: 'Local Desktop Companion (Node script)', keywords: 'unlimited disk storage localhost 47621 node' },
   { id: 'downloads', section: 'downloads', sectionLabel: 'Downloads', groupLabel: 'Media Queue', label: 'Download queue & retries', keywords: 'pending failed attach manual media' },
 
   { id: 'storage-usage', section: 'storage', sectionLabel: 'Storage & Cache', groupLabel: 'Device Storage', label: 'Used on this device & storage limit', keywords: 'quota cache mb gb unlimited' },
@@ -259,6 +282,7 @@ const SEARCH_INDEX: SearchableSetting[] = [
   { id: 'persist', section: 'storage', sectionLabel: 'Storage & Cache', groupLabel: 'Offline Protection', label: 'Protect offline saves', keywords: 'persistent storage browser eviction' },
 
   { id: 'full-backup', section: 'backups', sectionLabel: 'Backups & Export', groupLabel: 'Full Archive & Restore', label: 'Full Backup (with Media) & Restore', keywords: 'zip unencrypted sha256 archive drop' },
+  { id: 'folder-sync', section: 'backups', sectionLabel: 'Backups & Export', groupLabel: 'Direct Folder Sync', label: 'Direct Folder Sync (incremental disk backup)', keywords: 'directory picker folder disk incremental' },
   { id: 'export-json', section: 'backups', sectionLabel: 'Backups & Export', groupLabel: 'Other Export Formats', label: 'Metadata Only (JSON)', keywords: 'export backup json' },
   { id: 'export-csv', section: 'backups', sectionLabel: 'Backups & Export', groupLabel: 'Other Export Formats', label: 'Spreadsheet (CSV)', keywords: 'excel table export' },
   { id: 'export-md', section: 'backups', sectionLabel: 'Backups & Export', groupLabel: 'Other Export Formats', label: 'Notes Archive (Markdown ZIP)', keywords: 'obsidian notion markdown' },
@@ -302,6 +326,9 @@ export const StorageView: React.FC<StorageViewProps> = ({
   duplicateGroupCount = 0,
   onMergeAllDuplicates,
   onRunIntegrityCheck,
+  onSyncToFolder,
+  onExportDeltaSync,
+  onImportDeltaSync,
   onPreviewBackupRestore,
   onPreviewFullBackupZip,
   onRestoreBackup,
@@ -337,6 +364,12 @@ export const StorageView: React.FC<StorageViewProps> = ({
     ...DEFAULT_FULL_BACKUP_SCOPE,
   });
   const [isDraggingBackup, setIsDraggingBackup] = useState(false);
+  const [folderSyncProgress, setFolderSyncProgress] = useState<FolderSyncProgress | null>(null);
+  const folderSyncAbortRef = React.useRef<AbortController | null>(null);
+  const [lastDeltaAt, setLastDeltaAt] = useState<number>(() => loadLastDeltaSyncAt());
+  const [companionHealth, setCompanionHealth] = useState<CompanionHealth | null>(null);
+  const [checkingCompanion, setCheckingCompanion] = useState(false);
+  const folderSyncSupported = useMemo(() => isFolderSyncSupported(), []);
 
   useEffect(() => {
     if (initialTab) setActiveTab(normalizeTab(initialTab));
@@ -388,16 +421,14 @@ export const StorageView: React.FC<StorageViewProps> = ({
   );
 
   const visibleGroups = useMemo(() => {
-    const hasConnections = Boolean(instagramAccountNode || driveSyncNode);
     return NAV_GROUPS.map(group => ({
       ...group,
       items: group.items.filter(item => {
         if (item.id === 'import' && !importViewNode) return false;
-        if (item.id === 'connections' && !hasConnections) return false;
         return true;
       }),
     })).filter(group => group.items.length > 0);
-  }, [importViewNode, instagramAccountNode, driveSyncNode]);
+  }, [importViewNode]);
 
   const visibleItemIds = useMemo(() => {
     const ids = new Set<SectionId>();
@@ -1199,6 +1230,135 @@ export const StorageView: React.FC<StorageViewProps> = ({
                     </section>
                   )}
 
+                  {(onExportDeltaSync || onImportDeltaSync) && (
+                    <IosInsetGroup
+                      title="Cross-Device Delta Sync"
+                      description="Sync tags, notes, collections, and favorites between phone and laptop using tiny metadata-only files."
+                    >
+                      <IosListRow
+                        label="Export changes"
+                        subtitle={
+                          lastDeltaAt > 0
+                            ? `Last synced ${new Date(lastDeltaAt).toLocaleDateString()} — sends only updated posts`
+                            : 'Creates a lightweight delta file you can AirDrop, email, or save to Drive'
+                        }
+                        icon={<ArrowLeftRight className="w-4 h-4" style={{ color: 'var(--ios-blue)' }} />}
+                        stackOnMobile
+                        trailing={
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {onExportDeltaSync && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const res = onExportDeltaSync(false);
+                                  setLastDeltaAt(loadLastDeltaSyncAt());
+                                  setNotice(
+                                    `Exported ${res.postCount.toLocaleString()} post${res.postCount === 1 ? '' : 's'} (${formatBytes(res.bytes)}) for cross-device sync.`
+                                  );
+                                }}
+                                className="ios-btn-primary px-3.5 min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap"
+                              >
+                                Export delta
+                              </button>
+                            )}
+                            {onImportDeltaSync && (
+                              <label className="ios-btn-secondary px-3.5 min-h-[38px] rounded-[10px] text-xs font-semibold flex items-center whitespace-nowrap cursor-pointer">
+                                <span>Merge file</span>
+                                <input
+                                  type="file"
+                                  accept=".json,application/json"
+                                  className="sr-only"
+                                  onChange={async e => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (!file) return;
+                                    setBusyAction('delta-import');
+                                    try {
+                                      const res = await onImportDeltaSync(file);
+                                      setLastDeltaAt(loadLastDeltaSyncAt());
+                                      setNotice(
+                                        `Merged delta sync: ${res.addedCount.toLocaleString()} added, ${res.updatedCount.toLocaleString()} updated.`
+                                      );
+                                      await refreshStats();
+                                    } catch (err) {
+                                      setNotice(
+                                        err instanceof Error ? err.message : 'Could not merge delta sync file.'
+                                      );
+                                    } finally {
+                                      setBusyAction(null);
+                                    }
+                                  }}
+                                />
+                              </label>
+                            )}
+                          </div>
+                        }
+                      />
+                    </IosInsetGroup>
+                  )}
+
+                  <IosInsetGroup
+                    title="Local Desktop Companion"
+                    description={`Optional zero-dependency helper script on 127.0.0.1:${COMPANION_PORT} for unlimited disk storage and uninterrupted saves.`}
+                  >
+                    <IosListRow
+                      label={
+                        companionHealth?.online
+                          ? 'Companion connected'
+                          : companionHealth === null
+                          ? 'Optional desktop helper'
+                          : 'Companion not running'
+                      }
+                      subtitle={
+                        companionHealth?.online
+                          ? `${companionHealth.storageDir || 'Local disk'}${companionHealth.freeBytes ? ` · ${formatBytes(companionHealth.freeBytes)} free` : ''}`
+                          : 'Download instasorter-companion.mjs and run it with Node 18+ whenever you want direct disk writes.'
+                      }
+                      icon={
+                        <Monitor
+                          className="w-4 h-4"
+                          style={{ color: companionHealth?.online ? 'var(--ios-green)' : 'var(--ios-secondary-label)' }}
+                        />
+                      }
+                      stackOnMobile
+                      trailing={
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={checkingCompanion}
+                            onClick={async () => {
+                              setCheckingCompanion(true);
+                              try {
+                                const h = await pingLocalCompanion();
+                                setCompanionHealth(h);
+                                setNotice(
+                                  h.online
+                                    ? `Local Companion connected on port ${COMPANION_PORT}.`
+                                    : 'Local Companion is not running. Start it with: node instasorter-companion.mjs'
+                                );
+                              } finally {
+                                setCheckingCompanion(false);
+                              }
+                            }}
+                            className="ios-btn-secondary px-3.5 min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                          >
+                            {checkingCompanion ? 'Checking…' : 'Check status'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              downloadCompanionScript();
+                              setNotice('Downloaded instasorter-companion.mjs. Run: node instasorter-companion.mjs');
+                            }}
+                            className="ios-btn-tinted px-3.5 min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap"
+                          >
+                            Download script
+                          </button>
+                        </div>
+                      }
+                    />
+                  </IosInsetGroup>
+
                   <PWAInstallButton />
                 </div>
               )}
@@ -1726,6 +1886,98 @@ export const StorageView: React.FC<StorageViewProps> = ({
                       )}
                     </div>
                   </IosInsetGroup>
+
+                  {onSyncToFolder && (
+                    <IosInsetGroup
+                      title="Direct Folder Sync"
+                      description="Write posts and offline media directly to a folder on your computer with zero RAM buffering — skips unchanged files automatically."
+                    >
+                      <IosListRow
+                        label="Sync to local folder"
+                        subtitle={
+                          folderSyncSupported
+                            ? 'Recommended for 3,000+ Reels — writes metadata.json, catalog.csv, and media/ straight to disk.'
+                            : 'Requires a desktop Chromium browser (Chrome, Edge, or Brave).'
+                        }
+                        icon={<FolderSync className="w-4 h-4" style={{ color: 'var(--ios-green)' }} />}
+                        stackOnMobile
+                        trailing={
+                          folderSyncProgress ? (
+                            <button
+                              type="button"
+                              onClick={() => folderSyncAbortRef.current?.abort()}
+                              className="ios-btn-secondary px-3.5 min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap"
+                            >
+                              Cancel
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!folderSyncSupported || busyAction !== null}
+                              onClick={async () => {
+                                const controller = new AbortController();
+                                folderSyncAbortRef.current = controller;
+                                setBusyAction('folder-sync');
+                                try {
+                                  const res = await onSyncToFolder(
+                                    p => setFolderSyncProgress(p),
+                                    controller.signal
+                                  );
+                                  setNotice(
+                                    `Synced to "${res.folderName}": ${res.writtenCount.toLocaleString()} written, ${res.skippedCount.toLocaleString()} unchanged (${formatBytes(res.bytesWritten)}).`
+                                  );
+                                } catch (err) {
+                                  if (err instanceof DOMException && err.name === 'AbortError') {
+                                    setNotice('Folder sync cancelled.');
+                                  } else {
+                                    setNotice(
+                                      err instanceof Error ? err.message : 'Could not sync to the selected folder.'
+                                    );
+                                  }
+                                } finally {
+                                  folderSyncAbortRef.current = null;
+                                  setFolderSyncProgress(null);
+                                  setBusyAction(null);
+                                }
+                              }}
+                              className="ios-btn-primary px-4 min-h-[38px] rounded-[10px] text-xs font-semibold whitespace-nowrap disabled:opacity-45"
+                            >
+                              Choose folder
+                            </button>
+                          )
+                        }
+                      />
+                      {folderSyncProgress && (
+                        <div className="px-4 py-3 space-y-1.5" style={{ borderColor: 'var(--ios-separator)' }}>
+                          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                            <span style={{ color: 'var(--ios-label)' }}>
+                              {folderSyncProgress.phase === 'scanning'
+                                ? 'Scanning local folder…'
+                                : folderSyncProgress.phase === 'finalizing'
+                                ? 'Writing catalog manifest…'
+                                : `Writing media (${folderSyncProgress.current}/${folderSyncProgress.total})`}
+                            </span>
+                            <span className="font-mono" style={{ color: 'var(--ios-secondary-label)' }}>
+                              {folderSyncProgress.writtenCount} new · {folderSyncProgress.skippedCount} skipped
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ios-fill)' }}>
+                            <div
+                              className="h-full rounded-full transition-[width] duration-200"
+                              style={{
+                                backgroundColor: 'var(--ios-green)',
+                                width: `${
+                                  folderSyncProgress.total > 0
+                                    ? Math.min(100, Math.round((folderSyncProgress.current / folderSyncProgress.total) * 100))
+                                    : 10
+                                }%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </IosInsetGroup>
+                  )}
 
                   <IosInsetGroup
                     title="Other Export Formats"
