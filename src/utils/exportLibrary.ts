@@ -1,8 +1,8 @@
-import { zipSync, strToU8 } from 'fflate';
+import { Zip, ZipDeflate, strToU8 } from 'fflate';
 import { AutoTagRule, Collection, CreatorMeta, MediaCacheStatus, MediaType, Post, SmartCollection } from '../types';
 
 export type ExportActionStatus = NonNullable<Post['actionStatus']>;
-export type ExportFormat = 'json' | 'csv' | 'markdown-zip' | 'html';
+export type ExportFormat = 'full-zip' | 'json' | 'csv' | 'markdown-zip' | 'html';
 
 export interface ExportFilterOptions {
   mediaTypes: MediaType[]; // empty = all types
@@ -89,9 +89,13 @@ function triggerDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export function formatPostAsMarkdown(post: Post, collections: Collection[] = []): string {
+export function formatPostAsMarkdown(
+  post: Post,
+  collections: Collection[] = [],
+  colNameMap?: Map<string, string>
+): string {
   const colNames = (post.collectionIds || [])
-    .map(id => collections.find(c => c.id === id)?.name)
+    .map(id => (colNameMap ? colNameMap.get(id) : collections.find(c => c.id === id)?.name))
     .filter((n): n is string => Boolean(n));
   const dateStr = new Date(post.originalTimestamp || post.importedAt || post.createdAt)
     .toISOString()
@@ -121,6 +125,18 @@ export function formatPostAsMarkdown(post: Post, collections: Collection[] = [])
   return lines.join('\n');
 }
 
+export interface BackupMediaManifestItem {
+  key: string;
+  path: string;
+  mimeType: string;
+  mediaKind: 'image' | 'video';
+  byteSize: number;
+  pinned: boolean;
+  createdAt: number;
+  lastAccessedAt: number;
+  sha256?: string;
+}
+
 export interface BackupPayload {
   exportedAt?: string;
   version: number;
@@ -129,6 +145,8 @@ export interface BackupPayload {
   smartCollections?: SmartCollection[];
   creatorProfiles?: Record<string, CreatorMeta>;
   autoRules?: AutoTagRule[];
+  mediaManifest?: BackupMediaManifestItem[];
+  encrypted?: false;
 }
 
 export interface BackupConflictItem {
@@ -156,6 +174,10 @@ export interface BackupRestorePreview {
   smartCollectionsInFile: number;
   creatorProfilesInFile: number;
   autoRulesInFile?: number;
+  mediaCount?: number;
+  mediaTotalBytes?: number;
+  mediaManifest?: BackupMediaManifestItem[];
+  mediaZipFile?: File;
   conflicts: BackupConflictItem[];
   payload: BackupPayload;
 }
@@ -218,6 +240,38 @@ export function parseBackupJson(rawText: string): BackupPayload | null {
             Boolean(r && typeof r === 'object' && typeof (r as AutoTagRule).id === 'string' && typeof (r as AutoTagRule).name === 'string')
         ))
       : undefined;
+    const mediaManifest = Array.isArray(obj.mediaManifest)
+      ? obj.mediaManifest.filter((item): item is BackupMediaManifestItem => {
+          if (!item || typeof item !== 'object') return false;
+          const m = item as Record<string, unknown>;
+          if (
+            typeof m.key !== 'string' ||
+            m.key.length === 0 ||
+            typeof m.path !== 'string' ||
+            !m.path.startsWith('media/') ||
+            m.path.includes('..') ||
+            m.path.includes('\\') ||
+            m.path.includes('\0')
+          ) {
+            return false;
+          }
+          const rel = m.path.slice('media/'.length);
+          const segments = rel.split('/');
+          const validLayout =
+            (segments.length === 1 && segments[0].length > 0) ||
+            (segments.length === 2 &&
+              ['posts', 'reels', 'thumbnails', 'slides', 'avatars'].includes(segments[0]) &&
+              segments[1].length > 0);
+          return (
+            validLayout &&
+            typeof m.mimeType === 'string' &&
+            (m.mediaKind === 'image' || m.mediaKind === 'video') &&
+            typeof m.byteSize === 'number' &&
+            m.byteSize >= 0 &&
+            (m.sha256 === undefined || (typeof m.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(m.sha256)))
+          );
+        })
+      : undefined;
     return {
       exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : undefined,
       version: typeof obj.version === 'number' ? obj.version : 1,
@@ -226,6 +280,8 @@ export function parseBackupJson(rawText: string): BackupPayload | null {
       smartCollections,
       creatorProfiles,
       autoRules,
+      mediaManifest,
+      encrypted: false,
     };
   } catch {
     return null;
@@ -317,45 +373,64 @@ export function exportPostsAsCsv(posts: Post[], collections: Collection[], label
     'Notes',
     'Saved Date',
   ];
-  const rows = posts.map(p => [
-    p.postUrl,
-    p.creatorUsername || '',
-    p.mediaType,
-    p.mediaStatus || '',
-    p.mediaError || p.fetchDiagnostic?.errorReason || '',
-    p.isFavorite ? 'yes' : 'no',
-    p.actionStatus || 'none',
-    (p.collectionIds || []).map(id => colMap.get(id) || '').filter(Boolean).join('; '),
-    (p.tags || []).join('; '),
-    p.caption || '',
-    p.notes || '',
-    new Date(p.importedAt || p.createdAt).toISOString().slice(0, 10),
-  ]);
-  const csv = [
-    headers.map(escapeCsvCell).join(','),
-    ...rows.map(r => r.map(escapeCsvCell).join(',')),
-  ].join('\n');
+  // Build Blob chunks instead of one giant concatenated string to scale cleanly past 20k+ posts
+  const parts: BlobPart[] = [headers.map(escapeCsvCell).join(',')];
+  const CHUNK_SIZE = 1000;
+  for (let i = 0; i < posts.length; i += CHUNK_SIZE) {
+    const end = Math.min(posts.length, i + CHUNK_SIZE);
+    const lines: string[] = [];
+    for (let j = i; j < end; j++) {
+      const p = posts[j];
+      const cols = (p.collectionIds || []).map(id => colMap.get(id) || '').filter(Boolean).join('; ');
+      const row = [
+        p.postUrl,
+        p.creatorUsername || '',
+        p.mediaType,
+        p.mediaStatus || '',
+        p.mediaError || p.fetchDiagnostic?.errorReason || '',
+        p.isFavorite ? 'yes' : 'no',
+        p.actionStatus || 'none',
+        cols,
+        (p.tags || []).join('; '),
+        p.caption || '',
+        p.notes || '',
+        new Date(p.importedAt || p.createdAt).toISOString().slice(0, 10),
+      ];
+      lines.push('\n' + row.map(escapeCsvCell).join(','));
+    }
+    parts.push(lines.join(''));
+  }
   triggerDownload(
-    new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+    new Blob(parts, { type: 'text/csv;charset=utf-8' }),
     `instasorter_${label}_${new Date().toISOString().slice(0, 10)}.csv`
   );
 }
 
-export function exportPostsAsMarkdownZip(
+export async function exportPostsAsMarkdownZip(
   posts: Post[],
   collections: Collection[],
   label = 'vault'
-): void {
-  const files: Record<string, Uint8Array> = {};
-  const indexLines: string[] = [
-    '# Instasorter Markdown Vault',
-    '',
-    `Exported ${posts.length} posts on ${new Date().toLocaleDateString()}.`,
-    '',
+): Promise<void> {
+  const colMap = new Map(collections.map(c => [c.id, c.name]));
+  const chunks: Uint8Array[] = [];
+  let zipErr: unknown = null;
+  const zip = new Zip((err, data) => {
+    if (err) {
+      zipErr = err;
+      return;
+    }
+    if (data && data.byteLength > 0) chunks.push(data);
+  });
+
+  const indexParts: string[] = [
+    '# Instasorter Markdown Vault\n\n',
+    `Exported ${posts.length} posts on ${new Date().toLocaleDateString()}.\n\n`,
   ];
   const usedNames = new Set<string>();
 
-  for (const post of posts) {
+  for (let i = 0; i < posts.length; i++) {
+    if (zipErr) throw zipErr;
+    const post = posts[i];
     const safeAuthor = (post.creatorUsername || 'user').replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeCode = (post.shortcode || post.id).replace(/[^a-zA-Z0-9_-]/g, '_');
     let fileName = `posts/${safeAuthor}_${safeCode}.md`;
@@ -364,15 +439,26 @@ export function exportPostsAsMarkdownZip(
       fileName = `posts/${safeAuthor}_${safeCode}_${counter++}.md`;
     }
     usedNames.add(fileName);
-    files[fileName] = strToU8(formatPostAsMarkdown(post, collections));
+    const mdEntry = new ZipDeflate(fileName, { level: 5 });
+    zip.add(mdEntry);
+    mdEntry.push(strToU8(formatPostAsMarkdown(post, collections, colMap)), true);
+
     const snippet = (post.caption || 'Saved post').replace(/\r?\n/g, ' ').slice(0, 80);
-    indexLines.push(`- [[${fileName.replace(/\.md$/, '')}|@${post.creatorUsername || 'user'}]] — ${snippet}`);
+    indexParts.push(`- [[${fileName.replace(/\.md$/, '')}|@${post.creatorUsername || 'user'}]] — ${snippet}\n`);
+
+    if ((i + 1) % 250 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
   }
 
-  files['INDEX.md'] = strToU8(indexLines.join('\n'));
-  const zipped = zipSync(files, { level: 6 });
+  const indexEntry = new ZipDeflate('INDEX.md', { level: 5 });
+  zip.add(indexEntry);
+  indexEntry.push(strToU8(indexParts.join('')), true);
+  zip.end();
+  if (zipErr) throw zipErr;
+
   triggerDownload(
-    new Blob([zipped.slice()], { type: 'application/zip' }),
+    new Blob(chunks as BlobPart[], { type: 'application/zip' }),
     `instasorter_${label}_${new Date().toISOString().slice(0, 10)}.zip`
   );
 }
@@ -383,22 +469,8 @@ export function exportPostsAsHtmlGallery(
   label = 'gallery'
 ): void {
   const colMap = new Map(collections.map(c => [c.id, c.name]));
-  const cards = posts
-    .map(p => {
-      const cols = (p.collectionIds || []).map(id => colMap.get(id)).filter(Boolean).join(' · ');
-      const tags = (p.tags || []).map(t => `#${escapeHtml(t)}`).join(' ');
-      return `<article class="card">
-        <div class="meta"><strong>@${escapeHtml(p.creatorUsername || 'instagram_user')}</strong> · ${escapeHtml(p.mediaType)}${p.isFavorite ? ' · ★' : ''}</div>
-        <p class="cap">${escapeHtml(p.caption || 'Saved Instagram post')}</p>
-        ${p.notes ? `<p class="note">${escapeHtml(p.notes)}</p>` : ''}
-        ${cols ? `<div class="sub">${escapeHtml(cols)}</div>` : ''}
-        ${tags ? `<div class="tags">${tags}</div>` : ''}
-        <a href="${escapeHtml(p.postUrl)}" target="_blank" rel="noopener noreferrer">Open on Instagram →</a>
-      </article>`;
-    })
-    .join('\n');
-
-  const html = `<!doctype html>
+  const parts: BlobPart[] = [
+    `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -409,7 +481,7 @@ export function exportPostsAsHtmlGallery(
   header { max-width: 1120px; margin: 0 auto 20px; }
   h1 { margin: 0 0 4px; font-size: 22px; }
   .grid { max-width: 1120px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
-  .card { background: #fff; border: 1px solid #e2e6ee; border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .card { background: #fff; border: 1px solid #e2e6ee; border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; content-visibility: auto; contain-intrinsic-size: 220px; }
   .meta { font-size: 12px; color: #566070; }
   .cap { margin: 0; font-size: 13px; line-height: 1.45; white-space: pre-wrap; max-height: 160px; overflow: auto; }
   .note { margin: 0; font-size: 12px; padding: 8px; background: #f6f8fc; border-radius: 8px; }
@@ -423,12 +495,35 @@ export function exportPostsAsHtmlGallery(
     <h1>Instasorter Archive</h1>
     <div style="font-size:13px;color:#566070">${posts.length} saved posts · Exported ${escapeHtml(new Date().toLocaleDateString())}</div>
   </header>
-  <main class="grid">${cards}</main>
+  <main class="grid">`,
+  ];
+
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < posts.length; i += CHUNK_SIZE) {
+    const end = Math.min(posts.length, i + CHUNK_SIZE);
+    const chunk: string[] = [];
+    for (let j = i; j < end; j++) {
+      const p = posts[j];
+      const cols = (p.collectionIds || []).map(id => colMap.get(id)).filter(Boolean).join(' · ');
+      const tags = (p.tags || []).map(t => `#${escapeHtml(t)}`).join(' ');
+      chunk.push(`<article class="card">
+        <div class="meta"><strong>@${escapeHtml(p.creatorUsername || 'instagram_user')}</strong> · ${escapeHtml(p.mediaType)}${p.isFavorite ? ' · ★' : ''}</div>
+        <p class="cap">${escapeHtml(p.caption || 'Saved Instagram post')}</p>
+        ${p.notes ? `<p class="note">${escapeHtml(p.notes)}</p>` : ''}
+        ${cols ? `<div class="sub">${escapeHtml(cols)}</div>` : ''}
+        ${tags ? `<div class="tags">${tags}</div>` : ''}
+        <a href="${escapeHtml(p.postUrl)}" target="_blank" rel="noopener noreferrer">Open on Instagram →</a>
+      </article>\n`);
+    }
+    parts.push(chunk.join(''));
+  }
+
+  parts.push(`</main>
 </body>
-</html>`;
+</html>`);
 
   triggerDownload(
-    new Blob([html], { type: 'text/html;charset=utf-8' }),
+    new Blob(parts, { type: 'text/html;charset=utf-8' }),
     `instasorter_${label}_${new Date().toISOString().slice(0, 10)}.html`
   );
 }

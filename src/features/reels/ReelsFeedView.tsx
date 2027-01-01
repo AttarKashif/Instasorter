@@ -37,6 +37,11 @@ import {
 } from '../../utils/instagram';
 import { downloadPostMediaToDevice } from '../../utils/downloadMedia';
 import { InstagramImage } from '../../components/ui/InstagramImage';
+import {
+  playVideoWithSessionAudio,
+  seedSessionVideoAudio,
+  useSessionVideoAudio,
+} from '../../hooks/useSessionVideoAudio';
 
 interface ReelsFeedViewProps {
   posts: Post[];
@@ -100,13 +105,25 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   const [scrubHover, setScrubHover] = useState<{ ratio: number; time: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [expandedCaptionId, setExpandedCaptionId] = useState<string | null>(null);
+  const [readyVideoIds, setReadyVideoIds] = useState<Set<string>>(new Set());
+  const [elementMutedFallbackId, setElementMutedFallbackId] = useState<string | null>(null);
 
-  const isMuted = settings.videoMutedDefault ?? true;
-  const volume = settings.videoVolume ?? 0.8;
+  const {
+    isMuted,
+    volume,
+    setMuted: setSessionMuted,
+    toggleMuted: toggleSessionMuted,
+    setVolume: setSessionVolume,
+  } = useSessionVideoAudio();
   const playbackRate = settings.videoPlaybackRate ?? 1;
   const autoAdvance = Boolean(settings.videoAutoAdvance);
 
+  useEffect(() => {
+    seedSessionVideoAudio({ volume: settings.videoVolume });
+  }, [settings.videoVolume]);
+
   const containerRef = useRef<HTMLDivElement>(null);
+  const slideElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const videoElsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const resolvingRef = useRef<Set<string>>(new Set());
   const videoErrorRetriedRef = useRef<Set<string>>(new Set());
@@ -115,6 +132,10 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   cachedUrlsRef.current = cachedUrls;
   const cachedPosterUrlsRef = useRef<Record<string, string>>({});
   cachedPosterUrlsRef.current = cachedPosterUrls;
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
   const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({ time: 0, side: 'center' });
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdActivatedRef = useRef(false);
@@ -153,6 +174,54 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
     }
     bumpChrome();
   }, [paused, showQueue, showSpeedMenu, showCollectionsFor, isScrubbing, activeIndex, bumpChrome]);
+
+  // Evict distant blob object URLs when scrolling through thousands of Reels to keep RAM bounded
+  useEffect(() => {
+    const windowIds = new Set<string>();
+    const start = Math.max(0, activeIndex - 4);
+    const end = Math.min(reelPosts.length, activeIndex + 6);
+    for (let i = start; i < end; i++) {
+      windowIds.add(reelPosts[i].id);
+    }
+    setCachedUrls(prev => {
+      const keys = Object.keys(prev);
+      if (keys.length <= 16) return prev;
+      const next: Record<string, string> = {};
+      let changed = false;
+      for (const k of keys) {
+        if (windowIds.has(k)) {
+          next[k] = prev[k];
+        } else {
+          changed = true;
+          try {
+            URL.revokeObjectURL(prev[k]);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setCachedPosterUrls(prev => {
+      const keys = Object.keys(prev);
+      if (keys.length <= 24) return prev;
+      const next: Record<string, string> = {};
+      let changed = false;
+      for (const k of keys) {
+        if (windowIds.has(k)) {
+          next[k] = prev[k];
+        } else {
+          changed = true;
+          try {
+            URL.revokeObjectURL(prev[k]);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activeIndex, reelPosts]);
 
   // Revoke object URLs on unmount
   useEffect(() => {
@@ -302,35 +371,115 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
     [resolvedUrls, onUpdatePost, helperConnected, onRequestHelperRecapture]
   );
 
+  // Wider preload window: previous 1 + current + next 3 so swiping feels instant
   useEffect(() => {
-    const targets = reelPosts.slice(activeIndex, activeIndex + 3);
+    const start = Math.max(0, activeIndex - 1);
+    const targets = reelPosts.slice(start, activeIndex + 4);
     for (const p of targets) {
       void ensurePlayableUrl(p);
     }
   }, [activeIndex, reelPosts, ensurePlayableUrl]);
 
-  // Play active video, apply muted, volume, playbackRate
+  // Accurate IntersectionObserver: play the Reel occupying >=65% of the viewport, immediately pause others
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        let bestIdx = -1;
+        let bestRatio = 0;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const idx = Number(el.dataset.reelIndex);
+          const id = el.dataset.reelId;
+          if (!Number.isFinite(idx) || !id) continue;
+
+          if (entry.intersectionRatio < 0.35) {
+            const vid = videoElsRef.current.get(id);
+            if (vid && !vid.paused) vid.pause();
+          } else if (entry.intersectionRatio >= 0.6 && entry.intersectionRatio > bestRatio) {
+            bestRatio = entry.intersectionRatio;
+            bestIdx = idx;
+          }
+        }
+        if (bestIdx >= 0 && bestIdx !== activeIndexRef.current && bestIdx < reelPosts.length) {
+          setActiveIndex(bestIdx);
+        }
+      },
+      {
+        root,
+        threshold: [0.1, 0.35, 0.6, 0.85],
+      }
+    );
+
+    for (const el of slideElsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [reelPosts.length, activeIndex]);
+
+  // Pause automatically when switching browser tabs / backgrounding, resume cleanly on return
+  useEffect(() => {
+    const onVisibility = () => {
+      const activePost = reelPosts[activeIndexRef.current];
+      const activeVid = activePost ? videoElsRef.current.get(activePost.id) : undefined;
+      if (document.hidden) {
+        for (const el of videoElsRef.current.values()) {
+          if (!el.paused) el.pause();
+        }
+      } else if (activeVid && !pausedRef.current) {
+        void playVideoWithSessionAudio(activeVid, {
+          muted: isMuted,
+          volume,
+          playbackRate,
+        }).then(res => {
+          setElementMutedFallbackId(res.mutedFallback && activePost ? activePost.id : null);
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [reelPosts, isMuted, volume, playbackRate]);
+
+  // Reset manual pause/progress ONLY when scrolling to a different Reel
   useEffect(() => {
     setPaused(false);
     setProgress({ current: 0, duration: 0 });
+    setElementMutedFallbackId(null);
+  }, [activeIndex]);
+
+  // Play active video, pause every other video immediately, and apply session-wide mute/volume/speed
+  useEffect(() => {
     const activePost = reelPosts[activeIndex];
+    let cancelled = false;
     for (const [id, el] of videoElsRef.current.entries()) {
       if (activePost && id === activePost.id) {
         el.muted = isMuted;
         el.volume = Math.max(0, Math.min(1, volume));
         el.playbackRate = playbackRate;
-        el.play().catch(() => {
-          if (!el.muted) {
-            el.muted = true;
-            onUpdateSettings({ videoMutedDefault: true });
-            el.play().catch(() => {});
-          }
-        });
+        if (!pausedRef.current) {
+          void playVideoWithSessionAudio(el, {
+            muted: isMuted,
+            volume,
+            playbackRate,
+          }).then(res => {
+            if (!cancelled) {
+              setElementMutedFallbackId(res.mutedFallback ? activePost.id : null);
+            }
+          });
+        }
       } else {
-        el.pause();
+        if (!el.paused) el.pause();
+        // Reset offscreen clips that have finished or progressed far so re-entering feels crisp
+        if (el.currentTime > 0 && el.duration > 0 && el.currentTime >= el.duration - 0.5) {
+          el.currentTime = 0;
+        }
       }
     }
-  }, [activeIndex, reelPosts, isMuted, volume, playbackRate, onUpdateSettings, resolvedUrls, cachedUrls]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeIndex, reelPosts, isMuted, volume, playbackRate, resolvedUrls, cachedUrls]);
 
   const scrollToIndex = useCallback(
     (nextIdx: number) => {
@@ -403,7 +552,18 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         e.preventDefault();
         scrollToIndex(activeIndex - 1);
       } else if (e.key.toLowerCase() === 'm') {
-        onUpdateSettings({ videoMutedDefault: !isMuted });
+        const nextMuted = toggleSessionMuted();
+        onUpdateSettings({ videoMutedDefault: nextMuted });
+        if (!nextMuted) {
+          setElementMutedFallbackId(null);
+          const post = reelPosts[activeIndex];
+          const el = post ? videoElsRef.current.get(post.id) : undefined;
+          if (el) {
+            el.muted = false;
+            el.volume = Math.max(0.05, volume);
+            el.play().catch(() => {});
+          }
+        }
       } else if (e.key.toLowerCase() === 'p') {
         const post = reelPosts[activeIndex];
         const el = post ? videoElsRef.current.get(post.id) : undefined;
@@ -420,6 +580,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         const el = post ? videoElsRef.current.get(post.id) : undefined;
         if (el) {
           if (el.paused) {
+            el.muted = isMuted;
             el.play().catch(() => {});
             setPaused(false);
           } else {
@@ -431,7 +592,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeIndex, isMuted, onClose, onUpdateSettings, reelPosts, scrollToIndex, showQueue]);
+  }, [activeIndex, isMuted, volume, onClose, onUpdateSettings, reelPosts, scrollToIndex, showQueue, toggleSessionMuted]);
 
   const handleScroll = () => {
     const container = containerRef.current;
@@ -622,9 +783,21 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
             <motion.button
               type="button"
               whileTap={{ scale: 0.88 }}
-              onClick={() => onUpdateSettings({ videoMutedDefault: !isMuted })}
-              aria-label={isMuted ? 'Unmute Reels' : 'Mute Reels'}
-              title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
+              onClick={() => {
+                const nextMuted = toggleSessionMuted();
+                onUpdateSettings({ videoMutedDefault: nextMuted });
+                const el = activePost ? videoElsRef.current.get(activePost.id) : undefined;
+                if (el) {
+                  el.muted = nextMuted;
+                  if (!nextMuted) {
+                    el.volume = Math.max(0.05, volume);
+                    setElementMutedFallbackId(null);
+                    if (el.paused && !paused) el.play().catch(() => {});
+                  }
+                }
+              }}
+              aria-label={isMuted ? 'Unmute all Reels' : 'Mute all Reels'}
+              title={isMuted ? 'Unmute all Reels (M)' : 'Mute all Reels (M)'}
               className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-sm flex items-center justify-center transition-colors"
             >
               <AnimatePresence mode="wait" initial={false}>
@@ -662,6 +835,8 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                     aria-label="Reel volume"
                     onChange={e => {
                       const nextVol = Number(e.target.value);
+                      setSessionVolume(nextVol);
+                      setElementMutedFallbackId(null);
                       onUpdateSettings({
                         videoVolume: nextVol,
                         videoMutedDefault: nextVol === 0,
@@ -676,14 +851,30 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
         </div>
       </div>
 
-      {/* Scroll-Snap Vertical Feed */}
+      {/* Scroll-Snap Vertical Feed (windowed so 10,000+ Reels mount only ~6 DOM slides) */}
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-scroll snap-y snap-mandatory no-scrollbar"
+        className="flex-1 overflow-y-scroll snap-y snap-mandatory overscroll-y-contain touch-pan-y no-scrollbar"
       >
-        {reelPosts.map((post, idx) => {
-          const isNear = Math.abs(idx - activeIndex) <= 1;
+        {(() => {
+          const windowStart = Math.max(0, activeIndex - 2);
+          const windowEnd = Math.min(reelPosts.length, activeIndex + 4);
+          const topSpacerSlides = windowStart;
+          const bottomSpacerSlides = Math.max(0, reelPosts.length - windowEnd);
+          return (
+            <>
+              {topSpacerSlides > 0 && (
+                <div
+                  aria-hidden="true"
+                  style={{ height: `${topSpacerSlides * 100}dvh` }}
+                  className="w-full shrink-0"
+                />
+              )}
+              {reelPosts.slice(windowStart, windowEnd).map((post, offset) => {
+          const idx = windowStart + offset;
+          const isNear = idx >= activeIndex - 1 && idx <= activeIndex + 2;
+          const isVideoReady = readyVideoIds.has(post.id);
           const localSrc = cachedUrls[post.id];
           const remoteUrl =
             resolvedUrls[post.id] ||
@@ -701,37 +892,58 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
           return (
             <section
               key={post.id}
+              data-reel-id={post.id}
+              data-reel-index={idx}
+              ref={el => {
+                if (el) slideElsRef.current.set(post.id, el);
+                else slideElsRef.current.delete(post.id);
+              }}
               className="relative h-[100dvh] w-full snap-start snap-always flex items-center justify-center bg-black overflow-hidden"
             >
               {isNear && videoSrc ? (
-                <video
-                  ref={el => {
-                    if (el) videoElsRef.current.set(post.id, el);
-                    else videoElsRef.current.delete(post.id);
-                  }}
-                  src={videoSrc}
-                  poster={posterSrc}
-                  playsInline
-                  loop={!autoAdvance}
-                  muted={isMuted}
-                  preload={idx === activeIndex ? 'auto' : 'none'}
-                  autoPlay={idx === activeIndex}
-                  onCanPlay={e => {
-                    if (idx === activeIndex && !paused) {
-                      const v = e.currentTarget;
-                      v.muted = isMuted;
-                      v.playbackRate = playbackRate;
-                      if (v.paused) {
-                        v.play().catch(() => {
-                          if (!v.muted) {
-                            v.muted = true;
-                            onUpdateSettings({ videoMutedDefault: true });
-                            v.play().catch(() => {});
-                          }
-                        });
+                <div className="relative h-full w-full flex items-center justify-center bg-black">
+                  {posterSrc && !isVideoReady && (
+                    <img
+                      src={posterSrc}
+                      alt=""
+                      aria-hidden="true"
+                      className="absolute inset-0 h-full w-full object-contain pointer-events-none select-none opacity-95"
+                    />
+                  )}
+                  <video
+                    ref={el => {
+                      if (el) videoElsRef.current.set(post.id, el);
+                      else videoElsRef.current.delete(post.id);
+                    }}
+                    src={videoSrc}
+                    poster={posterSrc}
+                    playsInline
+                    loop={!autoAdvance}
+                    muted={isMuted || elementMutedFallbackId === post.id}
+                    preload={idx === activeIndex || idx === activeIndex + 1 ? 'auto' : 'metadata'}
+                    autoPlay={idx === activeIndex}
+                    onLoadedData={() => {
+                      setReadyVideoIds(prev => {
+                        if (prev.has(post.id)) return prev;
+                        const next = new Set(prev);
+                        next.add(post.id);
+                        return next;
+                      });
+                    }}
+                    onCanPlay={e => {
+                      if (idx === activeIndex && !pausedRef.current) {
+                        const v = e.currentTarget;
+                        if (v.paused) {
+                          void playVideoWithSessionAudio(v, {
+                            muted: isMuted,
+                            volume,
+                            playbackRate,
+                          }).then(res => {
+                            setElementMutedFallbackId(res.mutedFallback ? post.id : null);
+                          });
+                        }
                       }
-                    }
-                  }}
+                    }}
                   onLoadedMetadata={e => {
                     const v = e.currentTarget;
                     if (v.videoWidth === 0 && v.readyState >= 1) {
@@ -890,8 +1102,32 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                       }
                     }, 220);
                   }}
-                  className="h-full w-auto max-w-full object-contain cursor-pointer select-none touch-manipulation"
+                  className={`h-full w-auto max-w-full object-contain cursor-pointer select-none touch-manipulation transition-opacity duration-200 ${
+                    isVideoReady ? 'opacity-100' : 'opacity-0'
+                  }`}
                 />
+                  {idx === activeIndex && elementMutedFallbackId === post.id && !isMuted && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setSessionMuted(false);
+                        setElementMutedFallbackId(null);
+                        onUpdateSettings({ videoMutedDefault: false });
+                        const el = videoElsRef.current.get(post.id);
+                        if (el) {
+                          el.muted = false;
+                          el.volume = Math.max(0.05, volume);
+                          el.play().catch(() => {});
+                        }
+                      }}
+                      className="absolute top-20 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-xs font-semibold flex items-center gap-1.5 hover:bg-black/85 transition-colors z-20"
+                    >
+                      <VolumeX className="w-3.5 h-3.5" />
+                      <span>Tap for sound</span>
+                    </button>
+                  )}
+                </div>
               ) : posterSrc ? (
                 <div className="relative h-full w-full flex items-center justify-center">
                   <img
@@ -1150,7 +1386,17 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
               </div>
             </section>
           );
-        })}
+              })}
+              {bottomSpacerSlides > 0 && (
+                <div
+                  aria-hidden="true"
+                  style={{ height: `${bottomSpacerSlides * 100}dvh` }}
+                  className="w-full shrink-0"
+                />
+              )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Scrubbing Progress Bar with Hover/Drag Thickening & Timestamp Tooltip (#22) */}
@@ -1235,7 +1481,11 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                 </button>
               </div>
               <div className="flex-1 overflow-y-auto divide-y divide-white/8">
-                {reelPosts.slice(0, 60).map((item, qIdx) => {
+                {(() => {
+                  const qStart = Math.max(0, activeIndex - 10);
+                  const qEnd = Math.min(reelPosts.length, qStart + 60);
+                  return reelPosts.slice(qStart, qEnd).map((item, qOffset) => {
+                  const qIdx = qStart + qOffset;
                   const isCurrent = qIdx === activeIndex;
                   return (
                     <button
@@ -1271,7 +1521,8 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
                       </div>
                     </button>
                   );
-                })}
+                });
+                })()}
               </div>
             </motion.aside>
           </React.Fragment>

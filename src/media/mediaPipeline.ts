@@ -158,6 +158,46 @@ function isLikelyHtmlOrJsonBytes(bytes: Uint8Array): boolean {
   return bytes[i] === 0x3c || bytes[i] === 0x7b;
 }
 
+function detectBlobMimeFromMagicBytes(bytes: Uint8Array): string | null {
+  if (bytes.length < 4) return null;
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  // PNG: 89 50 4E 47
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  // GIF: 47 49 46 38
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  // WebM / MKV: 1A 45 DF A3
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'video/webm';
+  // MP4 / MOV / AVIF / HEIC: ....ftyp<brand>
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+    if (brand === 'heic' || brand === 'heix' || brand === 'mif1' || brand === 'hevc') return 'image/heic';
+    if (brand === 'qt  ') return 'video/quicktime';
+    return 'video/mp4';
+  }
+  return null;
+}
+
+function resolveRealMimeType(blob: Blob | null, fallback: string): string {
+  const raw = (blob?.type || '').toLowerCase().split(';')[0].trim();
+  if (raw && raw !== 'application/octet-stream' && raw !== 'binary/octet-stream') {
+    return raw;
+  }
+  return fallback;
+}
+
 async function computeBlobSha256Hex(blob: Blob): Promise<string | null> {
   try {
     if (typeof crypto === 'undefined' || !crypto.subtle?.digest) return null;
@@ -1578,16 +1618,114 @@ export class MediaRetrievalPipeline {
   public async cacheAllReelVideos(options?: { favoritesOnly?: boolean }): Promise<number> {
     const db = await localDb.getDb();
     const bookmarks = await db.getAll('bookmarks');
-    let queued = 0;
-    for (const post of bookmarks) {
+    const now = Date.now();
+    const batch: MediaJob[] = [];
+    for (let i = 0; i < bookmarks.length; i++) {
+      const post = bookmarks[i];
       const isReelOrVid = post.isReel || post.mediaType === 'video';
       if (!isReelOrVid || post.hasVideoCache) continue;
       if (options?.favoritesOnly && !post.isFavorite) continue;
       if (!isSafeHttpUrl(post.postUrl)) continue;
-      this.cacheVideoNow(post);
-      queued += 1;
+      this.forceVideoDownloadSet.add(post.id);
+      this.forceRefreshSet.add(post.id);
+      const candidateUrls = (post.mediaRefs || [])
+        .map(r => r.url)
+        .filter((u): u is string => Boolean(u) && !isCdnUrlExpired(u));
+      if (
+        post.thumbnailUrl &&
+        !isCdnUrlExpired(post.thumbnailUrl) &&
+        !candidateUrls.includes(post.thumbnailUrl)
+      ) {
+        candidateUrls.unshift(post.thumbnailUrl);
+      }
+      batch.push({
+        postId: post.id,
+        shortcode: post.shortcode,
+        postUrl: post.postUrl,
+        candidateUrls,
+        mediaType: post.mediaType,
+        priority: 1,
+        status: 'pending',
+        retryCount: 0,
+        nextRetryAt: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
     }
-    return queued;
+    if (batch.length > 0) {
+      await this.enqueueJobs(batch, true);
+    }
+    return batch.length;
+  }
+
+  /**
+   * Queues posts that are pending, failed (retryable), or missing their local media blob
+   * before running a full backup archive. Leaves unavailable/deleted posts untouched to
+   * preserve account safety.
+   */
+  public async queueMissingPostsForBackup(posts: Post[]): Promise<number> {
+    const existingKeys = await localDb.getMediaBlobKeySet();
+    const now = Date.now();
+    const normalBatch: MediaJob[] = [];
+    const forceBatch: MediaJob[] = [];
+    for (let i = 0; i < posts.length; i++) {
+      const post = posts[i];
+      if (post.mediaStatus === 'not_available' || post.mediaStatus === 'downloading') continue;
+      if (!isSafeHttpUrl(post.postUrl)) continue;
+      const hasAnyLocal =
+        existingKeys.has(post.id) ||
+        existingKeys.has(`${post.id}__poster`) ||
+        existingKeys.has(`${post.id}__thumb`);
+      const needsFetch =
+        post.mediaStatus === 'pending' ||
+        post.mediaStatus === 'failed' ||
+        !hasAnyLocal;
+      if (!needsFetch) continue;
+      const existingJob = this.jobs.get(post.id);
+      if (existingJob?.permanentFailure && post.mediaStatus !== 'cached') continue;
+
+      const candidateUrls = (post.mediaRefs || [])
+        .map(r => r.url)
+        .filter((u): u is string => Boolean(u) && !isCdnUrlExpired(u));
+      if (
+        post.thumbnailUrl &&
+        !isCdnUrlExpired(post.thumbnailUrl) &&
+        !candidateUrls.includes(post.thumbnailUrl)
+      ) {
+        candidateUrls.unshift(post.thumbnailUrl);
+      }
+      const job: MediaJob = {
+        postId: post.id,
+        shortcode: post.shortcode,
+        postUrl: post.postUrl,
+        candidateUrls,
+        mediaType: post.mediaType,
+        priority: 3,
+        status: 'pending',
+        retryCount: 0,
+        nextRetryAt: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!hasAnyLocal && post.mediaStatus === 'cached') {
+        forceBatch.push(job);
+      } else {
+        normalBatch.push(job);
+      }
+    }
+    const total = normalBatch.length + forceBatch.length;
+    if (normalBatch.length > 0) {
+      await this.enqueueJobs(normalBatch, false);
+    }
+    if (forceBatch.length > 0) {
+      await this.enqueueJobs(forceBatch, true);
+    }
+    if (total > 0) {
+      this.isPaused = false;
+      this.emitSnapshot();
+      void this.processLoop();
+    }
+    return total;
   }
 
   /**
@@ -2523,20 +2661,54 @@ export class MediaRetrievalPipeline {
               : undefined;
 
           if (data.success) {
+            const slideImageFallbacks = (slidesUpdate || [])
+              .filter(s => s.type === 'image' && isSafeHttpUrl(s.url) && !isPlaceholderInstagramMediaUrl(s.url))
+              .map(s => s.url);
+            const slideVideoFallbacks = (slidesUpdate || [])
+              .filter(s => s.type === 'video' && isSafeHttpUrl(s.url) && !isPlaceholderInstagramMediaUrl(s.url))
+              .map(s => s.url);
+
             // For videos/Reels: always prefer caching a tiny poster separately when lazyVideoCaching is on
-            if (isVideoPost && !shouldDownloadVideoBinary && (safePosterUrl || (safePrimaryUrl && !isVideoMediaUrl(safePrimaryUrl)))) {
-              const posterCandidate = safePosterUrl || safePrimaryUrl!;
-              const posterProxied = `/api/proxy-image?url=${encodeURIComponent(posterCandidate)}&w=720&q=78`;
-              const res = await this.tryFetchBinaryDetailed(posterProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-              lastBinaryFailureReason = res.failureReason;
-              if (res.blob) {
-                resolvedBlob = res.blob;
-                resolvedMime = res.blob.type || 'image/jpeg';
-                posterBlob = res.blob;
-                posterMime = resolvedMime;
+            if (
+              isVideoPost &&
+              !shouldDownloadVideoBinary &&
+              (safePosterUrl || (safePrimaryUrl && !isVideoMediaUrl(safePrimaryUrl)) || slideImageFallbacks.length > 0)
+            ) {
+              const posterCandidates = Array.from(
+                new Set(
+                  [
+                    safePosterUrl,
+                    safePrimaryUrl && !isVideoMediaUrl(safePrimaryUrl) ? safePrimaryUrl : undefined,
+                    ...slideImageFallbacks,
+                  ].filter((u): u is string => Boolean(u))
+                )
+              );
+              for (const candidate of posterCandidates) {
+                if (signal.aborted) break;
+                const resizedUrl = `/api/proxy-image?url=${encodeURIComponent(candidate)}&w=720&q=78`;
+                let res = await this.tryFetchBinaryDetailed(resizedUrl, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+                // If server-side resize failed for a non-rate-limit/expiry reason, retry raw URL once
+                if (
+                  !res.blob &&
+                  res.failureReason !== 'rate_limited' &&
+                  res.failureReason !== 'cdn_expired' &&
+                  !signal.aborted
+                ) {
+                  const rawUrl = `/api/proxy-image?url=${encodeURIComponent(candidate)}`;
+                  res = await this.tryFetchBinaryDetailed(rawUrl, true, PROXY_MEDIA_TIMEOUT_MS, signal);
+                }
+                lastBinaryFailureReason = res.failureReason;
+                if (res.blob) {
+                  resolvedBlob = res.blob;
+                  resolvedMime = resolveRealMimeType(res.blob, 'image/jpeg');
+                  posterBlob = res.blob;
+                  posterMime = resolvedMime;
+                  break;
+                }
+                if (res.failureReason === 'rate_limited') break;
               }
             } else {
-              const targetUrl = safePrimaryUrl || safePosterUrl;
+              const targetUrl = safePrimaryUrl || safePosterUrl || slideVideoFallbacks[0] || slideImageFallbacks[0];
               const targetIsVideo = Boolean(targetUrl && isVideoMediaUrl(targetUrl));
               const shouldFetchPosterInParallel = Boolean(
                 targetIsVideo &&
@@ -2555,50 +2727,61 @@ export class MediaRetrievalPipeline {
                 lastBinaryFailureReason = vidRes.failureReason;
                 if (vidRes.blob) {
                   resolvedBlob = vidRes.blob;
-                  resolvedMime = vidRes.blob.type || 'video/mp4';
-                  if (pBlob && (pBlob.type || '').startsWith('image/')) {
+                  resolvedMime = resolveRealMimeType(vidRes.blob, 'video/mp4');
+                  if (pBlob && resolveRealMimeType(pBlob, '').startsWith('image/')) {
                     posterBlob = pBlob;
-                    posterMime = pBlob.type || 'image/jpeg';
+                    posterMime = resolveRealMimeType(pBlob, 'image/jpeg');
                   }
-                } else if (pBlob && (pBlob.type || '').startsWith('image/')) {
+                } else if (pBlob && resolveRealMimeType(pBlob, '').startsWith('image/')) {
                   // Gracefully fall back to the already-fetched poster if full video failed
                   resolvedBlob = pBlob;
-                  resolvedMime = pBlob.type || 'image/jpeg';
+                  resolvedMime = resolveRealMimeType(pBlob, 'image/jpeg');
                   posterBlob = pBlob;
                   posterMime = resolvedMime;
                 }
               } else {
-                if (targetUrl) {
-                  const proxied = `/api/proxy-image?url=${encodeURIComponent(targetUrl)}`;
-                  const timeoutMs = targetIsVideo ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
+                const fallbackChain = Array.from(
+                  new Set(
+                    [
+                      targetUrl,
+                      safePosterUrl,
+                      ...slideImageFallbacks,
+                      ...(isVideoPost ? slideVideoFallbacks : []),
+                    ].filter((u): u is string => Boolean(u))
+                  )
+                );
+                for (const candidate of fallbackChain) {
+                  if (signal.aborted) break;
+                  const candIsVideo = isVideoMediaUrl(candidate);
+                  const proxied = candIsVideo
+                    ? `/api/proxy-image?url=${encodeURIComponent(candidate)}`
+                    : `/api/proxy-image?url=${encodeURIComponent(candidate)}`;
+                  const timeoutMs = candIsVideo ? PROXY_VIDEO_TIMEOUT_MS : PROXY_MEDIA_TIMEOUT_MS;
                   const res = await this.tryFetchBinaryDetailed(proxied, true, timeoutMs, signal);
-                  lastBinaryFailureReason = res.failureReason;
+                  if (!lastBinaryFailureReason || res.blob) lastBinaryFailureReason = res.failureReason;
                   if (res.blob) {
                     resolvedBlob = res.blob;
-                    resolvedMime = res.blob.type || (targetIsVideo ? 'video/mp4' : 'image/jpeg');
+                    resolvedMime = resolveRealMimeType(res.blob, candIsVideo ? 'video/mp4' : 'image/jpeg');
+                    // Preserve poster blob when falling back from a video to its cover image
+                    if (isVideoPost && !resolvedMime.startsWith('video/')) {
+                      posterBlob = res.blob;
+                      posterMime = resolvedMime;
+                    }
+                    break;
                   }
-                }
-                // Fallback to poster URL if full video failed
-                if (!resolvedBlob && safePosterUrl && safePosterUrl !== safePrimaryUrl) {
-                  const thumbProxied = `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`;
-                  const res = await this.tryFetchBinaryDetailed(thumbProxied, true, PROXY_MEDIA_TIMEOUT_MS, signal);
-                  if (!lastBinaryFailureReason) lastBinaryFailureReason = res.failureReason;
-                  if (res.blob) {
-                    resolvedBlob = res.blob;
-                    resolvedMime = res.blob.type || 'image/jpeg';
-                  }
+                  if (res.failureReason === 'rate_limited') break;
                 }
                 // If we downloaded a full MP4 video, also grab its lightweight poster blob for smooth grids!
                 if (resolvedBlob && resolvedMime.startsWith('video/') && safePosterUrl && !isDataSaverEnabled()) {
                   const pRes = await this.tryFetchBinary(
-                    `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}`,
+                    `/api/proxy-image?url=${encodeURIComponent(safePosterUrl)}&w=720&q=78`,
                     false,
                     PROXY_MEDIA_TIMEOUT_MS,
                     signal
                   );
-                  if (pRes && (pRes.type || '').startsWith('image/')) {
+                  if (pRes && resolveRealMimeType(pRes, '').startsWith('image/')) {
                     posterBlob = pRes;
-                    posterMime = pRes.type || 'image/jpeg';
+                    posterMime = resolveRealMimeType(pRes, 'image/jpeg');
                   }
                 }
               }
@@ -3198,7 +3381,7 @@ export class MediaRetrievalPipeline {
             continue;
           }
 
-          const mime = blob.type || (slide.type === 'video' ? 'video/mp4' : 'image/jpeg');
+          const mime = resolveRealMimeType(blob, slide.type === 'video' ? 'video/mp4' : 'image/jpeg');
           const isVideo = mime.startsWith('video/') || slide.type === 'video';
           if (!isVideo && (!slide.width || !slide.height)) {
             const dims = await extractBlobDimensions(blob, mime);
@@ -3248,61 +3431,81 @@ export class MediaRetrievalPipeline {
     signal?: AbortSignal,
     maxBytes?: number
   ): Promise<BinaryFetchResult> {
-    try {
-      const res = await fetchWithTimeout(url, { signal }, timeoutMs);
-      if (!res.ok) {
-        if (res.status === 429) {
-          const retryAfterHeader = res.headers?.get?.('retry-after');
-          const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : undefined;
-          this.triggerRateLimitCooldown(retryAfterMs, true);
-          if (throwOnTransient) throw new TransientMediaError('HTTP 429', 'rate_limited');
-          return { blob: null, status: 429, failureReason: 'rate_limited' };
-        }
-        if (res.status === 403 || res.status === 410) {
-          return { blob: null, status: res.status, failureReason: 'cdn_expired' };
-        }
-        if (res.status >= 500) {
-          if (throwOnTransient) throw new TransientMediaError(`HTTP ${res.status}`, 'network');
-          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
-        }
-        return { blob: null, status: res.status, failureReason: 'proxy_failed' };
-      }
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.startsWith('image/') && !ct.startsWith('video/') && !ct.includes('octet-stream')) {
-        return { blob: null, status: res.status, failureReason: 'bad_content_type' };
-      }
-      if (maxBytes && maxBytes > 0) {
-        const clHeader = res.headers.get('content-length');
-        const cl = clHeader ? Number(clHeader) : 0;
-        if (Number.isFinite(cl) && cl > maxBytes) {
-          try { await res.body?.cancel(); } catch {}
-          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
-        }
-      }
-      const blob = await res.blob();
-      if (blob.size < 64) {
-        return { blob: null, status: res.status, failureReason: 'bad_content_type' };
-      }
-      if (maxBytes && maxBytes > 0 && blob.size > maxBytes) {
-        return { blob: null, status: res.status, failureReason: 'proxy_failed' };
-      }
-      // Reject disguised HTML/XML/JSON error pages returned with image/* headers
+    const maxAttempts = 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        const headBytes = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-        if (isLikelyHtmlOrJsonBytes(headBytes)) {
+        const res = await fetchWithTimeout(url, { signal }, timeoutMs);
+        if (!res.ok) {
+          if (res.status === 429) {
+            const retryAfterHeader = res.headers?.get?.('retry-after');
+            const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : undefined;
+            this.triggerRateLimitCooldown(retryAfterMs, true);
+            if (throwOnTransient) throw new TransientMediaError('HTTP 429', 'rate_limited');
+            return { blob: null, status: 429, failureReason: 'rate_limited' };
+          }
+          if (res.status === 403 || res.status === 410) {
+            return { blob: null, status: res.status, failureReason: 'cdn_expired' };
+          }
+          if (res.status >= 500) {
+            if (attempt + 1 < maxAttempts && !signal?.aborted) {
+              await new Promise(resolve => setTimeout(resolve, 350 + Math.floor(Math.random() * 250)));
+              continue;
+            }
+            if (throwOnTransient) throw new TransientMediaError(`HTTP ${res.status}`, 'network');
+            return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+          }
+          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+        }
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('image/') && !ct.startsWith('video/') && !ct.includes('octet-stream')) {
           return { blob: null, status: res.status, failureReason: 'bad_content_type' };
         }
-      } catch {
-        // Ignore slice read failures on polyfilled blobs
+        if (maxBytes && maxBytes > 0) {
+          const clHeader = res.headers.get('content-length');
+          const cl = clHeader ? Number(clHeader) : 0;
+          if (Number.isFinite(cl) && cl > maxBytes) {
+            try { await res.body?.cancel(); } catch {}
+            return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+          }
+        }
+        const rawBlob = await res.blob();
+        if (rawBlob.size < 64) {
+          return { blob: null, status: res.status, failureReason: 'bad_content_type' };
+        }
+        if (maxBytes && maxBytes > 0 && rawBlob.size > maxBytes) {
+          return { blob: null, status: res.status, failureReason: 'proxy_failed' };
+        }
+        // Reject disguised HTML/XML/JSON error pages and infer real MIME for octet-stream payloads
+        let blob = rawBlob;
+        try {
+          const headBytes = new Uint8Array(await rawBlob.slice(0, 16).arrayBuffer());
+          if (isLikelyHtmlOrJsonBytes(headBytes)) {
+            return { blob: null, status: res.status, failureReason: 'bad_content_type' };
+          }
+          const currentType = (rawBlob.type || '').toLowerCase();
+          if (!currentType || currentType.includes('octet-stream')) {
+            const detected = detectBlobMimeFromMagicBytes(headBytes);
+            if (detected) {
+              blob = rawBlob.slice(0, rawBlob.size, detected);
+            }
+          }
+        } catch {
+          // Ignore slice read failures on polyfilled blobs
+        }
+        return { blob, status: res.status };
+      } catch (err: any) {
+        if (throwOnTransient && err instanceof TransientMediaError) throw err;
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          return { blob: null, failureReason: 'timeout' };
+        }
+        if (attempt + 1 < maxAttempts && !signal?.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 350 + Math.floor(Math.random() * 250)));
+          continue;
+        }
+        return { blob: null, failureReason: 'proxy_failed' };
       }
-      return { blob, status: res.status };
-    } catch (err: any) {
-      if (throwOnTransient && err instanceof TransientMediaError) throw err;
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-        return { blob: null, failureReason: 'timeout' };
-      }
-      return { blob: null, failureReason: 'proxy_failed' };
     }
+    return { blob: null, failureReason: 'proxy_failed' };
   }
 
   private async tryFetchBinary(

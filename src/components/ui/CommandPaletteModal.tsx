@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useMemo } from 'react';
+import { Command } from 'cmdk';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Collection, ViewMode } from '../../types';
-import { backdropVariants, dialogDesktopVariants, SPRING_SNAPPY } from '../../utils/motion';
+import { backdropVariants, dialogDesktopVariants } from '../../utils/motion';
 import {
   Search,
   Folder,
@@ -47,6 +48,10 @@ interface CommandPaletteModalProps {
   onOpenShortcuts: () => void;
 }
 
+/**
+ * Powered by cmdk for fast fuzzy search, accessible keyboard navigation,
+ * and smooth spring modal transitions.
+ */
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   open,
   onClose,
@@ -64,23 +69,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onToggleTheme,
   onOpenShortcuts,
 }) => {
-  const [query, setQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const groups = useMemo<{ name: string; items: CommandItem[] }[]>(() => {
+    const recentItems: CommandItem[] = onSelectRecentPost
+      ? recentPosts.slice(0, 6).map(rp => ({
+          id: `recent-${rp.id}`,
+          group: 'Recent posts',
+          label: rp.label,
+          hint: rp.hint,
+          icon: <Clock className="w-4 h-4" />,
+          onSelect: () => onSelectRecentPost(rp.id),
+        }))
+      : [];
 
-  useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActiveIndex(0);
-    const prevFocus = document.activeElement as HTMLElement | null;
-    const t = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => {
-      window.clearTimeout(t);
-      prevFocus?.focus?.();
-    };
-  }, [open]);
-
-  const allItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
       {
         id: 'act-add',
@@ -100,11 +100,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       {
         id: 'act-shortcuts',
         group: 'Actions',
-        label: 'Keyboard shortcuts cheat sheet',
+        label: 'Keyboard shortcuts',
         hint: '?',
         icon: <Keyboard className="w-4 h-4" />,
         onSelect: onOpenShortcuts,
       },
+    ];
+
+    const navigate: CommandItem[] = [
       {
         id: 'nav-library',
         group: 'Navigate',
@@ -136,7 +139,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       {
         id: 'nav-insights',
         group: 'Navigate',
-        label: 'Library insights & charts',
+        label: 'Insights',
         icon: <BarChart3 className="w-4 h-4" />,
         onSelect: () => onSelectView('insights'),
       },
@@ -189,18 +192,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       onSelect: () => onSelectTag(t.name),
     }));
 
-    const recentItems: CommandItem[] = onSelectRecentPost
-      ? recentPosts.slice(0, 6).map(rp => ({
-          id: `recent-${rp.id}`,
-          group: 'Recent posts',
-          label: rp.label,
-          hint: rp.hint,
-          icon: <Clock className="w-4 h-4" />,
-          onSelect: () => onSelectRecentPost(rp.id),
-        }))
-      : [];
-
-    return [...recentItems, ...actions, ...colItems, ...creatorItems, ...tagItems];
+    return [
+      { name: 'Recent posts', items: recentItems },
+      { name: 'Actions', items: actions },
+      { name: 'Navigate', items: navigate },
+      { name: 'Collections', items: colItems },
+      { name: 'Creators', items: creatorItems },
+      { name: 'Tags', items: tagItems },
+    ].filter(g => g.items.length > 0);
   }, [
     recentPosts,
     onSelectRecentPost,
@@ -216,46 +215,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onSelectCreator,
     onSelectTag,
   ]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return allItems.slice(0, 16);
-    return allItems
-      .filter(item => item.label.toLowerCase().includes(q) || item.group.toLowerCase().includes(q))
-      .slice(0, 24);
-  }, [allItems, query]);
-
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
-
-  useEffect(() => {
-    if (!open) return;
-    const item = filtered[activeIndex];
-    if (!item) return;
-    document
-      .getElementById(`cmd-opt-${item.id}`)
-      ?.scrollIntoView({ block: 'nearest' });
-  }, [open, activeIndex, filtered]);
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setActiveIndex(i => (i + 1) % Math.max(1, filtered.length));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setActiveIndex(i => (i - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length));
-    } else if (e.key === 'Enter' && filtered[activeIndex]) {
-      e.preventDefault();
-      filtered[activeIndex].onSelect();
-      onClose();
-    }
-  };
 
   return (
     <AnimatePresence>
@@ -278,119 +237,95 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             initial="hidden"
             animate="visible"
             exit="exit"
-            className="w-full max-w-lg rounded-[22px] overflow-hidden will-change-transform"
+            className="w-full max-w-lg rounded-[20px] overflow-hidden will-change-transform"
             style={{
               backgroundColor: 'var(--ios-surface-solid)',
               border: '1px solid var(--ios-separator)',
               boxShadow: 'var(--ios-shadow-sheet)',
             }}
             onClick={e => e.stopPropagation()}
-            onKeyDown={handleKeyDown}
           >
-        <div
-          className="flex items-center gap-2.5 px-4 py-3 border-b"
-          style={{ borderColor: 'var(--ios-separator)' }}
-        >
-          <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-tertiary-label)' }} />
-          <input
-            ref={inputRef}
-            type="text"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="command-palette-list"
-            aria-autocomplete="list"
-            aria-activedescendant={
-              filtered[activeIndex] ? `cmd-opt-${filtered[activeIndex].id}` : undefined
-            }
-            aria-label="Search commands, collections, creators, and tags"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            placeholder="Jump to collections, @creators, #tags, or actions…"
-            className="flex-1 bg-transparent text-sm focus:outline-none"
-            style={{ color: 'var(--ios-label)' }}
-          />
-          <button
-            type="button"
-            onClick={onClose}
-            className="sm:hidden text-xs font-semibold px-2 py-1.5 min-h-[36px] shrink-0"
-            style={{ color: 'var(--ios-blue)' }}
-          >
-            Cancel
-          </button>
-          <kbd
-            className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono"
-            style={{ backgroundColor: 'var(--ios-fill)', color: 'var(--ios-tertiary-label)' }}
-          >
-            ESC
-          </kbd>
-        </div>
+            <Command
+              label="Command menu"
+              loop
+              onKeyDown={e => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  onClose();
+                }
+              }}
+            >
+              <div
+                className="flex items-center gap-2.5 px-4 py-3 border-b"
+                style={{ borderColor: 'var(--ios-separator)' }}
+              >
+                <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-tertiary-label)' }} />
+                <Command.Input
+                  autoFocus
+                  placeholder="Jump to collections, @creators, #tags, or actions…"
+                  className="flex-1 bg-transparent text-sm focus:outline-none placeholder:text-[var(--ios-tertiary-label)]"
+                  style={{ color: 'var(--ios-label)' }}
+                />
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="sm:hidden text-xs font-semibold px-2 py-1.5 min-h-[36px] shrink-0"
+                  style={{ color: 'var(--ios-blue)' }}
+                >
+                  Cancel
+                </button>
+                <kbd
+                  className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono"
+                  style={{ backgroundColor: 'var(--ios-fill)', color: 'var(--ios-tertiary-label)' }}
+                >
+                  ESC
+                </kbd>
+              </div>
 
-        <div
-          id="command-palette-list"
-          role="listbox"
-          aria-label="Command palette results"
-          className="max-h-[60dvh] sm:max-h-[52vh] overflow-y-auto py-1.5"
-        >
-          {filtered.length === 0 ? (
-            <div className="py-10 text-center text-xs" style={{ color: 'var(--ios-tertiary-label)' }}>
-              No matching commands or items.
-            </div>
-          ) : (
-            filtered.map((item, idx) => {
-              const active = idx === activeIndex;
-              const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
-              return (
-                <React.Fragment key={item.id}>
-                  {item.group !== prevGroup && (
-                    <div
-                      role="presentation"
-                      className="px-4 pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
-                      style={{ color: 'var(--ios-tertiary-label)' }}
-                    >
-                      {item.group}
-                    </div>
-                  )}
-                  <button
-                    id={`cmd-opt-${item.id}`}
-                    type="button"
-                    role="option"
-                    aria-selected={active}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    onClick={() => {
-                      item.onSelect();
-                      onClose();
-                    }}
-                    className="relative w-full px-4 py-2 min-h-[40px] flex items-center justify-between gap-3 text-left text-[13px] transition-colors duration-150 active:scale-[0.99]"
-                    style={{
-                      color: active ? 'var(--ios-blue)' : 'var(--ios-label)',
-                    }}
+              <Command.List className="max-h-[60dvh] sm:max-h-[52vh] overflow-y-auto py-1.5 px-1.5">
+                <Command.Empty
+                  className="py-10 text-center text-xs"
+                  style={{ color: 'var(--ios-tertiary-label)' }}
+                >
+                  No matching commands or items.
+                </Command.Empty>
+
+                {groups.map(group => (
+                  <Command.Group
+                    key={group.name}
+                    heading={group.name}
+                    className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2.5 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-[var(--ios-tertiary-label)]"
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="cmd-active-row"
-                        transition={SPRING_SNAPPY}
-                        className="absolute inset-x-1.5 inset-y-0.5 rounded-[10px] pointer-events-none"
-                        style={{ backgroundColor: 'var(--ios-blue-tint)' }}
-                      />
-                    )}
-                    <span className={`relative z-10 flex items-center gap-2.5 min-w-0 transition-transform duration-150 ${active ? 'translate-x-0.5' : ''}`}>
-                      <span className="shrink-0 opacity-75">{item.icon}</span>
-                      <span className="truncate font-medium">{item.label}</span>
-                    </span>
-                    {item.hint && (
-                      <span
-                        className="relative z-10 text-[11px] font-mono tabular-nums shrink-0"
-                        style={{ color: 'var(--ios-tertiary-label)' }}
+                    {group.items.map(item => (
+                      <Command.Item
+                        key={item.id}
+                        value={`${item.group} ${item.label}`}
+                        onSelect={() => {
+                          item.onSelect();
+                          onClose();
+                        }}
+                        className="group w-full px-3 py-2 min-h-[40px] rounded-[10px] flex items-center justify-between gap-3 text-left text-[13px] cursor-pointer transition-colors select-none text-[var(--ios-label)] data-[selected=true]:bg-[var(--ios-blue-tint)] data-[selected=true]:text-[var(--ios-blue)]"
                       >
-                        {item.hint}
-                      </span>
-                    )}
-                  </button>
-                </React.Fragment>
-              );
-            })
-          )}
-        </div>
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <span className="shrink-0 opacity-75 group-data-[selected=true]:opacity-100">
+                            {item.icon}
+                          </span>
+                          <span className="truncate font-medium">{item.label}</span>
+                        </span>
+                        {item.hint && (
+                          <span
+                            className="text-[11px] font-mono tabular-nums shrink-0"
+                            style={{ color: 'var(--ios-tertiary-label)' }}
+                          >
+                            {item.hint}
+                          </span>
+                        )}
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
+                ))}
+              </Command.List>
+            </Command>
           </motion.div>
         </motion.div>
       )}

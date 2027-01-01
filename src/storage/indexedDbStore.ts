@@ -1,5 +1,5 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
-import { gzipSync, gunzipSync, strToU8, strFromU8 } from 'fflate';
+import { gzip, gunzipSync, strToU8, strFromU8 } from 'fflate';
 import {
   AutoTagRule,
   Collection,
@@ -46,6 +46,7 @@ export const DEFAULT_STORAGE_SETTINGS: StorageSettings = {
   hoverVideoPreview: true,
   backgroundFetchEnabled: true,
   keepAwakeWhileFetching: false,
+  autoOrganizeByTags: true,
 };
 
 interface StoredMediaRow {
@@ -575,6 +576,62 @@ export class LocalDatabaseStore {
   public async getMediaMeta(postId: string): Promise<MediaMetaRecord | null> {
     const index = await this.ensureMediaMetaIndex();
     return index.get(postId) ?? null;
+  }
+
+  /**
+   * Lists lightweight metadata for all cached media blobs (never deserializes binary bytes).
+   * Optionally filters to a subset of postIds and/or excludes creator avatars.
+   */
+  public async listMediaBlobsMeta(options?: {
+    postIds?: Set<string>;
+    includeAvatars?: boolean;
+  }): Promise<
+    Array<{
+      key: string;
+      mimeType: string;
+      mediaKind: 'image' | 'video';
+      byteSize: number;
+      lastAccessedAt: number;
+      createdAt: number;
+      pinned: boolean;
+    }>
+  > {
+    const db = await this.getDb();
+    const out: Array<{
+      key: string;
+      mimeType: string;
+      mediaKind: 'image' | 'video';
+      byteSize: number;
+      lastAccessedAt: number;
+      createdAt: number;
+      pinned: boolean;
+    }> = [];
+    let cursor = await db.transaction('media_blobs', 'readonly').store.openCursor();
+    while (cursor) {
+      const r = cursor.value;
+      const isAvatar = r.postId.startsWith('avatar__');
+      const include = isAvatar
+        ? options?.includeAvatars !== false
+        : !options?.postIds || options.postIds.has(r.postId.split('__')[0]);
+      if (include && r.byteSize > 0) {
+        out.push({
+          key: r.postId,
+          mimeType: r.mimeType || (r.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg'),
+          mediaKind: r.mediaKind,
+          byteSize: r.byteSize,
+          lastAccessedAt: r.lastAccessedAt || r.createdAt || Date.now(),
+          createdAt: r.createdAt || r.lastAccessedAt || Date.now(),
+          pinned: Boolean(r.pinned),
+        });
+      }
+      cursor = await cursor.continue();
+    }
+    return out;
+  }
+
+  public async getMediaBlobKeySet(): Promise<Set<string>> {
+    const index = await this.ensureMediaMetaIndex();
+    return new Set(index.keys());
   }
 
   public async getMediaBlob(postId: string): Promise<StoredMediaEntry | null> {
@@ -1175,7 +1232,13 @@ export class LocalDatabaseStore {
     postCount: number
   ): Promise<void> {
     const db = await this.getDb();
-    const compressed = gzipSync(strToU8(jsonPayload), { level: 5 });
+    const rawBytes = strToU8(jsonPayload);
+    const compressed = await new Promise<Uint8Array>((resolve, reject) => {
+      gzip(rawBytes, { level: 5 }, (err, data) => {
+        if (err) reject(err);
+        else resolve(data);
+      });
+    });
     await db.put('app_settings', {
       key: 'safety_snapshot_v1',
       value: {

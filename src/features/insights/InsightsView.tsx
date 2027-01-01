@@ -16,20 +16,24 @@ import {
 } from 'recharts';
 import { Collection, Post, StorageSettings, StorageStats } from '../../types';
 import { localDb } from '../../storage/indexedDbStore';
-import { formatBytes } from '../../utils/instagram';
+import { formatBytes, getPostDisplayUrl } from '../../utils/instagram';
 import { EASE_SMOOTH } from '../../utils/motion';
 import { AnimatedNumber } from '../../components/ui/AnimatedNumber';
+import { InstagramImage } from '../../components/ui/InstagramImage';
 import { IosSegmentedControl } from '../../components/ios/IosSegmentedControl';
 import {
   ArrowUpRight,
   BarChart3,
+  Calendar,
   Download,
+  EyeOff,
   Folder,
   Hash,
   Plus,
   TrendingDown,
   TrendingUp,
   UploadCloud,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -37,6 +41,7 @@ import {
   MediaFilter,
   TimeRange,
   buildActivityHeatmapAndHabits,
+  buildWeeklyDigest,
   computeDeltaPct,
   exportInsightsReportCsv,
   formatBucketKey,
@@ -44,6 +49,7 @@ import {
   getPostTimestampMs,
   getRangeDurationMs,
   getRangeLabel,
+  getUnopenedPosts,
 } from './insightsMetrics';
 
 type CreatorChartMode = 'trend' | 'ranking' | 'mix';
@@ -63,6 +69,8 @@ interface InsightsViewProps {
   onOpenStorage: () => void;
   onQuickAddUrl: () => void;
   onOpenImport: () => void;
+  onSelectPost?: (post: Post) => void;
+  onOpenAutoRules?: () => void;
   onExportFeedback?: (message: string) => void;
   onDrillDownLabel?: (label: string) => void;
 }
@@ -164,6 +172,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   onOpenStorage,
   onQuickAddUrl,
   onOpenImport,
+  onSelectPost,
+  onOpenAutoRules,
   onExportFeedback,
   onDrillDownLabel,
 }) => {
@@ -199,6 +209,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
   const mediaColor = (key: Exclude<MediaFilter, 'all'>) =>
     theme === 'dark' ? MEDIA_META[key].dark : MEDIA_META[key].light;
+
+  const weeklyDigest = useMemo(() => buildWeeklyDigest(posts), [posts]);
+  const unopenedPosts = useMemo(() => getUnopenedPosts(posts, 6), [posts]);
 
   // Posts filtered only by time range (used for Media Type donut so users can toggle slices cleanly)
   const { timePosts, prevTimePosts } = useMemo(() => {
@@ -702,6 +715,214 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
           'No posts match the current filters.'
         )}
       </p>
+
+      {/* Weekly Digest & Never-Opened Reminders */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 sm:gap-4">
+        <section
+          aria-label="Weekly digest"
+          className="ios-card rounded-[20px] p-4 sm:p-5 space-y-3.5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+                style={{ backgroundColor: 'var(--ios-blue-tint)', color: 'var(--ios-blue)' }}
+              >
+                <Calendar className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-bold" style={{ color: 'var(--ios-label)' }}>
+                  Weekly Digest
+                </h3>
+                <p className="text-[11.5px]" style={{ color: 'var(--ios-secondary-label)' }}>
+                  Last 7 days vs the week before
+                </p>
+              </div>
+            </div>
+            {weeklyDigest.deltaPct !== null && (
+              <span
+                className="text-[11.5px] font-mono tabular-nums font-semibold shrink-0"
+                style={{
+                  color:
+                    weeklyDigest.deltaPct > 0
+                      ? 'var(--ios-green)'
+                      : weeklyDigest.deltaPct < 0
+                      ? 'var(--ios-red)'
+                      : 'var(--ios-secondary-label)',
+                }}
+              >
+                {weeklyDigest.deltaPct > 0 ? '+' : ''}
+                {weeklyDigest.deltaPct}%
+              </span>
+            )}
+          </div>
+
+          <div
+            className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-3 border-t"
+            style={{ borderColor: 'var(--ios-separator)' }}
+          >
+            <div>
+              <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                Saved this week
+              </div>
+              <div className="text-[20px] font-bold font-mono tabular-nums" style={{ color: 'var(--ios-label)' }}>
+                <AnimatedNumber value={weeklyDigest.savedThisWeek} />
+              </div>
+              <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                {weeklyDigest.savedLastWeek} prev week
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                Top creator
+              </div>
+              {weeklyDigest.topCreator ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectCreator(weeklyDigest.topCreator!.username)}
+                  className="text-left group min-w-0 max-w-full"
+                >
+                  <div
+                    className="text-[14px] font-semibold truncate group-hover:underline"
+                    style={{ color: 'var(--ios-blue)' }}
+                  >
+                    @{weeklyDigest.topCreator.username}
+                  </div>
+                  <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                    {weeklyDigest.topCreator.count} saved
+                  </div>
+                </button>
+              ) : (
+                <div className="text-[13px] font-medium mt-0.5" style={{ color: 'var(--ios-secondary-label)' }}>
+                  —
+                </div>
+              )}
+            </div>
+
+            <div className="col-span-2 sm:col-span-1">
+              <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>
+                Top tag
+              </div>
+              {weeklyDigest.topTag ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectTag(weeklyDigest.topTag!.tag)}
+                  className="text-left group min-w-0 max-w-full"
+                >
+                  <div
+                    className="text-[14px] font-semibold truncate group-hover:underline"
+                    style={{ color: 'var(--ios-blue)' }}
+                  >
+                    #{weeklyDigest.topTag.tag}
+                  </div>
+                  <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--ios-tertiary-label)' }}>
+                    {weeklyDigest.topTag.count} posts
+                  </div>
+                </button>
+              ) : (
+                <div className="text-[13px] font-medium mt-0.5" style={{ color: 'var(--ios-secondary-label)' }}>
+                  —
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t text-[11.5px]"
+            style={{ borderColor: 'var(--ios-separator)', color: 'var(--ios-secondary-label)' }}
+          >
+            <span className="tabular-nums">
+              {weeklyDigest.offlineReadyPct}% offline-ready · {weeklyDigest.untaggedCount.toLocaleString()} untagged
+            </span>
+            {onOpenAutoRules && weeklyDigest.untaggedCount > 0 && (
+              <button
+                type="button"
+                onClick={onOpenAutoRules}
+                className="inline-flex items-center gap-1 font-semibold hover:opacity-75"
+                style={{ color: 'var(--ios-blue)' }}
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                <span>Auto-tag offline</span>
+              </button>
+            )}
+          </div>
+        </section>
+
+        <section
+          aria-label="Saved but never opened"
+          className="ios-card rounded-[20px] p-4 sm:p-5 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+                style={{ backgroundColor: 'var(--ios-fill)', color: 'var(--ios-orange)' }}
+              >
+                <EyeOff className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-bold" style={{ color: 'var(--ios-label)' }}>
+                  Saved but never opened
+                </h3>
+                <p className="text-[11.5px] tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
+                  {weeklyDigest.unopenedCount.toLocaleString()}{' '}
+                  {weeklyDigest.unopenedCount === 1 ? 'post waiting' : 'posts waiting'} to be rediscovered
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenOffline}
+              className="text-[11.5px] font-semibold hover:opacity-75 shrink-0 inline-flex items-center gap-0.5"
+              style={{ color: 'var(--ios-blue)' }}
+            >
+              <span>Browse</span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {unopenedPosts.length === 0 ? (
+            <div
+              className="py-6 text-center text-[12.5px]"
+              style={{ color: 'var(--ios-tertiary-label)' }}
+            >
+              Nice! You&apos;ve opened every saved post at least once.
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-3 gap-2">
+              {unopenedPosts.map(post => (
+                <button
+                  key={post.id}
+                  type="button"
+                  onClick={() => (onSelectPost ? onSelectPost(post) : onOpenLibrary())}
+                  className="group text-left rounded-[10px] overflow-hidden border hover:opacity-90 transition-opacity"
+                  style={{
+                    borderColor: 'var(--ios-separator)',
+                    backgroundColor: 'var(--ios-fill-secondary)',
+                  }}
+                  title={post.caption || `@${post.creatorUsername || 'instagram'}`}
+                >
+                  <div className="aspect-square w-full overflow-hidden">
+                    <InstagramImage
+                      postId={post.id}
+                      src={getPostDisplayUrl(post)}
+                      shortcode={post.shortcode}
+                      mediaStatus={post.mediaStatus}
+                      alt={post.caption || `@${post.creatorUsername || 'instagram'}`}
+                      preferThumb
+                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                    />
+                  </div>
+                  <div className="px-1.5 py-1 text-[10px] font-medium truncate" style={{ color: 'var(--ios-secondary-label)' }}>
+                    {post.creatorUsername ? `@${post.creatorUsername}` : 'Saved post'}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
 
       {/* KPI Strip with Sparkline, Deltas, and Progress Hairlines */}
       <section

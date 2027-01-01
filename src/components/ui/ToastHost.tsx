@@ -1,7 +1,6 @@
-import React, { useEffect } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Undo2, X, CheckCircle2, AlertCircle, Info } from 'lucide-react';
-import { SPRING_BOUNCE, SPRING_SNAPPY } from '../../utils/motion';
+import React, { useEffect, useRef } from 'react';
+import { Toaster, toast as sonnerToast } from 'sonner';
+import { Undo2, CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
 
 export interface ToastMessage {
   id: string;
@@ -17,126 +16,107 @@ interface ToastHostProps {
   onDismiss: (id: string) => void;
 }
 
+/**
+ * Powered by Sonner for buttery stacking toast physics, swipe-to-dismiss,
+ * and clean Undo actions while preserving the existing pushToast API.
+ */
 export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
-  return (
-    <div
-      role="status"
-      aria-live="polite"
-      aria-atomic="false"
-      className="fixed left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-24px)] max-w-md flex flex-col gap-2 pointer-events-none bottom-[calc(94px+env(safe-area-inset-bottom,0px))] lg:bottom-6"
-    >
-      <AnimatePresence mode="popLayout" initial={false}>
-        {toasts.map(toast => (
-          <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
-        ))}
-      </AnimatePresence>
-    </div>
-  );
-};
-
-const ToastItem = React.forwardRef<
-  HTMLDivElement,
-  {
-    toast: ToastMessage;
-    onDismiss: (id: string) => void;
-  }
->(({ toast, onDismiss }, ref) => {
-  const duration = toast.durationMs ?? (toast.onUndo ? 5500 : 3200);
+  const activeIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    const timer = window.setTimeout(() => onDismiss(toast.id), duration);
-    return () => window.clearTimeout(timer);
-  }, [toast.id, duration, onDismiss]);
+    const nextIds = new Set(toasts.map(t => t.id));
 
-  const accentColor =
-    toast.tone === 'success'
-      ? 'var(--ios-green)'
-      : toast.tone === 'error'
-      ? 'var(--ios-red)'
-      : toast.tone === 'warning'
-      ? 'var(--ios-orange)'
-      : 'var(--ios-blue)';
+    // Dismiss any toasts removed from React state
+    for (const oldId of activeIdsRef.current) {
+      if (!nextIds.has(oldId)) {
+        sonnerToast.dismiss(oldId);
+      }
+    }
 
-  const icon =
-    toast.tone === 'success' ? (
-      <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-green)' }} />
-    ) : toast.tone === 'warning' || toast.tone === 'error' ? (
-      <AlertCircle
-        className="w-4 h-4 shrink-0"
-        style={{ color: toast.tone === 'error' ? 'var(--ios-red)' : 'var(--ios-orange)' }}
-      />
-    ) : (
-      <Info className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-blue)' }} />
-    );
+    // Show newly added toasts through Sonner
+    for (const t of toasts) {
+      if (activeIdsRef.current.has(t.id)) continue;
+      const duration = t.durationMs ?? (t.onUndo ? 5500 : 3400);
+      const icon =
+        t.tone === 'success' ? (
+          <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-green)' }} />
+        ) : t.tone === 'warning' || t.tone === 'error' ? (
+          <AlertCircle
+            className="w-4 h-4 shrink-0"
+            style={{ color: t.tone === 'error' ? 'var(--ios-red)' : 'var(--ios-orange)' }}
+          />
+        ) : (
+          <Info className="w-4 h-4 shrink-0" style={{ color: 'var(--ios-blue)' }} />
+        );
+
+      sonnerToast.custom(
+        () => (
+          <div
+            className="ios-glass w-full max-w-[420px] rounded-[16px] px-3.5 py-2.5 flex items-center justify-between gap-3 text-[12.5px] pointer-events-auto"
+            style={{
+              boxShadow: 'var(--ios-shadow-sheet)',
+              border: '1px solid var(--ios-separator)',
+              color: 'var(--ios-label)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {icon}
+              <span className="font-medium leading-snug truncate">{t.message}</span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {t.onUndo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    t.onUndo?.();
+                    sonnerToast.dismiss(t.id);
+                    onDismiss(t.id);
+                  }}
+                  className="ios-btn-tinted px-2.5 py-1 min-h-[28px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Undo2 className="w-3 h-3" />
+                  <span>{t.undoLabel || 'Undo'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  sonnerToast.dismiss(t.id);
+                  onDismiss(t.id);
+                }}
+                aria-label="Dismiss notification"
+                className="w-7 h-7 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
+                style={{ color: 'var(--ios-tertiary-label)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ),
+        {
+          id: t.id,
+          duration,
+          onDismiss: () => onDismiss(t.id),
+          onAutoClose: () => onDismiss(t.id),
+        }
+      );
+    }
+
+    activeIdsRef.current = nextIds;
+  }, [toasts, onDismiss]);
 
   return (
-    <motion.div
-      ref={ref}
-      layout
-      drag="x"
-      dragConstraints={{ left: 0, right: 0 }}
-      dragElastic={0.6}
-      onDragEnd={(_, info) => {
-        if (Math.abs(info.offset.x) > 84 || Math.abs(info.velocity.x) > 420) {
-          onDismiss(toast.id);
-        }
+    <Toaster
+      position="bottom-center"
+      visibleToasts={4}
+      gap={8}
+      offset={88}
+      mobileOffset={{ bottom: 92, left: 12, right: 12 }}
+      swipeDirections={['left', 'right', 'bottom']}
+      toastOptions={{
+        unstyled: true,
+        className: 'w-full flex justify-center',
       }}
-      initial={{ opacity: 0, y: 24, scale: 0.92 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: 12, scale: 0.94, transition: { duration: 0.16, ease: [0.32, 0, 0.67, 0] } }}
-      transition={SPRING_SNAPPY}
-      className="pointer-events-auto relative overflow-hidden ios-glass rounded-[18px] px-4 py-3 flex items-center justify-between gap-3 text-[12.5px] will-change-transform touch-pan-y cursor-grab active:cursor-grabbing"
-      style={{ boxShadow: 'var(--ios-shadow-sheet)' }}
-    >
-      <div className="flex items-center gap-2 min-w-0">
-        <motion.span
-          initial={{ scale: 0.5, rotate: -12 }}
-          animate={{ scale: 1, rotate: 0 }}
-          transition={SPRING_BOUNCE}
-          className="inline-flex shrink-0"
-        >
-          {icon}
-        </motion.span>
-        <span className="font-medium truncate" style={{ color: 'var(--ios-label)' }}>
-          {toast.message}
-        </span>
-      </div>
-      <div className="flex items-center gap-1 shrink-0">
-        {toast.onUndo && (
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.92 }}
-            onClick={() => {
-              toast.onUndo?.();
-              onDismiss(toast.id);
-            }}
-            className="ios-btn-tinted px-2.5 py-1.5 min-h-[30px] rounded-full text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
-          >
-            <Undo2 className="w-3 h-3" />
-            <span>{toast.undoLabel || 'Undo'}</span>
-          </motion.button>
-        )}
-        <motion.button
-          type="button"
-          whileTap={{ scale: 0.86 }}
-          onClick={() => onDismiss(toast.id)}
-          aria-label="Dismiss notification"
-          className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
-          style={{ color: 'var(--ios-tertiary-label)' }}
-        >
-          <X className="w-3.5 h-3.5" />
-        </motion.button>
-      </div>
-      <motion.div
-        aria-hidden="true"
-        initial={{ scaleX: 1 }}
-        animate={{ scaleX: 0 }}
-        transition={{ duration: duration / 1000, ease: 'linear' }}
-        className="absolute bottom-0 inset-x-0 h-[2px] origin-left opacity-70"
-        style={{ backgroundColor: accentColor }}
-      />
-    </motion.div>
+    />
   );
-});
-
-ToastItem.displayName = 'ToastItem';
+};

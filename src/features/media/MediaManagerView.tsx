@@ -7,6 +7,7 @@ import { getFriendlyMediaError, getFriendlyMediaStatusLabel } from '../../utils/
 import { collapseVariants, popoverVariants } from '../../utils/motion';
 import { IosInsetGroup, IosListRow, IosSwitch } from '../../components/ios/IosInsetGroup';
 import { IosSegmentedControl } from '../../components/ios/IosSegmentedControl';
+import { UnavailableReviewQueue } from '../../components/ui/UnavailableReviewQueue';
 import {
   Play,
   Pause,
@@ -36,6 +37,8 @@ interface MediaManagerViewProps {
   onUpdateSettings: (next: Partial<StorageSettings>) => void;
   posts?: Post[];
   onAttachManualMedia?: (postId: string, file: File) => Promise<void>;
+  onMarkDeleted?: (postId: string) => Promise<void> | void;
+  onDeletePosts?: (postIds: string[]) => Promise<void> | void;
   igConnected?: boolean;
   helperConnected?: boolean;
   helperSyncActive?: boolean;
@@ -64,6 +67,8 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   onUpdateSettings,
   posts,
   onAttachManualMedia,
+  onMarkDeleted,
+  onDeletePosts,
   igConnected = false,
   helperConnected = false,
   helperSyncActive = false,
@@ -77,7 +82,17 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
   const [attachTargetPostId, setAttachTargetPostId] = useState<string | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
-  const jobs: MediaJob[] = mediaPipeline.getJobsList();
+  const jobs: MediaJob[] = useMemo(
+    () => mediaPipeline.getJobsList(),
+    [
+      snapshot.pending,
+      snapshot.downloading,
+      snapshot.cached,
+      snapshot.failed,
+      snapshot.notAvailable,
+      snapshot.totalDownloadedBytes,
+    ]
+  );
 
   const isNeedsInstagramJob = (j: MediaJob): boolean =>
     j.status === 'not_available' ||
@@ -86,10 +101,12 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
     j.reasonCode === 'embed_blocked' ||
     j.reasonCode === 'deleted_404';
 
-  const needsInstagramCount = useMemo(
-    () => jobs.filter(isNeedsInstagramJob).length,
+  const needsInstagramJobs = useMemo(
+    () => jobs.filter(isNeedsInstagramJob),
     [jobs]
   );
+
+  const needsInstagramCount = needsInstagramJobs.length;
 
   const failedSlidePostCount = useMemo(
     () => (posts || []).filter(p => p.failedSlideIndices && p.failedSlideIndices.length > 0).length,
@@ -104,13 +121,17 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
     [posts]
   );
 
-  const filteredJobs = jobs
-    .filter(j => {
-      if (statusFilter === 'all') return true;
-      if (statusFilter === 'needs_instagram') return isNeedsInstagramJob(j);
-      return j.status === statusFilter;
-    })
-    .slice(0, 100);
+  const filteredJobs = useMemo(
+    () =>
+      jobs
+        .filter(j => {
+          if (statusFilter === 'all') return true;
+          if (statusFilter === 'needs_instagram') return isNeedsInstagramJob(j);
+          return j.status === statusFilter;
+        })
+        .slice(0, 100),
+    [jobs, statusFilter]
+  );
 
   const triggerManualAttach = (postId: string) => {
     setAttachTargetPostId(postId);
@@ -634,52 +655,72 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
         </div>
 
         {(statusFilter === 'not_available' || statusFilter === 'needs_instagram') && filteredJobs.length > 0 && (
-          <div
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-[12px] p-3 text-xs"
-            style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
-          >
-            <span style={{ color: 'var(--ios-secondary-label)' }}>
-              {statusFilter === 'needs_instagram'
-                ? helperConnected
-                  ? 'Browser Helper is connected. Sync these posts straight from your own logged-in browser — no password needed.'
-                  : igConnected
-                  ? 'Signed in to Instagram. Re-check to retry age-restricted and login-only posts, or attach a local cover image/video directly.'
-                  : 'Use the Browser Helper extension to unlock age-restricted and login-only posts from your own browser — zero checkpoints.'
-                : 'Some public posts may have been temporarily blocked or embed-restricted. Re-check bypasses cached results.'}
-            </span>
-            <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
-              {statusFilter === 'needs_instagram' && helperConnected && onStartHelperSync ? (
-                <button
-                  type="button"
-                  disabled={helperSyncActive}
-                  onClick={onStartHelperSync}
-                  className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <Puzzle className="w-3.5 h-3.5" />
-                  <span>{helperSyncActive ? 'Syncing…' : 'Sync with Helper'}</span>
-                </button>
-              ) : (
-                statusFilter === 'needs_instagram' && !igConnected && onOpenInstagramLogin && (
+          <div className="space-y-3">
+            <div
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-[12px] p-3 text-xs"
+              style={{ backgroundColor: 'var(--ios-fill-secondary)' }}
+            >
+              <span style={{ color: 'var(--ios-secondary-label)' }}>
+                {statusFilter === 'needs_instagram'
+                  ? helperConnected
+                    ? 'Browser Helper is connected. Run a small manual batch from your own browser — zero password needed.'
+                    : igConnected
+                    ? 'Signed in to Instagram. Re-check to retry age-restricted and login-only posts, or attach a local cover image/video directly.'
+                    : 'Use the Browser Helper extension to unlock age-restricted and login-only posts manually from your own browser.'
+                  : 'Some public posts may have been temporarily blocked or embed-restricted. Re-check bypasses cached results.'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+                {statusFilter === 'needs_instagram' && helperConnected && onStartHelperSync ? (
                   <button
                     type="button"
-                    onClick={onOpenInstagramLogin}
-                    className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
+                    disabled={helperSyncActive}
+                    onClick={onStartHelperSync}
+                    className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    <Instagram className="w-3.5 h-3.5" />
-                    <span>Unlock posts</span>
+                    <Puzzle className="w-3.5 h-3.5" />
+                    <span>{helperSyncActive ? 'Syncing…' : 'Sync with Helper'}</span>
                   </button>
-                )
-              )}
-              <button
-                type="button"
-                onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
-                className="ios-btn-secondary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Re-check all</span>
-              </button>
+                ) : (
+                  statusFilter === 'needs_instagram' && !igConnected && onOpenInstagramLogin && (
+                    <button
+                      type="button"
+                      onClick={onOpenInstagramLogin}
+                      className="ios-pill-primary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
+                    >
+                      <Instagram className="w-3.5 h-3.5" />
+                      <span>Unlock posts</span>
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
+                  className="ios-btn-secondary px-3 min-h-[34px] rounded-[8px] text-xs font-semibold whitespace-nowrap flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-check all</span>
+                </button>
+              </div>
             </div>
+
+            <UnavailableReviewQueue
+              jobs={statusFilter === 'needs_instagram' ? needsInstagramJobs : filteredJobs}
+              posts={posts}
+              onAttachManualMedia={onAttachManualMedia ? triggerManualAttach : undefined}
+              onMarkDeleted={onMarkDeleted}
+              onDeletePosts={onDeletePosts}
+            />
           </div>
+        )}
+
+        {statusFilter === 'all' && needsInstagramJobs.length > 0 && (
+          <UnavailableReviewQueue
+            jobs={needsInstagramJobs}
+            posts={posts}
+            onAttachManualMedia={onAttachManualMedia ? triggerManualAttach : undefined}
+            onMarkDeleted={onMarkDeleted}
+            onDeletePosts={onDeletePosts}
+          />
         )}
 
         {filteredJobs.length === 0 ? (

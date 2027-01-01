@@ -98,6 +98,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
         posts: Post[];
         reelCount: number;
         carouselCount: number;
+        cachedCount: number;
       }
     >();
 
@@ -112,6 +113,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
           posts: [],
           reelCount: 0,
           carouselCount: 0,
+          cachedCount: 0,
         };
         map.set(username, entry);
       }
@@ -121,6 +123,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
       entry.posts.push(post);
       if (isPostVideo(post)) entry.reelCount += 1;
       else if (isPostCarousel(post)) entry.carouselCount += 1;
+      if (post.mediaStatus === 'cached') entry.cachedCount += 1;
     }
 
     return Array.from(map.values());
@@ -339,7 +342,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                       {activeCreatorEntry.posts.length.toLocaleString()} saved
                       {' · '}
                       {Math.round(
-                        (activeCreatorEntry.posts.filter(p => p.mediaStatus === 'cached').length /
+                        (activeCreatorEntry.cachedCount /
                           Math.max(1, activeCreatorEntry.posts.length)) *
                           100
                       )}% offline

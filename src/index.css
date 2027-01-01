@@ -826,6 +826,46 @@ html.density-compact .ios-card {
   );
 }
 
+.ui-shimmer-block {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--ios-fill-secondary);
+}
+
+.ui-shimmer-block::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.42) 50%,
+    transparent 100%
+  );
+  animation: iosShimmer 1.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.dark .ui-shimmer-block::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.09) 50%,
+    transparent 100%
+  );
+}
+
+.reduce-motion .ui-shimmer-block::after,
+.reduce-motion .ios-shimmer::after {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-shimmer-block::after,
+  .ios-shimmer::after {
+    animation: none;
+  }
+}
+
 @keyframes lightboxFadeIn {
   0% {
     opacity: 0;

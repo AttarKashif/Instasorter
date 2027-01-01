@@ -61,6 +61,10 @@ import {
   Puzzle,
 } from 'lucide-react';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
+import {
+  playVideoWithSessionAudio,
+  useSessionVideoAudio,
+} from '../../hooks/useSessionVideoAudio';
 import { MarkdownNote, MarkdownNoteEditor } from './MarkdownNote';
 import { formatPostAsMarkdown } from '../../utils/exportLibrary';
 import { downloadCarouselZipToDevice, downloadPostMediaToDevice } from '../../utils/downloadMedia';
@@ -192,13 +196,11 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
       return 1;
     }
   });
-  const [isMuted, setIsMuted] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('instasorter_vid_muted') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const {
+    isMuted,
+    volume: sessionVolume,
+    setMuted: setSessionMuted,
+  } = useSessionVideoAudio();
   const coverInputRef = useRef<HTMLInputElement>(null);
   const noteRef = useRef<HTMLTextAreaElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -273,8 +275,9 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
     const vid = videoRef.current;
     if (!vid) return;
     vid.playbackRate = playbackRate;
+    vid.volume = Math.max(0, Math.min(1, sessionVolume));
     vid.muted = isMuted || autoplayMutedFallback;
-  }, [playbackRate, isMuted, autoplayMutedFallback, cachedVideoUrl, liveVideoUrl, post?.id]);
+  }, [playbackRate, isMuted, sessionVolume, autoplayMutedFallback, cachedVideoUrl, liveVideoUrl, post?.id]);
 
   useEffect(() => {
     if (!post) return;
@@ -378,12 +381,11 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
           e.preventDefault();
           const nextMuted = !(isMuted || autoplayMutedFallback);
           setAutoplayMutedFallback(false);
-          setIsMuted(nextMuted);
+          setSessionMuted(nextMuted);
           onVideoPrefsChange?.({ videoMutedDefault: nextMuted });
-          try {
-            localStorage.setItem('instasorter_vid_muted', String(nextMuted));
-          } catch {
-            // ignore
+          if (!nextMuted) {
+            vid.muted = false;
+            vid.volume = Math.max(0.05, sessionVolume);
           }
           return;
         }
@@ -1330,6 +1332,18 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   }
                 }
               }}
+              onCanPlay={e => {
+                const v = e.currentTarget;
+                if (v.paused && !document.hidden) {
+                  void playVideoWithSessionAudio(v, {
+                    muted: isMuted,
+                    volume: sessionVolume,
+                    playbackRate,
+                  }).then(res => {
+                    if (res.mutedFallback) setAutoplayMutedFallback(true);
+                  });
+                }
+              }}
               className="w-full h-full max-h-full object-contain bg-black"
             />
             <div className="absolute top-3 left-3 flex items-center gap-1.5 text-[11px] font-mono text-white/90 z-10">
@@ -1339,15 +1353,18 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   e.stopPropagation();
                   const nextMuted = !(isMuted || autoplayMutedFallback);
                   setAutoplayMutedFallback(false);
-                  setIsMuted(nextMuted);
+                  setSessionMuted(nextMuted);
                   onVideoPrefsChange?.({ videoMutedDefault: nextMuted });
-                  try {
-                    localStorage.setItem('instasorter_vid_muted', String(nextMuted));
-                  } catch {
-                    // ignore
+                  const vid = videoRef.current;
+                  if (vid) {
+                    vid.muted = nextMuted;
+                    if (!nextMuted) {
+                      vid.volume = Math.max(0.05, sessionVolume);
+                      if (vid.paused) vid.play().catch(() => {});
+                    }
                   }
                 }}
-                aria-label={isMuted || autoplayMutedFallback ? 'Unmute video' : 'Mute video'}
+                aria-label={isMuted || autoplayMutedFallback ? 'Unmute all videos' : 'Mute all videos'}
                 className="w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm flex items-center justify-center"
               >
                 {isMuted || autoplayMutedFallback ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}

@@ -1,11 +1,19 @@
 import React, { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
-import { Collection, Post, PostFilterType, LayoutMode, SmartCollection } from '../../types';
+import { Collection, Post, PostFilterType, LayoutMode, SmartCollection, SmartCollectionRules } from '../../types';
 import { VirtualizedBookmarkFeed } from '../../components/ui/VirtualizedBookmarkFeed';
 import { getViewportStaggerIndex, staggerItemVariants } from '../../utils/motion';
-import { describeSmartRules, evaluateSmartCollection } from '../../utils/smartCollections';
+import {
+  SMART_COLLECTION_TEMPLATES,
+  describeSmartRules,
+  evaluateSmartCollection,
+} from '../../utils/smartCollections';
 import { InstagramImage } from '../../components/ui/InstagramImage';
 import { CreatorAvatar } from '../../components/ui/CreatorAvatar';
+import {
+  SortableCollectionGrid,
+  SortableCollectionTile,
+} from '../../components/ui/SortableCollectionGrid';
 import {
   getPostDisplayUrl,
   isPostSinglePic,
@@ -40,6 +48,7 @@ import {
   BookOpen,
   X,
   Users,
+  Wand2,
 } from 'lucide-react';
 
 const COL_DRAG_MIME = 'application/x-instasorter-col';
@@ -63,7 +72,9 @@ interface CollectionsViewProps {
   onExportLookbook?: (collection: Collection, collectionPosts: Post[]) => Promise<void> | void;
   onOpenReelsFeed?: (contextPosts: Post[], label: string) => void;
   smartCollections?: SmartCollection[];
+  onSaveSmartCollection?: (name: string, rules: SmartCollectionRules) => Promise<void> | void;
   onDeleteSmartCollection?: (id: string) => void;
+  onOpenAutoRules?: () => void;
   onToggleFavorite: (id: string) => void;
   onDeletePost: (id: string) => void;
   onUpdateCollections: (postId: string, collectionIds: string[]) => void;
@@ -81,10 +92,22 @@ type FolderTab = 'collections' | 'creators';
 
 function getCollectionPreviewPosts(col: Collection, colPosts: Post[]): Post[] {
   if (col.coverPostIds && col.coverPostIds.length > 0) {
-    const pinned = col.coverPostIds
-      .map(id => colPosts.find(p => p.id === id))
-      .filter(Boolean) as Post[];
-    const rest = colPosts.filter(p => !col.coverPostIds!.includes(p.id));
+    const pinnedIdSet = new Set(col.coverPostIds);
+    const foundById = new Map<string, Post>();
+    const rest: Post[] = [];
+    for (let i = 0; i < colPosts.length; i++) {
+      const p = colPosts[i];
+      if (pinnedIdSet.has(p.id)) {
+        foundById.set(p.id, p);
+      } else if (rest.length < 4) {
+        rest.push(p);
+      }
+    }
+    const pinned: Post[] = [];
+    for (let i = 0; i < col.coverPostIds.length; i++) {
+      const p = foundById.get(col.coverPostIds[i]);
+      if (p) pinned.push(p);
+    }
     return pinned.concat(rest).slice(0, 4);
   }
   return colPosts.slice(0, 4);
@@ -481,7 +504,9 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   onExportLookbook,
   onOpenReelsFeed,
   smartCollections = [],
+  onSaveSmartCollection,
   onDeleteSmartCollection,
+  onOpenAutoRules,
   onToggleFavorite,
   onDeletePost,
   onUpdateCollections,
@@ -687,18 +712,30 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
     const scopedIds = new Set<string>(
       creatorFolderCollectionIds[activeCreatorFolder.username] || []
     );
-    return collections
-      .map(col => {
-        const matchingPosts = activeCreatorFolder.posts.filter(p =>
-          p.collectionIds?.includes(col.id)
-        );
-        if (matchingPosts.length === 0 && !scopedIds.has(col.id)) return null;
-        return {
-          collection: col,
-          posts: matchingPosts,
-        };
-      })
-      .filter((item): item is { collection: Collection; posts: Post[] } => item !== null);
+    const bucketMap = new Map<string, Post[]>();
+    const creatorPosts = activeCreatorFolder.posts;
+    for (let i = 0; i < creatorPosts.length; i++) {
+      const p = creatorPosts[i];
+      const cids = p.collectionIds;
+      if (!cids) continue;
+      for (let j = 0; j < cids.length; j++) {
+        const cid = cids[j];
+        let arr = bucketMap.get(cid);
+        if (!arr) {
+          arr = [];
+          bucketMap.set(cid, arr);
+        }
+        arr.push(p);
+      }
+    }
+    const out: { collection: Collection; posts: Post[] }[] = [];
+    for (let i = 0; i < collections.length; i++) {
+      const col = collections[i];
+      const matchingPosts = bucketMap.get(col.id) || [];
+      if (matchingPosts.length === 0 && !scopedIds.has(col.id)) continue;
+      out.push({ collection: col, posts: matchingPosts });
+    }
+    return out;
   }, [activeCreatorFolder, collections, creatorFolderCollectionIds]);
 
   const activeBasePosts = useMemo(() => {
@@ -1858,92 +1895,136 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
       ) : (
         /* 5. Root Overview Grids */
         <div className="px-3 sm:px-0 py-4 space-y-6">
-          {/* Smart Collections Flat List */}
-          {folderTab === 'collections' && smartCollections.length > 0 && !overviewSearch.trim() && (
-            <section className="space-y-2">
-              <div className="flex items-center justify-between px-0.5">
-                <h2
-                  className="text-[13px] font-semibold"
-                  style={{ color: 'var(--ios-secondary-label)' }}
-                >
-                  Smart collections
-                </h2>
-              </div>
-              <div
-                className="rounded-[8px] border overflow-hidden divide-y divide-[var(--ios-separator)]"
-                style={{
-                  borderColor: 'var(--ios-separator)',
-                  backgroundColor: 'var(--ios-bg)',
-                }}
-              >
-                {smartCollections.map(sc => {
-                  const matched = smartCollectionCounts.get(sc.id) || [];
-                  return (
-                    <div
-                      key={sc.id}
-                      onClick={() => setActiveSmartId(sc.id)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setActiveSmartId(sc.id);
-                        }
-                      }}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-[var(--ios-fill-secondary)] transition-colors"
-                      style={{ borderColor: 'var(--ios-separator)' }}
+          {/* Smart Collections Flat List + One-Tap Templates */}
+          {folderTab === 'collections' && !overviewSearch.trim() && (
+            <section className="space-y-2.5">
+              {(smartCollections.length > 0 || onSaveSmartCollection || onOpenAutoRules) && (
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <h2
+                    className="text-[13px] font-semibold"
+                    style={{ color: 'var(--ios-secondary-label)' }}
+                  >
+                    Smart collections
+                  </h2>
+                  {onOpenAutoRules && (
+                    <button
+                      type="button"
+                      onClick={onOpenAutoRules}
+                      className="inline-flex items-center gap-1.5 text-[12px] font-semibold hover:opacity-75 transition-opacity"
+                      style={{ color: 'var(--ios-blue)' }}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className="w-9 h-9 rounded-[8px] flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: 'var(--ios-fill)',
-                            color: 'var(--ios-label)',
-                          }}
-                        >
-                          <Sparkles className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
+                      <Wand2 className="w-3.5 h-3.5" />
+                      <span>Auto-tag</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {smartCollections.length > 0 && (
+                <div
+                  className="rounded-[8px] border overflow-hidden divide-y divide-[var(--ios-separator)]"
+                  style={{
+                    borderColor: 'var(--ios-separator)',
+                    backgroundColor: 'var(--ios-bg)',
+                  }}
+                >
+                  {smartCollections.map(sc => {
+                    const matched = smartCollectionCounts.get(sc.id) || [];
+                    return (
+                      <div
+                        key={sc.id}
+                        onClick={() => setActiveSmartId(sc.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setActiveSmartId(sc.id);
+                          }
+                        }}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-[var(--ios-fill-secondary)] transition-colors"
+                        style={{ borderColor: 'var(--ios-separator)' }}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
                           <div
-                            className="text-[13.5px] font-semibold truncate"
-                            style={{ color: 'var(--ios-label)' }}
+                            className="w-9 h-9 rounded-[8px] flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: 'var(--ios-fill)',
+                              color: 'var(--ios-label)',
+                            }}
                           >
-                            {sc.name}
+                            <Sparkles className="w-4 h-4" />
                           </div>
-                          <div
-                            className="text-[12px] truncate"
+                          <div className="min-w-0">
+                            <div
+                              className="text-[13.5px] font-semibold truncate"
+                              style={{ color: 'var(--ios-label)' }}
+                            >
+                              {sc.name}
+                            </div>
+                            <div
+                              className="text-[12px] truncate"
+                              style={{ color: 'var(--ios-secondary-label)' }}
+                            >
+                              {describeSmartRules(sc.rules)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className="text-[12.5px] tabular-nums"
                             style={{ color: 'var(--ios-secondary-label)' }}
                           >
-                            {describeSmartRules(sc.rules)}
-                          </div>
+                            {matched.length.toLocaleString()}
+                          </span>
+                          {onDeleteSmartCollection && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onDeleteSmartCollection(sc.id);
+                              }}
+                              aria-label={`Delete smart collection ${sc.name}`}
+                              className="w-9 h-9 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-red-tint)] transition-colors"
+                              style={{ color: 'var(--ios-tertiary-label)' }}
+                            >
+                              <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className="text-[12.5px] tabular-nums"
-                          style={{ color: 'var(--ios-secondary-label)' }}
-                        >
-                          {matched.length.toLocaleString()}
-                        </span>
-                        {onDeleteSmartCollection && (
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              onDeleteSmartCollection(sc.id);
-                            }}
-                            aria-label={`Delete smart collection ${sc.name}`}
-                            className="w-9 h-9 sm:w-8 sm:h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-red-tint)] transition-colors"
-                            style={{ color: 'var(--ios-tertiary-label)' }}
-                          >
-                            <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {onSaveSmartCollection && posts.length > 0 && (() => {
+                const existingNames = new Set(smartCollections.map(s => s.name.trim().toLowerCase()));
+                const available = SMART_COLLECTION_TEMPLATES.filter(
+                  t => !existingNames.has(t.name.trim().toLowerCase())
+                );
+                if (available.length === 0) return null;
+                return (
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                    {available.map(tpl => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => void onSaveSmartCollection(tpl.name, tpl.rules)}
+                        title={tpl.description}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3 min-h-[32px] rounded-[8px] border text-[12px] font-medium hover:bg-[var(--ios-fill)] transition-colors"
+                        style={{
+                          borderColor: 'var(--ios-separator)',
+                          color: 'var(--ios-secondary-label)',
+                        }}
+                      >
+                        <Plus className="w-3.5 h-3.5" style={{ color: 'var(--ios-blue)' }} />
+                        <span>{tpl.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
             </section>
           )}
 
@@ -1985,29 +2066,32 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-3 gap-y-5 sm:gap-x-4 sm:gap-y-6">
+                <SortableCollectionGrid
+                  itemIds={filteredOverviewCollections.map(c => c.id)}
+                  disabled={!onReorderCollections}
+                  onReorder={nextIds => void onReorderCollections?.(nextIds)}
+                  className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-3 gap-y-5 sm:gap-x-4 sm:gap-y-6"
+                >
                   {filteredOverviewCollections.map((col, colIdx) => {
                     const colPosts = postsByCollection.get(col.id) || [];
                     const subCount = (childCollectionsMap.get(col.id) || []).length;
                     const isDropTarget = dropTargetColId === col.id;
                     return (
-                      <motion.div
+                      <SortableCollectionTile
                         key={col.id}
-                        custom={getViewportStaggerIndex(colIdx, 8)}
-                        variants={staggerItemVariants}
-                        initial="hidden"
-                        whileInView="visible"
-                        viewport={{ once: true, amount: 0.08, margin: '60px 0px' }}
-                        whileTap={{ scale: 0.985 }}
+                        id={col.id}
+                        disabled={!onReorderCollections}
                         className="will-change-transform"
                       >
+                        <motion.div
+                          custom={getViewportStaggerIndex(colIdx, 8)}
+                          variants={staggerItemVariants}
+                          initial="hidden"
+                          whileInView="visible"
+                          viewport={{ once: true, amount: 0.08, margin: '60px 0px' }}
+                          whileTap={{ scale: 0.985 }}
+                        >
                         <div
-                          draggable={Boolean(onReorderCollections)}
-                          onDragStart={e => {
-                            if (!onReorderCollections) return;
-                            e.dataTransfer.setData(COL_DRAG_MIME, col.id);
-                            e.dataTransfer.effectAllowed = 'move';
-                          }}
                           onClick={() => setActiveCollectionId(col.id)}
                           onDragOver={e => {
                             const hasCol = Array.from(e.dataTransfer.types).includes(COL_DRAG_MIME);
@@ -2138,10 +2222,11 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                             </p>
                           </div>
                         </div>
-                      </motion.div>
+                        </motion.div>
+                      </SortableCollectionTile>
                     );
                   })}
-                </div>
+                </SortableCollectionGrid>
               )}
             </section>
           )}

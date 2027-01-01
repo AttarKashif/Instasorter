@@ -13,6 +13,7 @@ import {
   FileArchive,
   FileJson,
   FileSpreadsheet,
+  FolderArchive,
   Globe,
   Star,
 } from 'lucide-react';
@@ -32,9 +33,10 @@ const FORMAT_OPTIONS: {
   desc: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'json', label: 'JSON', desc: 'Backup / restore', icon: FileJson },
+  { id: 'full-zip', label: 'Full ZIP', desc: 'Posts + media', icon: FolderArchive },
+  { id: 'json', label: 'JSON', desc: 'Metadata only', icon: FileJson },
   { id: 'csv', label: 'CSV', desc: 'Spreadsheet', icon: FileSpreadsheet },
-  { id: 'markdown-zip', label: 'Markdown', desc: 'ZIP vault', icon: FileArchive },
+  { id: 'markdown-zip', label: 'Markdown', desc: 'Notes ZIP', icon: FileArchive },
   { id: 'html', label: 'HTML', desc: 'Web gallery', icon: Globe },
 ];
 
@@ -126,7 +128,7 @@ export const ExportLibrarySheet: React.FC<ExportLibrarySheetProps> = ({
   );
 
   const matchedPosts = useMemo(() => filterPostsForExport(posts, options), [posts, options]);
-  const isFullBackup = format === 'json' && isUnfilteredExport(options);
+  const isFullBackup = (format === 'json' || format === 'full-zip') && isUnfilteredExport(options);
 
   const handleResetFilters = () => {
     setMediaTypes([]);
@@ -170,11 +172,15 @@ export const ExportLibrarySheet: React.FC<ExportLibrarySheetProps> = ({
             <span className="tabular-nums font-medium" style={{ color: 'var(--ios-secondary-label)' }}>
               {matchedPosts.length.toLocaleString()} of {posts.length.toLocaleString()} posts selected
             </span>
-            {isFullBackup && (
+            {format === 'full-zip' ? (
+              <span style={{ color: 'var(--ios-blue)' }} className="font-medium">
+                Unencrypted ZIP · metadata + saved media
+              </span>
+            ) : isFullBackup ? (
               <span style={{ color: 'var(--ios-blue)' }} className="font-medium">
                 Includes full backup metadata
               </span>
-            )}
+            ) : null}
           </div>
           <button
             type="button"
@@ -202,7 +208,7 @@ export const ExportLibrarySheet: React.FC<ExportLibrarySheetProps> = ({
           >
             Format
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {FORMAT_OPTIONS.map(opt => {
               const Icon = opt.icon;
               const active = format === opt.id;

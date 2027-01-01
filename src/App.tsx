@@ -35,7 +35,7 @@ import { DEFAULT_STORAGE_SETTINGS, localDb } from './storage/indexedDbStore';
 import { bulkImporter, ImportProgressSnapshot } from './import/bulkImporter';
 import { mediaPipeline, MediaQueueSnapshot, MediaCompletionEvent } from './media/mediaPipeline';
 import { BookmarkSearchIndex } from './search/searchIndex';
-import { canonicalizeInstagramUrl, extractHashtags, extractInstagramUrlsFromText, extractShortcode, isSafeHttpUrl } from './utils/instagram';
+import { canonicalizeInstagramUrl, extractHashtags, extractInstagramUrlsFromText, extractShortcode, formatBytes, isSafeHttpUrl } from './utils/instagram';
 import { fetchWithTimeout } from './utils/mediaStatus';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { ToastHost, ToastMessage } from './components/ui/ToastHost';
@@ -79,7 +79,7 @@ import {
 } from './utils/helperSafety';
 import { summarizeLibraryFetchFlow } from './utils/fetchFlow';
 import { IosSheet } from './components/ios/IosSheet';
-import { BackupDiffModal, ConflictResolution } from './components/ui/BackupDiffModal';
+import { BackupDiffModal, BackupRestoreOptions, ConflictResolution } from './components/ui/BackupDiffModal';
 import {
   BackupRestorePreview,
   buildExportLabel,
@@ -94,7 +94,26 @@ import {
   isUnfilteredExport,
   parseBackupJson,
 } from './utils/exportLibrary';
-import { applyAutoRulesToLibrary, applyAutoRulesToPost } from './utils/autoRules';
+import {
+  createFullBackupZip,
+  downloadBlobFile,
+  FullBackupProgress,
+  FullBackupScopeOptions,
+  inspectFullBackupZip,
+  LastFullBackupMeta,
+  loadLastFullBackupMeta,
+  restoreMediaFromFullBackupZip,
+  saveLastFullBackupMeta,
+} from './utils/fullBackupArchive';
+import {
+  applyAutoRulesToLibrary,
+  applyAutoRulesToPost,
+  autoTagAndOrganizeLibrary,
+  consolidateSimilarFolders,
+  extractCaptionHashtagsToLibrary,
+  extractHashtagsFromText,
+  organizePostsByTags,
+} from './utils/autoRules';
 import { runWorkerDuplicateScan } from './search/workerClient';
 import { isPostDeleted, isPostVideo, isReelPlayable, isVideoMediaUrl } from './utils/instagram';
 import { findDuplicatePosts, mergeDuplicateGroup } from './utils/libraryTools';
@@ -211,6 +230,11 @@ export function App() {
   const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [creatorProfiles, setCreatorProfiles] = useState<Record<string, CreatorMeta>>({});
   const [exportSheetFormat, setExportSheetFormat] = useState<ExportFormat | null>(null);
+  const [fullBackupProgress, setFullBackupProgress] = useState<FullBackupProgress | null>(null);
+  const [lastFullBackupMeta, setLastFullBackupMeta] = useState<LastFullBackupMeta | null>(() =>
+    loadLastFullBackupMeta()
+  );
+  const fullBackupAbortRef = useRef<AbortController | null>(null);
   const [isDbReady, setIsDbReady] = useState(false);
   const [isFullLibraryLoaded, setIsFullLibraryLoaded] = useState(false);
   const [reelsContext, setReelsContext] = useState<{ postIds: string[]; label: string } | null>(null);
@@ -221,6 +245,7 @@ export function App() {
     byteSize: number;
   } | null>(null);
   const driveReminderShownRef = useRef(false);
+  const dailyHelperReminderShownRef = useRef(false);
   const [focusPostId, setFocusPostId] = useState<string | null>(null);
   const [pendingCollectionId, setPendingCollectionId] = useState<string | null>(null);
 
@@ -272,6 +297,11 @@ export function App() {
   const [showTagManager, setShowTagManager] = useState(false);
   const [externalTagFilter, setExternalTagFilter] = useState<string | null>(null);
   const [autoRules, setAutoRules] = useState<AutoTagRule[]>([]);
+  const autoRulesRef = useRef<AutoTagRule[]>(autoRules);
+  autoRulesRef.current = autoRules;
+  const storageSettingsRef = useRef<StorageSettings>(storageSettings);
+  storageSettingsRef.current = storageSettings;
+  const autoOrganizedOnLoadRef = useRef(false);
   const [showAutoRules, setShowAutoRules] = useState(false);
   const [diffPreview, setDiffPreview] = useState<{
     preview: BackupRestorePreview;
@@ -699,16 +729,94 @@ export function App() {
       const batch = new Map(pendingCompletionsRef.current);
       pendingCompletionsRef.current.clear();
 
+      const currentRules = autoRulesRef.current;
+      const shouldAutoFile = storageSettingsRef.current.autoOrganizeByTags !== false;
+      const newlyChangedToPersist: Post[] = [];
+      const createdColsBatch: Collection[] = [];
+      let workingCols = collectionsRef.current;
+      const updatedById = new Map<string, Post>();
+
+      for (const p of postsRef.current) {
+        const ev = batch.get(p.id);
+        if (!ev) continue;
+        let updatedPost = applyMediaCompletionToPost(p, ev);
+
+        // If new caption/tags arrived from fetcher, run caption hashtag extraction + rules + folder filing
+        const gainedCaption = Boolean(ev.caption && ev.caption !== p.caption);
+        const gainedTags = Boolean(ev.tags && ev.tags.length > 0);
+        if (gainedCaption || gainedTags) {
+          let postModifiedByAuto = false;
+          if (gainedCaption && ev.caption) {
+            const extracted = extractHashtagsFromText(ev.caption, 6);
+            if (extracted.length > 0) {
+              const tagSet = new Set(
+                (updatedPost.tags || []).map(t => t.replace(/^#/, '').trim().toLowerCase()).filter(Boolean)
+              );
+              const beforeSize = tagSet.size;
+              for (const h of extracted) tagSet.add(h);
+              if (tagSet.size > beforeSize) {
+                if (tagSet.has('imported') && tagSet.size > 1) tagSet.delete('imported');
+                updatedPost = { ...updatedPost, tags: Array.from(tagSet) };
+                postModifiedByAuto = true;
+              }
+            }
+          }
+          if (currentRules.length > 0) {
+            const ruled = applyAutoRulesToPost(updatedPost, currentRules);
+            if (ruled.changed) {
+              updatedPost = ruled.updated;
+              postModifiedByAuto = true;
+            }
+          }
+          if (shouldAutoFile) {
+            const orgRes = organizePostsByTags([updatedPost], workingCols, {
+              rules: currentRules,
+              createMissingFolders: true,
+              minPostsForNewFolder: 2,
+              cleanImportedTag: true,
+            });
+            if (orgRes.createdCollections.length > 0) {
+              workingCols = [...workingCols, ...orgRes.createdCollections];
+              createdColsBatch.push(...orgRes.createdCollections);
+            }
+            if (orgRes.modifiedPostsCount > 0) {
+              updatedPost = orgRes.updatedPosts[0];
+              postModifiedByAuto = true;
+            }
+          }
+          if (postModifiedByAuto) {
+            newlyChangedToPersist.push(updatedPost);
+          }
+        }
+        updatedById.set(p.id, updatedPost);
+      }
+
+      if (updatedById.size === 0) return;
+
       setPosts(prev => {
         let changed = false;
         const next = prev.map(p => {
-          const ev = batch.get(p.id);
-          if (!ev) return p;
+          const replacement = updatedById.get(p.id);
+          if (!replacement) return p;
           changed = true;
-          return applyMediaCompletionToPost(p, ev);
+          return replacement;
         });
         return changed ? next : prev;
       });
+
+      if (createdColsBatch.length > 0) {
+        const existingIds = new Set(collectionsRef.current.map(c => c.id));
+        const uniqueNew = createdColsBatch.filter(c => !existingIds.has(c.id));
+        if (uniqueNew.length > 0) {
+          const nextCols = [...collectionsRef.current, ...uniqueNew];
+          collectionsRef.current = nextCols;
+          setCollections(nextCols);
+          void localDb.bulkPutCollections(uniqueNew);
+        }
+      }
+      if (newlyChangedToPersist.length > 0) {
+        void localDb.bulkPutBookmarks(newlyChangedToPersist);
+      }
     };
 
     const unsubImport = bulkImporter.subscribe(snap => {
@@ -840,10 +948,45 @@ export function App() {
     [pushToast]
   );
 
-  const handleUpdatePost = useCallback(async (updated: Post) => {
-    setPosts(prev => prev.map(p => (p.id === updated.id ? updated : p)));
-    await localDb.putBookmark(updated);
+  const persistAutoCreatedCollections = useCallback(async (createdCols: Collection[]) => {
+    if (createdCols.length === 0) return;
+    const existingIds = new Set(collectionsRef.current.map(c => c.id));
+    const uniqueNew = createdCols.filter(c => !existingIds.has(c.id));
+    if (uniqueNew.length === 0) return;
+    await localDb.bulkPutCollections(uniqueNew);
+    const merged = [...collectionsRef.current, ...uniqueNew];
+    collectionsRef.current = merged;
+    setCollections(prev => {
+      const ids = new Set(prev.map(c => c.id));
+      return [...prev, ...uniqueNew.filter(c => !ids.has(c.id))];
+    });
   }, []);
+
+  const handleUpdatePost = useCallback(async (updated: Post) => {
+    let nextPost = updated;
+    const prevPost = postsRef.current.find(p => p.id === updated.id);
+    const prevTagsSig = (prevPost?.tags || []).map(t => t.toLowerCase()).sort().join('|');
+    const nextTagsSig = (updated.tags || []).map(t => t.toLowerCase()).sort().join('|');
+    const tagsChanged = prevTagsSig !== nextTagsSig;
+
+    if (tagsChanged && storageSettingsRef.current.autoOrganizeByTags !== false) {
+      const orgRes = organizePostsByTags([nextPost], collectionsRef.current, {
+        rules: autoRulesRef.current,
+        createMissingFolders: true,
+        minPostsForNewFolder: 1,
+        cleanImportedTag: true,
+      });
+      if (orgRes.createdCollections.length > 0) {
+        await persistAutoCreatedCollections(orgRes.createdCollections);
+      }
+      if (orgRes.modifiedPostsCount > 0) {
+        nextPost = orgRes.updatedPosts[0];
+      }
+    }
+
+    setPosts(prev => prev.map(p => (p.id === nextPost.id ? nextPost : p)));
+    await localDb.putBookmark(nextPost);
+  }, [persistAutoCreatedCollections]);
 
   const handleRefreshPost = useCallback((post: Post) => {
     setPosts(prev =>
@@ -1351,11 +1494,43 @@ export function App() {
 
       const allChanged = [...toCreate, ...toUpdate];
       if (allChanged.length > 0) {
-        await localDb.bulkPutBookmarks(allChanged);
-        const updatedMap = new Map(toUpdate.map(p => [p.id, p]));
+        let finalCreate = toCreate;
+        let finalUpdate = toUpdate;
+        if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+          const rulesNow = autoRulesRef.current;
+          const ruledAll = allChanged.map(p => {
+            const withHash = p.caption
+              ? (() => {
+                  const found = extractHashtagsFromText(p.caption, 6);
+                  if (found.length === 0) return p;
+                  const s = new Set((p.tags || []).map(t => t.toLowerCase()));
+                  const before = s.size;
+                  found.forEach(h => s.add(h));
+                  if (s.size === before) return p;
+                  if (s.has('imported') && s.size > 1) s.delete('imported');
+                  return { ...p, tags: Array.from(s) };
+                })()
+              : p;
+            return rulesNow.length > 0 ? applyAutoRulesToPost(withHash, rulesNow).updated : withHash;
+          });
+          const orgRes = organizePostsByTags(ruledAll, collectionsRef.current, {
+            rules: rulesNow,
+            createMissingFolders: true,
+            minPostsForNewFolder: 2,
+            cleanImportedTag: true,
+          });
+          if (orgRes.createdCollections.length > 0) {
+            await persistAutoCreatedCollections(orgRes.createdCollections);
+          }
+          finalCreate = orgRes.updatedPosts.slice(0, toCreate.length);
+          finalUpdate = orgRes.updatedPosts.slice(toCreate.length);
+        }
+        const finalAll = [...finalCreate, ...finalUpdate];
+        await localDb.bulkPutBookmarks(finalAll);
+        const updatedMap = new Map(finalUpdate.map(p => [p.id, p]));
         setPosts(prev => {
           const merged = updatedMap.size > 0 ? prev.map(p => updatedMap.get(p.id) || p) : prev;
-          return toCreate.length > 0 ? [...merged, ...toCreate] : merged;
+          return finalCreate.length > 0 ? [...merged, ...finalCreate] : merged;
         });
         for (const p of toQueue) {
           mediaPipeline.enqueuePost(p, 1, true);
@@ -1364,7 +1539,7 @@ export function App() {
 
       return { added: toCreate.length, updated: toUpdate.length };
     },
-    [autoRules, ensureCollectionByHint, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
+    [autoRules, ensureCollectionByHint, persistAutoCreatedCollections, storageSettings.maxCacheBytes, storageSettings.preferredMediaBackend]
   );
 
   const handlePingHelper = useCallback(() => {
@@ -1780,20 +1955,33 @@ export function App() {
         existingSet.add(canon.canonicalUrl);
       }
       if (created.length > 0) {
-        await localDb.bulkPutBookmarks(created);
-        setPosts(prev => [...prev, ...created]);
-        for (const p of created) {
+        let finalCreated = created;
+        if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+          const orgRes = organizePostsByTags(created, collectionsRef.current, {
+            rules: autoRulesRef.current,
+            createMissingFolders: true,
+            minPostsForNewFolder: 2,
+            cleanImportedTag: true,
+          });
+          if (orgRes.createdCollections.length > 0) {
+            await persistAutoCreatedCollections(orgRes.createdCollections);
+          }
+          finalCreated = orgRes.updatedPosts;
+        }
+        await localDb.bulkPutBookmarks(finalCreated);
+        setPosts(prev => [...prev, ...finalCreated]);
+        for (const p of finalCreated) {
           mediaPipeline.enqueuePost(p, 1);
         }
         pushToast({
-          message: `Imported ${created.length} new ${created.length === 1 ? 'link' : 'links'}${collectionHint ? ` into "${collectionHint}"` : ''} — queued for public fetcher.`,
+          message: `Imported ${finalCreated.length} new ${finalCreated.length === 1 ? 'link' : 'links'}${collectionHint ? ` into "${collectionHint}"` : ''} — queued for public fetcher.`,
           tone: 'success',
         });
       } else {
         pushToast({ message: `All ${links.length} collected links are already in your library.` });
       }
     },
-    [autoRules, ensureCollectionByHint, pushToast]
+    [autoRules, ensureCollectionByHint, persistAutoCreatedCollections, pushToast]
   );
 
   useEffect(() => {
@@ -2207,10 +2395,23 @@ export function App() {
     });
 
     if (created.length === 0) return;
-    await localDb.bulkPutBookmarks(created);
-    setPosts(prev => [...prev, ...created]);
+    let finalCreated = created;
+    if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+      const orgRes = organizePostsByTags(created, collectionsRef.current, {
+        rules: autoRulesRef.current,
+        createMissingFolders: true,
+        minPostsForNewFolder: 1,
+        cleanImportedTag: true,
+      });
+      if (orgRes.createdCollections.length > 0) {
+        await persistAutoCreatedCollections(orgRes.createdCollections);
+      }
+      finalCreated = orgRes.updatedPosts;
+    }
+    await localDb.bulkPutBookmarks(finalCreated);
+    setPosts(prev => [...prev, ...finalCreated]);
     // Standardized Stage 1: always route new posts through mediaPipeline (handles batch prefetching internally)
-    for (const p of created) {
+    for (const p of finalCreated) {
       mediaPipeline.enqueuePost(p, 1);
     }
   };
@@ -2357,21 +2558,37 @@ export function App() {
 
   const handleBulkAddTags = async (postIds: string[], tags: string[]) => {
     if (postIds.length === 0 || tags.length === 0) return;
+    const cleanTags = tags
+      .map(t => t.replace(/^#/, '').trim().toLowerCase())
+      .filter(Boolean);
+    if (cleanTags.length === 0) return;
     const idSet = new Set(postIds);
-    const updatedPosts: Post[] = [];
-    setPosts(prev =>
-      prev.map(p => {
-        if (!idSet.has(p.id)) return p;
-        const merged = Array.from(new Set([...(p.tags || []), ...tags]));
-        if (merged.length === (p.tags || []).length) return p;
-        const next = { ...p, tags: merged };
-        updatedPosts.push(next);
-        return next;
-      })
-    );
-    if (updatedPosts.length > 0) {
-      await localDb.bulkPutBookmarks(updatedPosts);
+    const taggedSnapshots: Post[] = [];
+    for (const p of postsRef.current) {
+      if (!idSet.has(p.id)) continue;
+      const merged = Array.from(new Set([...(p.tags || []).map(t => t.toLowerCase()), ...cleanTags]));
+      if (merged.length === (p.tags || []).length) continue;
+      taggedSnapshots.push({ ...p, tags: merged });
     }
+    if (taggedSnapshots.length === 0) return;
+
+    let finalUpdated = taggedSnapshots;
+    if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+      const orgRes = organizePostsByTags(taggedSnapshots, collectionsRef.current, {
+        rules: autoRulesRef.current,
+        createMissingFolders: true,
+        minPostsForNewFolder: 1,
+        cleanImportedTag: true,
+      });
+      if (orgRes.createdCollections.length > 0) {
+        await persistAutoCreatedCollections(orgRes.createdCollections);
+      }
+      finalUpdated = orgRes.updatedPosts;
+    }
+
+    const byId = new Map(finalUpdated.map(p => [p.id, p]));
+    setPosts(prev => prev.map(p => byId.get(p.id) || p));
+    await localDb.bulkPutBookmarks(finalUpdated);
   };
 
   const handleBulkFavorite = async (postIds: string[]) => {
@@ -2484,6 +2701,12 @@ export function App() {
     if (post.isPartialMetadata) {
       mediaPipeline.requestMetadataUpgrade(post.id);
     }
+    const now = Date.now();
+    if (!post.lastOpenedAt || now - post.lastOpenedAt > 60_000) {
+      const updatedPost: Post = { ...post, lastOpenedAt: now, lastAccessedAt: now };
+      setPosts(prev => prev.map(p => (p.id === post.id ? updatedPost : p)));
+      void localDb.putBookmark(updatedPost);
+    }
     if (focusDashboard) {
       setFocusPostId(post.id);
     }
@@ -2560,14 +2783,99 @@ export function App() {
     mediaPipeline.updateSettings(saved);
   };
 
+  const runFullBackupZipExport = async (
+    matchedPosts: Post[],
+    label: string,
+    includeExtras: boolean,
+    scope?: FullBackupScopeOptions
+  ) => {
+    if (fullBackupAbortRef.current) return;
+    const controller = new AbortController();
+    fullBackupAbortRef.current = controller;
+    setFullBackupProgress({
+      phase: 'scanning',
+      current: 0,
+      total: 0,
+      bytesProcessed: 0,
+    });
+    try {
+      const postIdFilter = includeExtras ? undefined : new Set(matchedPosts.map(p => p.id));
+      const mediaItems = await localDb.listMediaBlobsMeta({
+        postIds: postIdFilter,
+        includeAvatars: includeExtras && scope?.includeAvatars !== false,
+      });
+      const result = await createFullBackupZip({
+        posts: matchedPosts,
+        collections,
+        smartCollections: includeExtras ? smartCollections : undefined,
+        creatorProfiles: includeExtras ? creatorProfiles : undefined,
+        autoRules: includeExtras ? autoRules : undefined,
+        mediaItems,
+        scope,
+        readMediaBlob: async key => {
+          const stored = await localDb.getMediaBlob(key);
+          return stored?.blob || null;
+        },
+        onProgress: progress => setFullBackupProgress(progress),
+        signal: controller.signal,
+      });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      downloadBlobFile(result.blob, `instasorter_${label}_${dateStr}.zip`);
+      if (includeExtras) {
+        const now = Date.now();
+        const meta: LastFullBackupMeta = {
+          exportedAt: now,
+          postCount: result.postCount,
+          mediaCount: result.mediaCount,
+          archiveBytes: result.archiveBytes,
+          includedVideos: scope?.includeVideos !== false,
+        };
+        saveLastFullBackupMeta(meta);
+        setLastFullBackupMeta(meta);
+        void handleUpdateSettings({ lastBackupAt: now });
+      }
+      const skipNote = result.skippedMediaCount > 0 ? ` (${result.skippedMediaCount} skipped)` : '';
+      const sumNote = result.checksumCount > 0 ? ' · verified checksums' : '';
+      pushToast({
+        message: `Saved ${result.postCount.toLocaleString()} posts & ${result.mediaCount.toLocaleString()} media files (${formatBytes(result.archiveBytes)})${skipNote}${sumNote}`,
+        tone: result.skippedMediaCount > 0 ? 'warning' : 'success',
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        pushToast({ message: 'Full backup cancelled', tone: 'default' });
+      } else {
+        pushToast({
+          message: 'Could not create full backup archive. Please try again.',
+          tone: 'error',
+        });
+      }
+    } finally {
+      fullBackupAbortRef.current = null;
+      setFullBackupProgress(null);
+    }
+  };
+
   const handleConfirmFilteredExport = (
     format: ExportFormat,
     options: ExportFilterOptions,
     matchedPosts: Post[]
   ) => {
     const unfiltered = isUnfilteredExport(options);
-    const label = buildExportLabel(options, format === 'json' ? 'backup' : format === 'markdown-zip' ? 'obsidian_vault' : format === 'html' ? 'gallery' : 'library');
-    if (format === 'json') {
+    const label = buildExportLabel(
+      options,
+      format === 'full-zip'
+        ? 'full_backup'
+        : format === 'json'
+        ? 'backup'
+        : format === 'markdown-zip'
+        ? 'obsidian_vault'
+        : format === 'html'
+        ? 'gallery'
+        : 'library'
+    );
+    if (format === 'full-zip') {
+      void runFullBackupZipExport(matchedPosts, label, unfiltered);
+    } else if (format === 'json') {
       exportPostsAsJson(
         matchedPosts,
         collections,
@@ -2594,11 +2902,19 @@ export function App() {
         tone: 'success',
       });
     } else if (format === 'markdown-zip') {
-      exportPostsAsMarkdownZip(matchedPosts, collections, label);
-      pushToast({
-        message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (Markdown ZIP)`,
-        tone: 'success',
-      });
+      void exportPostsAsMarkdownZip(matchedPosts, collections, label)
+        .then(() => {
+          pushToast({
+            message: `Exported ${matchedPosts.length.toLocaleString()} ${matchedPosts.length === 1 ? 'post' : 'posts'} (Markdown ZIP)`,
+            tone: 'success',
+          });
+        })
+        .catch(() => {
+          pushToast({
+            message: 'Could not export Markdown ZIP',
+            tone: 'error',
+          });
+        });
     } else {
       exportPostsAsHtmlGallery(matchedPosts, collections, label);
       pushToast({
@@ -2612,6 +2928,19 @@ export function App() {
     const parsed = parseBackupJson(rawJson);
     if (!parsed) return null;
     return computeBackupRestorePreview(parsed, posts, collections);
+  };
+
+  const handlePreviewFullBackupZip = async (file: File): Promise<BackupRestorePreview | null> => {
+    const inspected = await inspectFullBackupZip(file);
+    if (!inspected) return null;
+    const base = computeBackupRestorePreview(inspected.payload, posts, collections);
+    return {
+      ...base,
+      mediaCount: inspected.mediaCount,
+      mediaTotalBytes: inspected.mediaTotalBytes,
+      mediaManifest: inspected.payload.mediaManifest,
+      mediaZipFile: file,
+    };
   };
 
   const saveSafetySnapshotNow = async (reason: string) => {
@@ -2634,9 +2963,45 @@ export function App() {
     preview: BackupRestorePreview,
     mode: 'merge' | 'replace',
     resolutions: Record<string, ConflictResolution> = {},
-    options?: { skipSnapshot?: boolean }
+    options?: { skipSnapshot?: boolean } & BackupRestoreOptions
   ) => {
     const { payload } = preview;
+    const verifyIntegrity = options?.verifyIntegrity ?? true;
+    const restoreMissingMedia = options?.restoreMissingMedia ?? true;
+
+    const patchPostsWithRestoredMedia = async (
+      targetPosts: Post[],
+      restoredKeys: Set<string>,
+      manifestByKey: Map<string, { byteSize: number; mimeType: string }>
+    ) => {
+      if (restoredKeys.size === 0) return;
+      const patched = targetPosts
+        .filter(
+          p =>
+            restoredKeys.has(p.id) ||
+            restoredKeys.has(`${p.id}__thumb`) ||
+            restoredKeys.has(`${p.id}__poster`)
+        )
+        .map(p => {
+          const mainMeta = restoredKeys.has(p.id) ? manifestByKey.get(p.id) : undefined;
+          return {
+            ...p,
+            mediaStatus: restoredKeys.has(p.id) ? ('cached' as const) : p.mediaStatus,
+            mediaSizeBytes: mainMeta ? mainMeta.byteSize : p.mediaSizeBytes,
+            cachedMimeType: mainMeta ? mainMeta.mimeType : p.cachedMimeType,
+            hasThumbBlob: restoredKeys.has(`${p.id}__thumb`) || p.hasThumbBlob,
+            hasPosterBlob: restoredKeys.has(`${p.id}__poster`) || p.hasPosterBlob,
+            hasVideoCache:
+              (p.mediaType === 'video' || p.isReel) && restoredKeys.has(p.id)
+                ? true
+                : p.hasVideoCache,
+          };
+        });
+      if (patched.length > 0) {
+        await localDb.bulkPutBookmarks(patched);
+      }
+    };
+
     if (mode === 'replace') {
       if (!options?.skipSnapshot) {
         await saveSafetySnapshotNow('replacing library');
@@ -2652,10 +3017,59 @@ export function App() {
       await localDb.saveSmartCollections(payload.smartCollections || []);
       await localDb.saveCreatorProfiles(payload.creatorProfiles || {});
       await localDb.saveAutoRules(payload.autoRules || []);
+
+      let mediaRestoredCount = 0;
+      let mediaRestoredBytes = 0;
+      let mediaCorruptedCount = 0;
+      let mediaFailedCount = 0;
+      let wasCancelled = false;
+      if (preview.mediaZipFile && preview.mediaManifest && preview.mediaManifest.length > 0) {
+        const controller = new AbortController();
+        fullBackupAbortRef.current = controller;
+        const manifestByKey = new Map(
+          preview.mediaManifest.map(m => [m.key, { byteSize: m.byteSize, mimeType: m.mimeType }])
+        );
+        try {
+          const mediaRes = await restoreMediaFromFullBackupZip(preview.mediaZipFile, {
+            manifest: preview.mediaManifest,
+            verifyIntegrity,
+            writeMediaBlob: async entry => {
+              // Pass maxCacheBytes = 0 so restoring a backup never triggers LRU eviction
+              const res = await localDb.putMediaBlob(entry, 0);
+              return res.stored;
+            },
+            onProgress: progress => setFullBackupProgress(progress),
+            signal: controller.signal,
+          });
+          mediaRestoredCount = mediaRes.restoredCount;
+          mediaRestoredBytes = mediaRes.restoredBytes;
+          mediaCorruptedCount = mediaRes.corruptedCount;
+          mediaFailedCount = mediaRes.failedCount;
+          await patchPostsWithRestoredMedia(payload.posts, mediaRes.restoredKeys, manifestByKey);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            wasCancelled = true;
+          } else {
+            throw err;
+          }
+        } finally {
+          fullBackupAbortRef.current = null;
+          setFullBackupProgress(null);
+        }
+      }
+
       await reloadFromIndexedDb();
+      const warnParts: string[] = [];
+      if (mediaCorruptedCount > 0) warnParts.push(`${mediaCorruptedCount} corrupted skipped`);
+      if (mediaFailedCount > 0) warnParts.push(`${mediaFailedCount} failed`);
+      const warnSuffix = warnParts.length > 0 ? ` (${warnParts.join(', ')})` : '';
       pushToast({
-        message: `Restored ${payload.posts.length} posts (${payload.collections.length} collections)`,
-        tone: 'success',
+        message: wasCancelled
+          ? `Restore stopped after saving metadata`
+          : mediaRestoredCount > 0 || mediaCorruptedCount > 0
+          ? `Restored ${payload.posts.length.toLocaleString()} posts & ${mediaRestoredCount.toLocaleString()} media files (${formatBytes(mediaRestoredBytes)})${warnSuffix}`
+          : `Restored ${payload.posts.length} posts (${payload.collections.length} collections)`,
+        tone: wasCancelled ? 'default' : warnParts.length > 0 ? 'warning' : 'success',
       });
       return;
     }
@@ -2679,6 +3093,7 @@ export function App() {
       }
       return !isDup;
     });
+    const newPostIds = new Set(newPosts.map(p => p.id));
 
     const resolvedUpdates: Post[] = [];
     for (const conflict of preview.conflicts || []) {
@@ -2745,10 +3160,68 @@ export function App() {
       ];
       await localDb.saveAutoRules(mergedRules);
     }
+
+    let mediaRestoredCount = 0;
+    let mediaRestoredBytes = 0;
+    let mediaCorruptedCount = 0;
+    let mediaFailedCount = 0;
+    let wasCancelled = false;
+    if (preview.mediaZipFile && preview.mediaManifest && preview.mediaManifest.length > 0) {
+      const controller = new AbortController();
+      fullBackupAbortRef.current = controller;
+      const manifestByKey = new Map(
+        preview.mediaManifest.map(m => [m.key, { byteSize: m.byteSize, mimeType: m.mimeType }])
+      );
+      try {
+        const existingMediaKeys = await localDb.getMediaBlobKeySet();
+        const mediaRes = await restoreMediaFromFullBackupZip(preview.mediaZipFile, {
+          manifest: preview.mediaManifest,
+          verifyIntegrity,
+          shouldRestoreKey: item => {
+            if (existingMediaKeys.has(item.key)) return false;
+            if (restoreMissingMedia) return true;
+            if (item.key.startsWith('avatar__')) return true;
+            return newPostIds.has(item.key.split('__')[0]);
+          },
+          writeMediaBlob: async entry => {
+            const res = await localDb.putMediaBlob(entry, 0);
+            return res.stored;
+          },
+          onProgress: progress => setFullBackupProgress(progress),
+          signal: controller.signal,
+        });
+        mediaRestoredCount = mediaRes.restoredCount;
+        mediaRestoredBytes = mediaRes.restoredBytes;
+        mediaCorruptedCount = mediaRes.corruptedCount;
+        mediaFailedCount = mediaRes.failedCount;
+        if (mediaRes.restoredKeys.size > 0) {
+          const allCurrent = await localDb.getAllBookmarks();
+          await patchPostsWithRestoredMedia(allCurrent, mediaRes.restoredKeys, manifestByKey);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          wasCancelled = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        fullBackupAbortRef.current = null;
+        setFullBackupProgress(null);
+      }
+    }
+
     await reloadFromIndexedDb();
+    const warnParts: string[] = [];
+    if (mediaCorruptedCount > 0) warnParts.push(`${mediaCorruptedCount} corrupted skipped`);
+    if (mediaFailedCount > 0) warnParts.push(`${mediaFailedCount} failed`);
+    const warnSuffix = warnParts.length > 0 ? ` (${warnParts.join(', ')})` : '';
     pushToast({
-      message: `Merged ${newPosts.length} new, ${resolvedUpdates.length} updated, ${newCols.length} collections`,
-      tone: 'success',
+      message: wasCancelled
+        ? `Merge saved metadata; media restore cancelled`
+        : mediaRestoredCount > 0 || mediaCorruptedCount > 0
+        ? `Merged ${newPosts.length} new posts, ${mediaRestoredCount.toLocaleString()} media files (${formatBytes(mediaRestoredBytes)})${warnSuffix}`
+        : `Merged ${newPosts.length} new, ${resolvedUpdates.length} updated, ${newCols.length} collections`,
+      tone: wasCancelled ? 'default' : warnParts.length > 0 ? 'warning' : 'success',
     });
   };
 
@@ -2758,18 +3231,275 @@ export function App() {
   };
 
   const handleRunAutoRulesNow = async (rulesToRun: AutoTagRule[]): Promise<number> => {
-    const { updatedPosts, modifiedCount } = applyAutoRulesToLibrary(posts, rulesToRun);
-    if (modifiedCount > 0) {
-      const changedOnly = updatedPosts.filter((p, idx) => p !== posts[idx]);
+    const ruleRes = applyAutoRulesToLibrary(posts, rulesToRun);
+    let finalPosts = ruleRes.updatedPosts;
+    let createdCount = 0;
+
+    if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+      const orgRes = organizePostsByTags(finalPosts, collectionsRef.current, {
+        rules: rulesToRun,
+        createMissingFolders: true,
+        minPostsForNewFolder: 1,
+        cleanImportedTag: true,
+      });
+      if (orgRes.createdCollections.length > 0) {
+        await persistAutoCreatedCollections(orgRes.createdCollections);
+        createdCount = orgRes.createdCollections.length;
+      }
+      finalPosts = orgRes.updatedPosts;
+    }
+
+    const changedOnly = finalPosts.filter((p, idx) => p !== posts[idx]);
+    if (changedOnly.length > 0) {
       await localDb.bulkPutBookmarks(changedOnly);
-      setPosts(updatedPosts);
+      setPosts(finalPosts);
       pushToast({
-        message: `Updated ${modifiedCount} ${modifiedCount === 1 ? 'post' : 'posts'} with auto-rules`,
+        message: `Updated ${changedOnly.length} ${changedOnly.length === 1 ? 'post' : 'posts'}${createdCount > 0 ? ` and created ${createdCount} folders` : ''}`,
         tone: 'success',
       });
     }
-    return modifiedCount;
+    return changedOnly.length;
   };
+
+  const handleExtractHashtags = async (): Promise<{
+    modifiedCount: number;
+    tagsAddedCount: number;
+  }> => {
+    const { updatedPosts, modifiedCount, tagsAddedCount } = extractCaptionHashtagsToLibrary(posts);
+    if (modifiedCount > 0) {
+      let finalPosts = updatedPosts;
+      if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+        const orgRes = organizePostsByTags(updatedPosts, collectionsRef.current, {
+          rules: autoRulesRef.current,
+          createMissingFolders: true,
+          minPostsForNewFolder: 2,
+          cleanImportedTag: true,
+        });
+        if (orgRes.createdCollections.length > 0) {
+          await persistAutoCreatedCollections(orgRes.createdCollections);
+        }
+        finalPosts = orgRes.updatedPosts;
+      }
+      const changedOnly = finalPosts.filter((p, idx) => p !== posts[idx]);
+      await localDb.bulkPutBookmarks(changedOnly);
+      setPosts(finalPosts);
+      pushToast({
+        message: `Added ${tagsAddedCount} #hashtags across ${modifiedCount} ${modifiedCount === 1 ? 'post' : 'posts'}`,
+        tone: 'success',
+      });
+    }
+    return { modifiedCount, tagsAddedCount };
+  };
+
+  const handleConsolidateFolders = async (): Promise<{
+    mergedFoldersCount: number;
+    movedPostsCount: number;
+  }> => {
+    const res = consolidateSimilarFolders(posts, collectionsRef.current, {
+      autoFoldersOnly: false,
+      renameToCanonical: true,
+    });
+    if (res.removedCollectionIds.length === 0 && res.updatedCollections === collectionsRef.current) {
+      return { mergedFoldersCount: 0, movedPostsCount: 0 };
+    }
+
+    // Persist renamed/surviving collections and delete redundant merged folders
+    const prevColMap = new Map(collectionsRef.current.map(c => [c.id, c]));
+    const renamedCols = res.updatedCollections.filter(c => {
+      const old = prevColMap.get(c.id);
+      return old && (old.name !== c.name || old.color !== c.color);
+    });
+    if (renamedCols.length > 0) {
+      await localDb.bulkPutCollections(renamedCols);
+    }
+    for (const removedId of res.removedCollectionIds) {
+      await localDb.deleteCollection(removedId, { skipBookmarkScan: true });
+    }
+    collectionsRef.current = res.updatedCollections;
+    setCollections(res.updatedCollections);
+
+    if (res.movedPostsCount > 0) {
+      const changedPosts = res.updatedPosts.filter((p, idx) => p !== posts[idx]);
+      await localDb.bulkPutBookmarks(changedPosts);
+      setPosts(res.updatedPosts);
+    }
+
+    if (res.mergedFoldersCount > 0) {
+      pushToast({
+        message: `Merged ${res.mergedFoldersCount} similar ${res.mergedFoldersCount === 1 ? 'folder' : 'folders'} into clean category folders`,
+        tone: 'success',
+      });
+    }
+    return {
+      mergedFoldersCount: res.mergedFoldersCount,
+      movedPostsCount: res.movedPostsCount,
+    };
+  };
+
+  const handleOrganizeByTags = async (): Promise<{
+    modifiedPostsCount: number;
+    createdFoldersCount: number;
+    assignedLinksCount: number;
+    mergedFoldersCount?: number;
+  }> => {
+    // First consolidate any fragmented similar folders into single broad category folders
+    const consRes = consolidateSimilarFolders(posts, collectionsRef.current, {
+      autoFoldersOnly: false,
+      renameToCanonical: true,
+    });
+    let workingPosts = consRes.updatedPosts;
+    let workingCols = consRes.updatedCollections;
+
+    if (consRes.removedCollectionIds.length > 0) {
+      const prevColMap = new Map(collectionsRef.current.map(c => [c.id, c]));
+      const renamedCols = workingCols.filter(c => {
+        const old = prevColMap.get(c.id);
+        return old && (old.name !== c.name || old.color !== c.color);
+      });
+      if (renamedCols.length > 0) {
+        await localDb.bulkPutCollections(renamedCols);
+      }
+      for (const removedId of consRes.removedCollectionIds) {
+        await localDb.deleteCollection(removedId, { skipBookmarkScan: true });
+      }
+      collectionsRef.current = workingCols;
+      setCollections(workingCols);
+    }
+
+    const orgRes = organizePostsByTags(workingPosts, workingCols, {
+      rules: autoRulesRef.current,
+      createMissingFolders: true,
+      allowUncategorizedTagFolders: false,
+      detectCategoryFromCaption: true,
+      cleanImportedTag: true,
+    });
+    if (orgRes.createdCollections.length > 0) {
+      await persistAutoCreatedCollections(orgRes.createdCollections);
+    }
+    const changedOnly = orgRes.updatedPosts.filter((p, idx) => p !== posts[idx]);
+    if (changedOnly.length > 0) {
+      await localDb.bulkPutBookmarks(changedOnly);
+      setPosts(orgRes.updatedPosts);
+    }
+    if (changedOnly.length > 0 || consRes.mergedFoldersCount > 0) {
+      const parts: string[] = [];
+      if (consRes.mergedFoldersCount > 0) parts.push(`Merged ${consRes.mergedFoldersCount} similar folders`);
+      if (orgRes.modifiedPostsCount > 0) {
+        parts.push(`Filed ${orgRes.modifiedPostsCount} ${orgRes.modifiedPostsCount === 1 ? 'post' : 'posts'}`);
+      }
+      pushToast({ message: parts.join(' · '), tone: 'success' });
+    }
+    return {
+      modifiedPostsCount: orgRes.modifiedPostsCount,
+      createdFoldersCount: orgRes.createdCollections.length,
+      assignedLinksCount: orgRes.assignedLinksCount,
+      mergedFoldersCount: consRes.mergedFoldersCount,
+    };
+  };
+
+  const handleAutoTagAndOrganizeAll = async (
+    rulesToRun: AutoTagRule[]
+  ): Promise<{
+    hashtagsAddedCount: number;
+    tagsModifiedPostsCount: number;
+    filedPostsCount: number;
+    createdFoldersCount: number;
+    mergedFoldersCount?: number;
+  }> => {
+    const res = autoTagAndOrganizeLibrary(posts, collectionsRef.current, rulesToRun, {
+      extractHashtags: true,
+      createMissingFolders: true,
+      consolidateFolders: true,
+      allowUncategorizedTagFolders: false,
+    });
+    if (res.removedCollectionIds.length > 0) {
+      const prevColMap = new Map(collectionsRef.current.map(c => [c.id, c]));
+      const upsertCols = res.updatedCollections.filter(c => {
+        const old = prevColMap.get(c.id);
+        return !old || old.name !== c.name || old.color !== c.color;
+      });
+      if (upsertCols.length > 0) {
+        await localDb.bulkPutCollections(upsertCols);
+      }
+      for (const removedId of res.removedCollectionIds) {
+        await localDb.deleteCollection(removedId, { skipBookmarkScan: true });
+      }
+      collectionsRef.current = res.updatedCollections;
+      setCollections(res.updatedCollections);
+    } else if (res.createdCollections.length > 0) {
+      await persistAutoCreatedCollections(res.createdCollections);
+    }
+    if (res.totalModifiedPostsCount > 0) {
+      const changedOnly = res.updatedPosts.filter((p, idx) => p !== posts[idx]);
+      await localDb.bulkPutBookmarks(changedOnly);
+      setPosts(res.updatedPosts);
+      pushToast({
+        message: `Organized ${res.totalModifiedPostsCount} ${res.totalModifiedPostsCount === 1 ? 'post' : 'posts'}${res.mergedFoldersCount > 0 ? ` · merged ${res.mergedFoldersCount} similar folders` : ''}${res.createdCollections.length > 0 ? ` · ${res.createdCollections.length} new` : ''}`,
+        tone: 'success',
+      });
+    } else if (res.mergedFoldersCount > 0) {
+      pushToast({
+        message: `Merged ${res.mergedFoldersCount} similar ${res.mergedFoldersCount === 1 ? 'folder' : 'folders'}`,
+        tone: 'success',
+      });
+    }
+    return {
+      hashtagsAddedCount: res.hashtagsAddedCount,
+      tagsModifiedPostsCount: res.tagsModifiedPostsCount,
+      filedPostsCount: res.filedPostsCount,
+      createdFoldersCount: res.createdCollections.length,
+      mergedFoldersCount: res.mergedFoldersCount,
+    };
+  };
+
+  const handleMarkPostDeleted = useCallback(
+    async (postId: string) => {
+      const snapshot = postsRef.current.find(p => p.id === postId);
+      if (!snapshot) return;
+      const now = Date.now();
+      const updated: Post = {
+        ...snapshot,
+        mediaStatus: 'not_available',
+        mediaError: 'Marked as deleted on Instagram',
+        fetchDiagnostic: {
+          ...(snapshot.fetchDiagnostic || { fetchedAt: now }),
+          reasonCode: 'deleted_404',
+          errorReason: 'Marked as deleted by user',
+          fetchedAt: now,
+        },
+      };
+      setPosts(prev => prev.map(p => (p.id === postId ? updated : p)));
+      await localDb.putBookmark(updated);
+      mediaPipeline.cancelJob(postId);
+      pushToast({ message: 'Marked post as deleted — Helper will skip it' });
+    },
+    [pushToast]
+  );
+
+  const handleDeletePostsBulk = useCallback(
+    async (postIds: string[]) => {
+      if (postIds.length === 0) return;
+      const idSet = new Set(postIds);
+      const removed = postsRef.current.filter(p => idSet.has(p.id));
+      if (removed.length === 0) return;
+      for (const id of idSet) {
+        mediaPipeline.cancelJob(id);
+      }
+      setPosts(prev => prev.filter(p => !idSet.has(p.id)));
+      await localDb.bulkDeleteBookmarks(Array.from(idSet));
+      pushToast({
+        message: `Removed ${removed.length} ${removed.length === 1 ? 'post' : 'posts'} from library`,
+        onUndo: () => {
+          void localDb.bulkPutBookmarks(removed);
+          setPosts(prev => {
+            const existing = new Set(prev.map(p => p.id));
+            return [...removed.filter(r => !existing.has(r.id)), ...prev];
+          });
+        },
+      });
+    },
+    [pushToast]
+  );
 
   const handleMergeCollection = async (sourceId: string, targetId: string) => {
     if (sourceId === targetId) return;
@@ -2854,17 +3584,20 @@ export function App() {
     viewMode === 'history' ||
     viewMode === 'media-queue';
 
-  // Off-main-thread Web Worker duplicate scan when inside Settings/Storage tools
+  // Off-main-thread Web Worker duplicate scan when inside Settings/Storage tools (keyed on count to avoid re-scanning during background media ticks)
   useEffect(() => {
     if (!isSettingsFamilyView) return;
     let cancelled = false;
-    void runWorkerDuplicateScan(posts).then(groups => {
-      if (!cancelled) setDuplicateGroupCount(groups.length);
-    });
+    const timer = window.setTimeout(() => {
+      void runWorkerDuplicateScan(postsRef.current).then(groups => {
+        if (!cancelled) setDuplicateGroupCount(groups.length);
+      });
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [isSettingsFamilyView, posts]);
+  }, [isSettingsFamilyView, posts.length]);
 
   const handleMergeAllDuplicates = async (): Promise<number> => {
     const activeGroups = await runWorkerDuplicateScan(posts).catch(() => findDuplicatePosts(posts));
@@ -2929,17 +3662,33 @@ export function App() {
     };
   };
 
-  // Handle PWA Share Target query params (?url=... or ?text=...)
+  // Handle PWA Share Target query params (?url=..., ?text=..., ?title=...)
   useEffect(() => {
     if (!isFullLibraryLoaded || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const shared = params.get('url') || params.get('text') || '';
-    if (!shared) return;
-    const extracted = extractInstagramUrlsFromText(shared);
+    const sharedParts = [params.get('url'), params.get('text'), params.get('title')].filter(
+      Boolean
+    ) as string[];
+    if (sharedParts.length === 0) return;
+    const extracted = extractInstagramUrlsFromText(sharedParts.join(' '));
+    window.history.replaceState({}, '', window.location.pathname);
     if (extracted.length > 0) {
+      const existingUrls = new Set(postsRef.current.map(p => p.canonicalUrl || p.postUrl));
+      const newCount = extracted.filter(u => !existingUrls.has(u)).length;
       void handleAddUrls(extracted);
-      pushToast({ message: `Saving ${extracted.length} shared link(s)`, tone: 'success' });
-      window.history.replaceState({}, '', window.location.pathname);
+      pushToast({
+        message:
+          newCount > 0
+            ? `Queued ${newCount} shared link${newCount === 1 ? '' : 's'} via public fetcher (zero account risk)`
+            : 'That Instagram link is already in your library',
+        tone: newCount > 0 ? 'success' : 'default',
+        durationMs: 4500,
+      });
+    } else {
+      pushToast({
+        message: 'No Instagram link found in the shared text',
+        tone: 'default',
+      });
     }
   }, [isFullLibraryLoaded]);
 
@@ -2957,6 +3706,89 @@ export function App() {
       });
     }
   }, [isFullLibraryLoaded, storageSettings.autoSyncDrive, storageSettings.lastDriveSyncAt, posts.length, pushToast]);
+
+  // Quiet one-time pass on library load to ensure tagged posts sit in their matching collection folders
+  useEffect(() => {
+    if (!isFullLibraryLoaded || autoOrganizedOnLoadRef.current) return;
+    if (storageSettings.autoOrganizeByTags === false) return;
+    if (postsRef.current.length === 0) return;
+    autoOrganizedOnLoadRef.current = true;
+
+    const currentPosts = postsRef.current;
+    const orgRes = organizePostsByTags(currentPosts, collectionsRef.current, {
+      rules: autoRulesRef.current,
+      createMissingFolders: true,
+      minPostsForNewFolder: 2,
+      cleanImportedTag: true,
+    });
+    if (orgRes.createdCollections.length === 0 && orgRes.modifiedPostsCount === 0) return;
+
+    void (async () => {
+      if (orgRes.createdCollections.length > 0) {
+        await persistAutoCreatedCollections(orgRes.createdCollections);
+      }
+      if (orgRes.modifiedPostsCount > 0) {
+        const changedOnly = orgRes.updatedPosts.filter((p, idx) => p !== currentPosts[idx]);
+        await localDb.bulkPutBookmarks(changedOnly);
+        const byId = new Map(changedOnly.map(p => [p.id, p]));
+        setPosts(prev => prev.map(p => byId.get(p.id) || p));
+      }
+    })();
+  }, [isFullLibraryLoaded, storageSettings.autoOrganizeByTags, persistAutoCreatedCollections]);
+
+  // Opt-in safe daily reminder to manually run a small Browser Helper batch (never auto-runs)
+  useEffect(() => {
+    if (!isFullLibraryLoaded || dailyHelperReminderShownRef.current) return;
+    if (!storageSettings.dailyHelperReminder) return;
+    if (blockedPostsForHelper.length === 0) return;
+    if (helperSafetyStatus.cooldownRemainingMs > 0 || !helperSafetyStatus.canFetch) return;
+
+    const storageKey = 'instasorter_daily_helper_reminder_v1';
+    let lastAt = 0;
+    try {
+      lastAt = Number(window.localStorage.getItem(storageKey) || '0');
+    } catch {
+      lastAt = 0;
+    }
+    if (Date.now() - lastAt < 24 * 60 * 60 * 1000) return;
+
+    dailyHelperReminderShownRef.current = true;
+    try {
+      window.localStorage.setItem(storageKey, String(Date.now()));
+    } catch {
+      // ignore storage errors
+    }
+
+    const msg = `${blockedPostsForHelper.length} unavailable ${
+      blockedPostsForHelper.length === 1 ? 'post is' : 'posts are'
+    } ready for a small manual Browser Helper batch.`;
+    pushToast({
+      message: msg,
+      tone: 'default',
+      durationMs: 6500,
+    });
+
+    if (
+      storageSettings.dailyHelperReminderNotifications &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        new Notification('InstaSorter daily batch ready', { body: msg });
+      } catch {
+        // ignore notification errors in restricted contexts
+      }
+    }
+  }, [
+    isFullLibraryLoaded,
+    storageSettings.dailyHelperReminder,
+    storageSettings.dailyHelperReminderNotifications,
+    blockedPostsForHelper.length,
+    helperSafetyStatus.cooldownRemainingMs,
+    helperSafetyStatus.canFetch,
+    pushToast,
+  ]);
 
   const handleOpenReelsFeed = useCallback(
     (contextPosts: Post[], label: string) => {
@@ -3233,7 +4065,9 @@ export function App() {
               onConvertToSmartCollection={handleConvertToSmartCollection}
               onExportLookbook={handleExportLookbook}
               smartCollections={smartCollections}
+              onSaveSmartCollection={handleSaveSmartCollection}
               onDeleteSmartCollection={id => void handleDeleteSmartCollection(id)}
+              onOpenAutoRules={() => setShowAutoRules(true)}
               onToggleFavorite={handleToggleFavorite}
               onDeletePost={handleDeletePost}
               onUpdateCollections={handleUpdateCollections}
@@ -3309,6 +4143,11 @@ export function App() {
                   setShowAddUrlModal(true);
                 }}
                 onOpenImport={() => switchView('import')}
+                onSelectPost={post => {
+                  focusPostOnMainScreen(post, true);
+                  switchView('dashboard');
+                }}
+                onOpenAutoRules={() => setShowAutoRules(true)}
                 onDrillDownLabel={label => {
                   switchView('dashboard');
                   pushToast({ message: `Showing library — activity period: ${label}` });
@@ -3335,6 +4174,8 @@ export function App() {
                 mediaSnapshot={mediaSnapshot}
                 posts={posts}
                 onAttachManualMedia={handleAttachManualMedia}
+                onMarkDeleted={handleMarkPostDeleted}
+                onDeletePosts={handleDeletePostsBulk}
                 theme={theme}
                 onChangeTheme={handleChangeTheme}
                 onUpdateSettings={next => void handleUpdateSettings(next)}
@@ -3346,6 +4187,12 @@ export function App() {
                   await reloadFromIndexedDb();
                 }}
                 onExportBackup={() => setExportSheetFormat('json')}
+                onExportFullBackupZip={scope => void runFullBackupZipExport(posts, 'full_backup', true, scope)}
+                onCancelFullBackup={() => fullBackupAbortRef.current?.abort()}
+                fullBackupProgress={fullBackupProgress}
+                lastFullBackupMeta={lastFullBackupMeta}
+                onFetchMissingMedia={() => mediaPipeline.queueMissingPostsForBackup(posts)}
+                onCacheReelVideos={() => mediaPipeline.cacheAllReelVideos()}
                 onExportCsv={() => setExportSheetFormat('csv')}
                 onExportMarkdownZip={() => setExportSheetFormat('markdown-zip')}
                 onExportHtmlGallery={() => setExportSheetFormat('html')}
@@ -3353,6 +4200,7 @@ export function App() {
                 onMergeAllDuplicates={handleMergeAllDuplicates}
                 onRunIntegrityCheck={handleRunIntegrityCheck}
                 onPreviewBackupRestore={handlePreviewBackupRestore}
+                onPreviewFullBackupZip={handlePreviewFullBackupZip}
                 onRestoreBackup={handleRestoreBackup}
                 onOpenDiffModal={(preview, sourceLabel) =>
                   setDiffPreview({ preview, sourceLabel })
@@ -3482,13 +4330,29 @@ export function App() {
 
                       if (toCreate.length > 0 || toUpdate.length > 0) {
                         const allChanged = [...toCreate, ...toUpdate];
-                        await localDb.bulkPutBookmarks(allChanged);
-                        const updatedMap = new Map(toUpdate.map(p => [p.id, p]));
+                        let finalCreate = toCreate;
+                        let finalUpdate = toUpdate;
+                        if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+                          const orgRes = organizePostsByTags(allChanged, collectionsRef.current, {
+                            rules: autoRulesRef.current,
+                            createMissingFolders: true,
+                            minPostsForNewFolder: 2,
+                            cleanImportedTag: true,
+                          });
+                          if (orgRes.createdCollections.length > 0) {
+                            await persistAutoCreatedCollections(orgRes.createdCollections);
+                          }
+                          finalCreate = orgRes.updatedPosts.slice(0, toCreate.length);
+                          finalUpdate = orgRes.updatedPosts.slice(toCreate.length);
+                        }
+                        const finalAll = [...finalCreate, ...finalUpdate];
+                        await localDb.bulkPutBookmarks(finalAll);
+                        const updatedMap = new Map(finalUpdate.map(p => [p.id, p]));
                         setPosts(prev => {
                           const merged = updatedMap.size > 0 ? prev.map(p => updatedMap.get(p.id) || p) : prev;
-                          return toCreate.length > 0 ? [...toCreate, ...merged] : merged;
+                          return finalCreate.length > 0 ? [...finalCreate, ...merged] : merged;
                         });
-                        for (const p of allChanged) {
+                        for (const p of finalAll) {
                           if (p.mediaType === 'video' && p.mediaUrl) {
                             mediaPipeline.cacheVideoNow(p);
                           } else {
@@ -3550,19 +4414,46 @@ export function App() {
                           });
                         }
                         if (newPosts.length > 0 || (updatedPosts && updatedPosts.length > 0)) {
-                          const ruledNew =
-                            autoRules.length > 0
-                              ? newPosts.map(p => applyAutoRulesToPost(p, autoRules).updated)
+                          const rulesNow = autoRulesRef.current;
+                          const ruledNewBase =
+                            rulesNow.length > 0
+                              ? newPosts.map(p => applyAutoRulesToPost(p, rulesNow).updated)
                               : newPosts;
-                          const updatedMap = new Map((updatedPosts || []).map(p => [p.id, p]));
+                          let ruledNew = ruledNewBase;
+                          let finalUpdated = updatedPosts || [];
+                          if (storageSettingsRef.current.autoOrganizeByTags !== false) {
+                            const mergedColsBase = newCols.length > 0
+                              ? [
+                                  ...collectionsRef.current,
+                                  ...newCols.filter(c => !collectionsRef.current.some(e => e.id === c.id)),
+                                ]
+                              : collectionsRef.current;
+                            const orgRes = organizePostsByTags(
+                              [...ruledNewBase, ...finalUpdated],
+                              mergedColsBase,
+                              {
+                                rules: rulesNow,
+                                createMissingFolders: true,
+                                minPostsForNewFolder: 2,
+                                cleanImportedTag: true,
+                              }
+                            );
+                            if (orgRes.createdCollections.length > 0) {
+                              void persistAutoCreatedCollections(orgRes.createdCollections);
+                            }
+                            ruledNew = orgRes.updatedPosts.slice(0, ruledNewBase.length);
+                            finalUpdated = orgRes.updatedPosts.slice(ruledNewBase.length);
+                          }
+                          const updatedMap = new Map(finalUpdated.map(p => [p.id, p]));
                           setPosts(prev => {
                             const mergedPrev = updatedMap.size > 0
                               ? prev.map(p => updatedMap.get(p.id) || p)
                               : prev;
                             return ruledNew.length > 0 ? [...ruledNew, ...mergedPrev] : mergedPrev;
                           });
-                          if (autoRules.length > 0 && ruledNew.length > 0) {
-                            void localDb.bulkPutBookmarks(ruledNew);
+                          const toPersist = [...ruledNew, ...finalUpdated];
+                          if (toPersist.length > 0 && (rulesNow.length > 0 || storageSettingsRef.current.autoOrganizeByTags !== false)) {
+                            void localDb.bulkPutBookmarks(toPersist);
                           }
                         }
                         if (jobs.length > 0) {
@@ -3887,9 +4778,18 @@ export function App() {
         open={showAutoRules}
         rules={autoRules}
         collections={collections}
+        posts={posts}
+        autoOrganizeByTags={storageSettings.autoOrganizeByTags !== false}
+        onToggleAutoOrganizeByTags={enabled =>
+          void handleUpdateSettings({ autoOrganizeByTags: enabled })
+        }
         onClose={() => setShowAutoRules(false)}
         onSaveRules={handleSaveAutoRules}
         onRunRulesNow={handleRunAutoRulesNow}
+        onExtractHashtags={handleExtractHashtags}
+        onOrganizeByTags={handleOrganizeByTags}
+        onConsolidateFolders={handleConsolidateFolders}
+        onAutoTagAndOrganizeAll={handleAutoTagAndOrganizeAll}
       />
 
       <BackupDiffModal

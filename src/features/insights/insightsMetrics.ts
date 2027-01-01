@@ -256,3 +256,96 @@ export function exportInsightsReportCsv(params: {
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+
+export interface WeeklyDigest {
+  savedThisWeek: number;
+  savedLastWeek: number;
+  deltaPct: number | null;
+  topCreator: { username: string; count: number } | null;
+  topTag: { tag: string; count: number } | null;
+  unopenedCount: number;
+  untaggedCount: number;
+  offlineReadyCount: number;
+  offlineReadyPct: number;
+}
+
+export function buildWeeklyDigest(posts: Post[]): WeeklyDigest {
+  const now = Date.now();
+  const weekStart = now - 7 * DAY_MS;
+  const prevWeekStart = now - 14 * DAY_MS;
+
+  let savedThisWeek = 0;
+  let savedLastWeek = 0;
+  let unopenedCount = 0;
+  let untaggedCount = 0;
+  let offlineReadyCount = 0;
+
+  const creatorCounts = new Map<string, number>();
+  const tagCounts = new Map<string, number>();
+
+  for (const p of posts) {
+    const savedAt = p.importedAt || p.createdAt || 0;
+    const isThisWeek = savedAt >= weekStart;
+    if (isThisWeek) {
+      savedThisWeek += 1;
+      const uname = (p.creatorUsername || '').trim();
+      if (uname) creatorCounts.set(uname, (creatorCounts.get(uname) || 0) + 1);
+      for (const raw of p.tags || []) {
+        const tag = raw.trim().toLowerCase();
+        if (tag) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+      }
+    } else if (savedAt >= prevWeekStart) {
+      savedLastWeek += 1;
+    }
+
+    if (!(typeof p.lastOpenedAt === 'number' && p.lastOpenedAt > 0)) {
+      unopenedCount += 1;
+    }
+    if ((p.tags?.length || 0) === 0) {
+      untaggedCount += 1;
+    }
+    if (p.mediaStatus === 'cached') {
+      offlineReadyCount += 1;
+    }
+  }
+
+  let topCreator: { username: string; count: number } | null = null;
+  for (const [username, count] of creatorCounts.entries()) {
+    if (!topCreator || count > topCreator.count) {
+      topCreator = { username, count };
+    }
+  }
+
+  let topTag: { tag: string; count: number } | null = null;
+  for (const [tag, count] of tagCounts.entries()) {
+    if (!topTag || count > topTag.count) {
+      topTag = { tag, count };
+    }
+  }
+
+  return {
+    savedThisWeek,
+    savedLastWeek,
+    deltaPct: computeDeltaPct(savedThisWeek, savedLastWeek),
+    topCreator,
+    topTag,
+    unopenedCount,
+    untaggedCount,
+    offlineReadyCount,
+    offlineReadyPct: posts.length > 0 ? Math.round((offlineReadyCount / posts.length) * 100) : 0,
+  };
+}
+
+export function getUnopenedPosts(posts: Post[], limit = 6): Post[] {
+  return posts
+    .filter(p => !(typeof p.lastOpenedAt === 'number' && p.lastOpenedAt > 0))
+    .sort((a, b) => {
+      // Show offline-ready posts first so clicking them opens instantly
+      const aCached = a.mediaStatus === 'cached' ? 1 : 0;
+      const bCached = b.mediaStatus === 'cached' ? 1 : 0;
+      if (aCached !== bCached) return bCached - aCached;
+      // Show slightly older saves first to resurface forgotten gems
+      return (a.importedAt || a.createdAt || 0) - (b.importedAt || b.createdAt || 0);
+    })
+    .slice(0, limit);
+}

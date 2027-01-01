@@ -4,6 +4,10 @@ import { InstagramImage } from './InstagramImage';
 import { CreatorAvatar } from './CreatorAvatar';
 import { localDb } from '../../storage/indexedDbStore';
 import {
+  playVideoWithSessionAudio,
+  useSessionVideoAudio,
+} from '../../hooks/useSessionVideoAudio';
+import {
   formatBytes,
   getPostDisplayUrl,
   isCdnUrlExpired,
@@ -73,6 +77,12 @@ export const DockedPostInspector: React.FC<DockedPostInspectorProps> = ({
   const [playingVideo, setPlayingVideo] = useState(false);
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const mutedFallbackRef = React.useRef(false);
+  const {
+    isMuted: sessionMuted,
+    volume: sessionVolume,
+    setMuted: setSessionMuted,
+  } = useSessionVideoAudio();
 
   const isCarousel = isPostCarousel(post);
   const isVideo = isPostVideo(post);
@@ -286,7 +296,28 @@ export const DockedPostInspector: React.FC<DockedPostInspectorProps> = ({
               src={videoSrc}
               controls
               autoPlay
+              loop
+              muted={sessionMuted}
               playsInline
+              onCanPlay={e => {
+                const v = e.currentTarget;
+                if (v.paused) {
+                  void playVideoWithSessionAudio(v, {
+                    muted: sessionMuted,
+                    volume: sessionVolume,
+                  }).then(res => {
+                    mutedFallbackRef.current = res.mutedFallback;
+                  });
+                }
+              }}
+              onVolumeChange={e => {
+                const v = e.currentTarget;
+                if (mutedFallbackRef.current && v.muted) return;
+                mutedFallbackRef.current = false;
+                if (v.muted !== sessionMuted) {
+                  setSessionMuted(v.muted);
+                }
+              }}
               className="w-full max-h-[340px] object-contain bg-black"
             />
           ) : (

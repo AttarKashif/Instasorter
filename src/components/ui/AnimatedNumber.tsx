@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
+import NumberFlow from '@number-flow/react';
 
 interface AnimatedNumberProps {
   value: number;
@@ -8,52 +9,33 @@ interface AnimatedNumberProps {
 }
 
 /**
- * Smoothly interpolates numeric readouts (KPI tiles, progress percentages)
- * while respecting reduced-motion preferences and keeping tabular numerals crisp.
+ * Powered by @number-flow/react for crisp digit-spinning transitions on KPI readouts
+ * and counters while respecting reduced-motion preferences and keeping tabular numerals.
  */
 export const AnimatedNumber: React.FC<AnimatedNumberProps> = ({
   value,
-  formatter = v => Math.round(v).toLocaleString(),
+  formatter,
   durationMs = 420,
   className = '',
 }) => {
-  const [display, setDisplay] = useState(value);
-  const prevRef = useRef(value);
-  const rafRef = useRef<number | null>(null);
+  const safeVal = Number.isFinite(value) ? value : 0;
 
-  useEffect(() => {
-    const startVal = prevRef.current;
-    prevRef.current = value;
-    if (startVal === value) return;
+  // Use custom formatter directly when callers format units (e.g., "1.2 GB", "42%")
+  if (formatter) {
+    return (
+      <span className={`tabular-nums ${className}`}>
+        {formatter(safeVal)}
+      </span>
+    );
+  }
 
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      (document.documentElement.classList.contains('reduce-motion') ||
-        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-
-    if (prefersReduced || durationMs <= 0) {
-      setDisplay(value);
-      return;
-    }
-
-    const startTime = performance.now();
-    const tick = (now: number) => {
-      const t = Math.min(1, (now - startTime) / durationMs);
-      // Cubic ease-out
-      const eased = 1 - Math.pow(1 - t, 3);
-      setDisplay(startVal + (value - startVal) * eased);
-      if (t < 1) {
-        rafRef.current = requestAnimationFrame(tick);
-      } else {
-        setDisplay(value);
-      }
-    };
-
-    rafRef.current = requestAnimationFrame(tick);
-    return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    };
-  }, [value, durationMs]);
-
-  return <span className={`tabular-nums ${className}`}>{formatter(display)}</span>;
+  return (
+    <NumberFlow
+      value={Math.round(safeVal)}
+      className={`tabular-nums ${className}`}
+      transformTiming={{ duration: durationMs, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }}
+      spinTiming={{ duration: durationMs, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }}
+      opacityTiming={{ duration: Math.min(260, durationMs), easing: 'ease-out' }}
+    />
+  );
 };

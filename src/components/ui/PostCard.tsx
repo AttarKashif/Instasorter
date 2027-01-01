@@ -11,6 +11,12 @@ import { writeDraggedPostIds } from '../../utils/dragDrop';
 import { localDb } from '../../storage/indexedDbStore';
 import { mediaPipeline } from '../../media/mediaPipeline';
 import {
+  claimActiveFeedVideo,
+  playVideoWithSessionAudio,
+  releaseActiveFeedVideo,
+  useSessionVideoAudio,
+} from '../../hooks/useSessionVideoAudio';
+import {
   formatBytes,
   getPostDisplayUrl,
   isCdnUrlExpired,
@@ -105,7 +111,12 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   const [activeSlide, setActiveSlide] = useState(0);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [playingInline, setPlayingInline] = useState(false);
-  const [mutedInline, setMutedInline] = useState(true);
+  const {
+    isMuted: sessionMuted,
+    volume: sessionVolume,
+    activeFeedVideoId,
+    toggleMuted: toggleSessionMuted,
+  } = useSessionVideoAudio();
   const [linkCopied, setLinkCopied] = useState(false);
   const [cachedVideoUrl, setCachedVideoUrl] = useState<string | null>(null);
   const [showHeartPop, setShowHeartPop] = useState(false);
@@ -126,23 +137,62 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   const singleTapTimerRef = useRef<number | null>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const articleRef = useRef<HTMLElement>(null);
+  const inlineVideoRef = useRef<HTMLVideoElement>(null);
+  const userPausedInlineRef = useRef(false);
+  const canAutoPlayVideo = Boolean(
+    isVideo &&
+      (post.hasVideoCache ||
+        (isSafeHttpUrl(post.mediaUrl) &&
+          isVideoMediaUrl(post.mediaUrl) &&
+          !isCdnUrlExpired(post.mediaUrl)))
+  );
 
+  // Instagram-style feed auto-play when >=60% visible and instant stop when scrolled away
   useEffect(() => {
-    if (!playingInline || typeof IntersectionObserver === 'undefined') return;
+    if (!canAutoPlayVideo || selectionMode || typeof IntersectionObserver === 'undefined') return;
     const node = articleRef.current;
     if (!node) return;
     const observer = new IntersectionObserver(
       entries => {
         const entry = entries[0];
-        if (entry && !entry.isIntersecting) {
+        if (!entry) return;
+        if (entry.intersectionRatio >= 0.6) {
+          if (!userPausedInlineRef.current) {
+            claimActiveFeedVideo(post.id);
+            setPlayingInline(true);
+          }
+        } else if (entry.intersectionRatio < 0.3) {
+          userPausedInlineRef.current = false;
           setPlayingInline(false);
+          releaseActiveFeedVideo(post.id);
         }
       },
-      { threshold: 0.1 }
+      { threshold: [0.15, 0.3, 0.6, 0.85] }
     );
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [playingInline]);
+    return () => {
+      observer.disconnect();
+      releaseActiveFeedVideo(post.id);
+    };
+  }, [canAutoPlayVideo, selectionMode, post.id]);
+
+  // Pause immediately when another feed card becomes the active playing video
+  useEffect(() => {
+    if (playingInline && activeFeedVideoId && activeFeedVideoId !== post.id) {
+      setPlayingInline(false);
+    }
+  }, [playingInline, activeFeedVideoId, post.id]);
+
+  // Sync live session mute & volume changes to the playing inline video
+  useEffect(() => {
+    const vid = inlineVideoRef.current;
+    if (!vid || !playingInline) return;
+    vid.volume = Math.max(0, Math.min(1, sessionVolume));
+    vid.muted = sessionMuted;
+    if (!sessionMuted && vid.paused) {
+      void playVideoWithSessionAudio(vid, { muted: false, volume: sessionVolume });
+    }
+  }, [playingInline, sessionMuted, sessionVolume]);
 
   const handleCoverFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -687,25 +737,54 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         {playingInline && playableVideoSrc ? (
           <div className="relative bg-black" onClick={e => e.stopPropagation()}>
             <video
+              ref={inlineVideoRef}
               key={playableVideoSrc}
               src={playableVideoSrc}
               controls
               autoPlay
-              muted={mutedInline}
+              muted={sessionMuted}
               loop
               playsInline
+              onCanPlay={e => {
+                const v = e.currentTarget;
+                if (v.paused && !userPausedInlineRef.current) {
+                  void playVideoWithSessionAudio(v, {
+                    muted: sessionMuted,
+                    volume: sessionVolume,
+                  });
+                }
+              }}
+              onPause={() => {
+                const v = inlineVideoRef.current;
+                if (v && v.paused && activeFeedVideoId === post.id) {
+                  userPausedInlineRef.current = true;
+                }
+              }}
+              onPlay={() => {
+                userPausedInlineRef.current = false;
+                claimActiveFeedVideo(post.id);
+              }}
               className="w-full h-auto max-h-[85vh] block object-contain bg-black"
             />
             <button
               type="button"
               onClick={e => {
                 e.stopPropagation();
-                setMutedInline(prev => !prev);
+                const nextMuted = toggleSessionMuted();
+                const v = inlineVideoRef.current;
+                if (v) {
+                  v.muted = nextMuted;
+                  if (!nextMuted) {
+                    v.volume = Math.max(0.05, sessionVolume);
+                    if (v.paused) v.play().catch(() => {});
+                  }
+                }
               }}
-              aria-label={mutedInline ? 'Unmute video' : 'Mute video'}
+              aria-label={sessionMuted ? 'Unmute all Reels' : 'Mute all Reels'}
+              title={sessionMuted ? 'Unmute for session' : 'Mute for session'}
               className="absolute bottom-3 right-3 w-8 h-8 rounded-full bg-black/65 text-white flex items-center justify-center backdrop-blur-sm transition-transform active:scale-90"
             >
-              {mutedInline ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              {sessionMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
           </div>
         ) : (

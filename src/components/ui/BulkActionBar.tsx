@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Collection } from '../../types';
-import { floatingBarVariants, popoverUpVariants, SPRING_SNAPPY } from '../../utils/motion';
+import { floatingBarVariants, popoverUpVariants } from '../../utils/motion';
+import { AnimatedNumber } from './AnimatedNumber';
 import {
   Check,
   Download,
@@ -234,17 +235,13 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
               >
                 <X className="w-4 h-4" />
               </button>
-              <motion.span
-                key={selectedIds.length}
-                initial={{ scale: 0.8, opacity: 0.6 }}
-                animate={{ scale: 1, opacity: 1 }}
-                transition={SPRING_SNAPPY}
+              <span
                 className="text-xs sm:text-[13px] font-semibold tabular-nums whitespace-nowrap truncate"
                 style={{ color: 'var(--ios-label)' }}
               >
-                {selectedIds.length.toLocaleString()}
+                <AnimatedNumber value={selectedIds.length} />
                 <span className="hidden xs:inline sm:inline"> selected</span>
-              </motion.span>
+              </span>
               <button
                 type="button"
                 onClick={allSelected ? onClearSelection : onSelectAll}

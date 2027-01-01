@@ -15,6 +15,14 @@ export function matchesSmartRules(post: Post, rules: SmartCollectionRules): bool
   if (rules.hasNotesOnly && !(post.notes && post.notes.trim().length > 0)) return false;
   if (rules.hasTagsOnly && (post.tags?.length || 0) === 0) return false;
   if (rules.untaggedOnly && (post.tags?.length || 0) > 0) return false;
+  if (rules.unopenedOnly && typeof post.lastOpenedAt === 'number' && post.lastOpenedAt > 0) {
+    return false;
+  }
+  if (rules.savedWithinDays && rules.savedWithinDays > 0) {
+    const savedAt = post.importedAt || post.createdAt || 0;
+    const cutoff = Date.now() - rules.savedWithinDays * 24 * 60 * 60 * 1000;
+    if (savedAt < cutoff) return false;
+  }
   if (rules.minSlides && rules.minSlides > 1 && (post.additionalSlides?.length || 0) < rules.minSlides) {
     return false;
   }
@@ -121,6 +129,10 @@ export function describeSmartRules(rules: SmartCollectionRules): string {
   if (rules.hasNotesOnly) parts.push('Has notes');
   if (rules.hasTagsOnly) parts.push('Has tags');
   if (rules.untaggedOnly) parts.push('Untagged');
+  if (rules.unopenedOnly) parts.push('Never opened');
+  if (rules.savedWithinDays && rules.savedWithinDays > 0) {
+    parts.push(`Last ${rules.savedWithinDays}d`);
+  }
   if (rules.minSlides && rules.minSlides > 1) parts.push(`${rules.minSlides}+ slides`);
   if (rules.reelsOnly || rules.mediaType === 'video') parts.push('Reels');
   else if (rules.mediaType === 'image') parts.push('Photos');
@@ -134,3 +146,49 @@ export function describeSmartRules(rules: SmartCollectionRules): string {
   if (rules.dateFrom || rules.dateTo) parts.push('Date range');
   return parts.length > 0 ? parts.join(' · ') : 'All saved posts';
 }
+
+export interface SmartCollectionTemplate {
+  id: string;
+  name: string;
+  description: string;
+  rules: SmartCollectionRules;
+}
+
+export const SMART_COLLECTION_TEMPLATES: SmartCollectionTemplate[] = [
+  {
+    id: 'tpl_never_opened',
+    name: 'Never opened',
+    description: 'Saved posts you have not opened yet',
+    rules: { unopenedOnly: true, sortBy: 'recently_added' },
+  },
+  {
+    id: 'tpl_saved_this_week',
+    name: 'Saved this week',
+    description: 'Everything added in the last 7 days',
+    rules: { savedWithinDays: 7, sortBy: 'recently_added' },
+  },
+  {
+    id: 'tpl_offline_reels',
+    name: 'Offline Reels',
+    description: 'Reels saved on this device',
+    rules: { reelsOnly: true, offlineOnly: true, sortBy: 'recently_added' },
+  },
+  {
+    id: 'tpl_unsorted',
+    name: 'Unsorted posts',
+    description: 'Posts not placed in any collection yet',
+    rules: { uncollectedOnly: true, sortBy: 'recently_added' },
+  },
+  {
+    id: 'tpl_guides',
+    name: 'Multi-slide guides',
+    description: 'Carousels with 4 or more slides',
+    rules: { mediaType: 'carousel', minSlides: 4, sortBy: 'most_slides' },
+  },
+  {
+    id: 'tpl_to_try',
+    name: 'To try soon',
+    description: 'Posts marked to try later',
+    rules: { actionStatus: 'to_try', sortBy: 'recently_added' },
+  },
+];

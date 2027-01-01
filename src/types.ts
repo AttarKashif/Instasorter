@@ -68,6 +68,8 @@ export interface Post {
   originalTimestamp?: number;
   importedAt: number;
   lastAccessedAt: number;
+  /** Timestamp of the last time the user explicitly opened this post */
+  lastOpenedAt?: number;
   likesCount?: number;
   commentsCount?: number;
   additionalSlides?: { url: string; type: 'image' | 'video'; width?: number; height?: number }[];
@@ -137,6 +139,8 @@ export interface SmartCollectionRules {
   hasNotesOnly?: boolean;
   hasTagsOnly?: boolean;
   untaggedOnly?: boolean;
+  unopenedOnly?: boolean;
+  savedWithinDays?: number;
   minSlides?: number;
   actionStatus?: 'all' | 'to_try' | 'tried' | 'reference' | 'archived';
   mediaStatus?: 'all' | MediaCacheStatus;
@@ -167,14 +171,22 @@ export interface AutoTagRule {
   id: string;
   name: string;
   enabled: boolean;
-  /** Comma-separated keywords matched against caption, notes, or tags */
+  /** Comma-separated keywords matched against caption, notes, OCR, location, audio, or tags */
   keywords: string;
+  /** Match any keyword (default) or require all keywords */
+  matchMode?: 'any' | 'all';
+  /** Optional comma-separated keywords that exclude a post from matching */
+  excludeKeywords?: string;
+  /** Optional media type restriction */
+  mediaTypeFilter?: 'all' | 'image' | 'video' | 'carousel';
   /** Optional creator username (without @) */
   creatorMatch?: string;
   /** Tags to add when rule matches */
   addTags: string[];
   /** Optional collection ID to assign when rule matches */
   addCollectionId?: string;
+  /** If true and no addCollectionId is set, create/reuse a folder named after the rule */
+  autoCreateFolder?: boolean;
   createdAt: number;
 }
 
@@ -280,6 +292,10 @@ export interface StorageSettings {
   hoverVideoPreview?: boolean;
   backgroundFetchEnabled?: boolean;
   keepAwakeWhileFetching?: boolean;
+  dailyHelperReminder?: boolean;
+  dailyHelperReminderNotifications?: boolean;
+  /** Automatically file posts into matching collection folders based on their tags */
+  autoOrganizeByTags?: boolean;
 }
 
 export interface StorageStats {

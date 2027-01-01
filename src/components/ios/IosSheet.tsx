@@ -1,12 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion, useTransform } from 'framer-motion';
-import { useEdgeSwipeDismiss } from '../../hooks/useEdgeSwipeDismiss';
-import {
-  backdropVariants,
-  dialogDesktopVariants,
-  mobileSheetVariants,
-} from '../../utils/motion';
+import { Drawer } from 'vaul';
+import { AnimatePresence, motion } from 'framer-motion';
+import { backdropVariants, dialogDesktopVariants } from '../../utils/motion';
 
 interface IosSheetProps {
   open: boolean;
@@ -20,8 +16,8 @@ interface IosSheetProps {
 }
 
 /**
- * Uniform iOS Bottom Sheet (mobile, swipe-down to dismiss) / Centered Spring Dialog (sm+).
- * Powered by Framer Motion AnimatePresence so both opening and closing stay buttery smooth.
+ * Uniform iOS Bottom Sheet (mobile, powered by Vaul with native drag-to-close physics)
+ * and Centered Spring Dialog (sm+ desktop, powered by Framer Motion).
  */
 export const IosSheet: React.FC<IosSheetProps> = ({
   open,
@@ -37,17 +33,6 @@ export const IosSheet: React.FC<IosSheetProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 640 : true
   );
 
-  const sheetSwipe = useEdgeSwipeDismiss({
-    onClose,
-    disabled: isDesktop,
-    allowSwipeDown: true,
-    thresholdPx: 88,
-  });
-  const backdropFade = useTransform(sheetSwipe.y, (vy: number) => {
-    const safeY = Number.isFinite(vy) ? vy : 0;
-    return Math.min(1, Math.max(0, 1 - Math.max(0, safeY) / 320));
-  });
-
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const mq = window.matchMedia('(min-width: 640px)');
@@ -58,8 +43,7 @@ export const IosSheet: React.FC<IosSheetProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    sheetSwipe.y.set(0);
+    if (!open || !isDesktop) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
@@ -74,10 +58,105 @@ export const IosSheet: React.FC<IosSheetProps> = ({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKey);
     };
-  }, [open, onClose]);
+  }, [open, isDesktop, onClose]);
+
+  const headerBar = (
+    <div
+      className="px-4 sm:px-5 py-3 flex items-center justify-between gap-2 border-b shrink-0"
+      style={{
+        backgroundColor: 'var(--ios-surface)',
+        borderColor: 'var(--ios-separator)',
+      }}
+    >
+      <div className="min-w-[68px] flex justify-start">
+        {leftAction || (
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[13px] font-medium min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
+            style={{ color: 'var(--ios-secondary-label)' }}
+          >
+            Cancel
+          </button>
+        )}
+      </div>
+
+      <h3
+        className="ios-display text-[15px] font-bold truncate text-center"
+        style={{ color: 'var(--ios-label)' }}
+      >
+        {title}
+      </h3>
+
+      <div className="min-w-[68px] flex justify-end">
+        {rightAction || (
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[13px] font-semibold min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
+            style={{ color: 'var(--ios-blue)' }}
+          >
+            Done
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  // Mobile: native Vaul bottom sheet with physics drag-to-close
+  if (!isDesktop) {
+    return (
+      <Drawer.Root
+        open={open}
+        onOpenChange={nextOpen => {
+          if (!nextOpen) onClose();
+        }}
+        shouldScaleBackground={false}
+      >
+        <Drawer.Portal>
+          <Drawer.Overlay className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-sm" />
+          <Drawer.Content
+            aria-label={title}
+            className={`fixed inset-x-0 bottom-0 z-[71] mx-auto w-full ${maxWidthClass} max-h-[92dvh] rounded-t-[24px] overflow-hidden flex flex-col focus:outline-none`}
+            style={{
+              backgroundColor: 'var(--ios-surface)',
+              borderTop: '1px solid var(--ios-separator)',
+              boxShadow: 'var(--ios-shadow-sheet)',
+            }}
+          >
+            <Drawer.Title className="sr-only">{title}</Drawer.Title>
+            <div className="flex justify-center pt-2.5 pb-1 shrink-0 cursor-grab active:cursor-grabbing">
+              <div
+                className="w-10 h-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--ios-separator-strong)' }}
+              />
+            </div>
+            {headerBar}
+            <div className="p-4 overflow-y-auto flex-1 space-y-4 overscroll-contain">
+              {children}
+            </div>
+            {footer ? (
+              <div
+                className="px-4 pt-3 pb-[calc(18px+env(safe-area-inset-bottom,0px))] border-t shrink-0"
+                style={{
+                  backgroundColor: 'var(--ios-surface)',
+                  borderColor: 'var(--ios-separator)',
+                }}
+              >
+                {footer}
+              </div>
+            ) : (
+              <div className="pb-[env(safe-area-inset-bottom,0px)] shrink-0" />
+            )}
+          </Drawer.Content>
+        </Drawer.Portal>
+      </Drawer.Root>
+    );
+  }
 
   if (typeof document === 'undefined') return null;
 
+  // Desktop: centered Framer Motion spring dialog
   return createPortal(
     <AnimatePresence>
       {open && (
@@ -87,12 +166,11 @@ export const IosSheet: React.FC<IosSheetProps> = ({
           initial="hidden"
           animate="visible"
           exit="exit"
-          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4"
           onClick={onClose}
         >
-          <motion.div
+          <div
             aria-hidden="true"
-            style={isDesktop ? undefined : { opacity: backdropFade }}
             className="absolute inset-0 bg-black/50 backdrop-blur-sm pointer-events-none"
           />
           <motion.div
@@ -100,83 +178,25 @@ export const IosSheet: React.FC<IosSheetProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label={title}
-            variants={isDesktop ? dialogDesktopVariants : mobileSheetVariants}
+            variants={dialogDesktopVariants}
             initial="hidden"
             animate="visible"
             exit="exit"
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[90dvh] flex flex-col`}
+            className={`relative z-10 w-full ${maxWidthClass} max-h-[88dvh] rounded-[20px] overflow-hidden flex flex-col will-change-transform`}
+            style={{
+              backgroundColor: 'var(--ios-surface)',
+              border: '1px solid var(--ios-separator)',
+              boxShadow: 'var(--ios-shadow-sheet)',
+            }}
             onClick={e => e.stopPropagation()}
           >
-            <motion.div
-              className="w-full rounded-t-[20px] sm:rounded-[16px] overflow-hidden flex flex-col max-h-[90dvh] will-change-transform"
-              style={{
-                y: isDesktop ? 0 : sheetSwipe.y,
-                backgroundColor: 'var(--ios-surface)',
-                border: '1px solid var(--ios-separator)',
-                boxShadow: 'var(--ios-shadow-sheet)',
-              }}
-            >
-            {/* Mobile Grabber + Header handle swipe-down-to-close */}
-            <div {...sheetSwipe.handlers} className="shrink-0 touch-none sm:touch-auto">
-              <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0 cursor-grab active:cursor-grabbing">
-                <div
-                  className="w-9 h-1 rounded-full"
-                  style={{ backgroundColor: 'var(--ios-separator-strong)' }}
-                />
-              </div>
-
-              {/* Sheet Navigation Bar */}
-              <div
-                className="px-4 sm:px-5 py-3 flex items-center justify-between gap-2 border-b shrink-0"
-                style={{
-                  backgroundColor: 'var(--ios-surface)',
-                  borderColor: 'var(--ios-separator)',
-                }}
-              >
-                <div className="min-w-[68px] flex justify-start">
-                  {leftAction || (
-                    <button
-                      type="button"
-                      onClick={onClose}
-                      className="text-[13px] font-medium min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
-                      style={{ color: 'var(--ios-secondary-label)' }}
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-
-                <h3
-                  className="ios-display text-[15px] font-bold truncate text-center"
-                  style={{ color: 'var(--ios-label)' }}
-                >
-                  {title}
-                </h3>
-
-                <div className="min-w-[68px] flex justify-end">
-                  {rightAction || (
-                    <button
-                      type="button"
-                      onClick={onClose}
-                      className="text-[13px] font-semibold min-h-[40px] sm:min-h-[34px] px-1 flex items-center active:opacity-60 transition-opacity"
-                      style={{ color: 'var(--ios-blue)' }}
-                    >
-                      Done
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Scrollable Sheet Content */}
-            <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4">
+            {headerBar}
+            <div className="p-5 overflow-y-auto flex-1 space-y-4">
               {children}
             </div>
-
-            {/* Optional Sticky Footer */}
             {footer && (
               <div
-                className="px-4 sm:px-5 pt-3 pb-[calc(18px+env(safe-area-inset-bottom,0px))] sm:pb-4 border-t shrink-0"
+                className="px-5 py-4 border-t shrink-0"
                 style={{
                   backgroundColor: 'var(--ios-surface)',
                   borderColor: 'var(--ios-separator)',
@@ -185,10 +205,6 @@ export const IosSheet: React.FC<IosSheetProps> = ({
                 {footer}
               </div>
             )}
-            {!footer && (
-              <div className="pb-[env(safe-area-inset-bottom,0px)] shrink-0" />
-            )}
-            </motion.div>
           </motion.div>
         </motion.div>
       )}

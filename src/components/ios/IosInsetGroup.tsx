@@ -1,4 +1,6 @@
 import React from 'react';
+import { motion } from 'framer-motion';
+import { SPRING_SNAPPY } from '../../utils/motion';
 
 interface IosInsetGroupProps {
   title?: string;
@@ -51,24 +53,28 @@ interface IosSwitchProps {
 }
 
 export const IosSwitch: React.FC<IosSwitchProps> = ({ checked, onChange, ariaLabel }) => (
-  <button
+  <motion.button
     type="button"
     role="switch"
     aria-checked={checked}
     aria-label={ariaLabel}
+    whileTap="tap"
     onClick={() => onChange(!checked)}
-    className="ios-switch"
+    className="ios-switch transition-colors duration-200"
     style={{
       backgroundColor: checked ? 'var(--ios-switch-green)' : 'var(--ios-fill)',
     }}
   >
-    <span
+    <motion.span
       className="ios-switch-thumb"
-      style={{
-        transform: checked ? 'translateX(20px)' : 'translateX(0px)',
+      initial={false}
+      animate={{ x: checked ? 20 : 0 }}
+      variants={{
+        tap: { scaleX: 1.18, scaleY: 0.94 },
       }}
+      transition={SPRING_SNAPPY}
     />
-  </button>
+  </motion.button>
 );
 
 interface IosListRowProps {

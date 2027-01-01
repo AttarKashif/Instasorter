@@ -1,8 +1,15 @@
-import React, { useState } from 'react';
-import { X, GitMerge, AlertTriangle, Check } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { X, GitMerge, AlertTriangle, Check, FolderArchive, ShieldCheck } from 'lucide-react';
 import { BackupRestorePreview } from '../../utils/exportLibrary';
+import { summarizeBackupManifest } from '../../utils/fullBackupArchive';
+import { formatBytes } from '../../utils/instagram';
 
 export type ConflictResolution = 'merge' | 'local' | 'incoming';
+
+export interface BackupRestoreOptions {
+  verifyIntegrity?: boolean;
+  restoreMissingMedia?: boolean;
+}
 
 interface BackupDiffModalProps {
   preview: BackupRestorePreview | null;
@@ -11,7 +18,8 @@ interface BackupDiffModalProps {
   onApply: (
     preview: BackupRestorePreview,
     mode: 'merge' | 'replace',
-    resolutions: Record<string, ConflictResolution>
+    resolutions: Record<string, ConflictResolution>,
+    options?: BackupRestoreOptions
   ) => Promise<void>;
 }
 
@@ -24,6 +32,13 @@ export const BackupDiffModal: React.FC<BackupDiffModalProps> = ({
   const [resolutions, setResolutions] = useState<Record<string, ConflictResolution>>({});
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [verifyIntegrity, setVerifyIntegrity] = useState(true);
+  const [restoreMissingMedia, setRestoreMissingMedia] = useState(true);
+
+  const mediaSummary = useMemo(
+    () => (preview?.mediaManifest ? summarizeBackupManifest(preview.mediaManifest) : null),
+    [preview?.mediaManifest]
+  );
 
   if (!preview) return null;
 
@@ -38,7 +53,10 @@ export const BackupDiffModal: React.FC<BackupDiffModalProps> = ({
   const handleRun = async (mode: 'merge' | 'replace') => {
     setBusy(true);
     try {
-      await onApply(preview, mode, resolutions);
+      await onApply(preview, mode, resolutions, {
+        verifyIntegrity: Boolean(mediaSummary?.hasChecksums && verifyIntegrity),
+        restoreMissingMedia,
+      });
       setConfirmReplace(false);
       onClose();
     } finally {
@@ -110,6 +128,75 @@ export const BackupDiffModal: React.FC<BackupDiffModalProps> = ({
               <div className="text-[11px]" style={{ color: 'var(--ios-tertiary-label)' }}>Differences</div>
             </div>
           </div>
+
+          {typeof preview.mediaCount === 'number' && preview.mediaCount > 0 && (
+            <div
+              className="rounded-[12px] px-3.5 py-3 space-y-2.5 text-xs border"
+              style={{
+                backgroundColor: 'var(--ios-blue-tint)',
+                borderColor: 'var(--ios-blue)',
+                color: 'var(--ios-label)',
+              }}
+            >
+              <div className="flex items-start gap-2.5">
+                <FolderArchive className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ios-blue)' }} />
+                <div className="min-w-0 space-y-0.5">
+                  <div>
+                    <span className="font-semibold" style={{ color: 'var(--ios-blue)' }}>
+                      Includes {preview.mediaCount.toLocaleString()} offline media{' '}
+                      {preview.mediaCount === 1 ? 'file' : 'files'}
+                    </span>
+                    {typeof preview.mediaTotalBytes === 'number' && preview.mediaTotalBytes > 0 && (
+                      <span className="tabular-nums font-mono ml-1" style={{ color: 'var(--ios-secondary-label)' }}>
+                        ({formatBytes(preview.mediaTotalBytes)})
+                      </span>
+                    )}
+                  </div>
+                  {mediaSummary && (
+                    <div className="text-[11px] tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
+                      {[
+                        mediaSummary.photoCount > 0 ? `${mediaSummary.photoCount} photos` : '',
+                        mediaSummary.videoCount > 0 ? `${mediaSummary.videoCount} videos` : '',
+                        mediaSummary.thumbCount > 0 ? `${mediaSummary.thumbCount} thumbnails` : '',
+                        mediaSummary.slideCount > 0 ? `${mediaSummary.slideCount} slides` : '',
+                        mediaSummary.avatarCount > 0 ? `${mediaSummary.avatarCount} avatars` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5 pt-1 border-t text-[11px]" style={{ borderColor: 'rgba(0, 149, 246, 0.22)' }}>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={restoreMissingMedia}
+                    onChange={e => setRestoreMissingMedia(e.target.checked)}
+                    className="rounded accent-[var(--ios-blue)]"
+                  />
+                  <span style={{ color: 'var(--ios-label)' }}>
+                    Fill in missing offline media for already-saved posts (merge mode)
+                  </span>
+                </label>
+                {mediaSummary?.hasChecksums && (
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={verifyIntegrity}
+                      onChange={e => setVerifyIntegrity(e.target.checked)}
+                      className="rounded accent-[var(--ios-blue)]"
+                    />
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ios-blue)' }} />
+                    <span style={{ color: 'var(--ios-label)' }}>
+                      Verify file integrity (SHA-256 · {mediaSummary.checksumCount.toLocaleString()} checksums)
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
 
           {preview.conflicts.length > 0 ? (
             <div className="space-y-2.5">
@@ -241,7 +328,11 @@ export const BackupDiffModal: React.FC<BackupDiffModalProps> = ({
               onClick={() => void handleRun('merge')}
               className="ios-btn-primary px-4 py-2 rounded-[10px] text-xs font-semibold"
             >
-              {busy ? 'Applying…' : 'Apply merge'}
+              {busy
+                ? preview.mediaCount && preview.mediaCount > 0
+                  ? 'Restoring media…'
+                  : 'Applying…'
+                : 'Apply merge'}
             </button>
           </div>
         </div>

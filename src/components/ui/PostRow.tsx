@@ -10,6 +10,12 @@ import { writeDraggedPostIds } from '../../utils/dragDrop';
 import { localDb } from '../../storage/indexedDbStore';
 import { getPostDisplayUrl, isPostCarousel, isPostVideo, isSafeHttpUrl } from '../../utils/instagram';
 import {
+  claimActiveFeedVideo,
+  playVideoWithSessionAudio,
+  releaseActiveFeedVideo,
+  useSessionVideoAudio,
+} from '../../hooks/useSessionVideoAudio';
+import {
   Heart,
   Play,
   Bookmark,
@@ -77,6 +83,14 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
   const [activeSlide, setActiveSlide] = useState(0);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [playingInline, setPlayingInline] = useState(false);
+  const {
+    isMuted: sessionMuted,
+    volume: sessionVolume,
+    activeFeedVideoId,
+    setMuted: setSessionMuted,
+  } = useSessionVideoAudio();
+  const inlineVideoRef = useRef<HTMLVideoElement>(null);
+  const mutedFallbackRef = useRef(false);
   const [cachedVideoUrl, setCachedVideoUrl] = useState<string | null>(null);
   const [heartPopKey, setHeartPopKey] = useState(0);
   const [heartBounceKey, setHeartBounceKey] = useState(0);
@@ -84,6 +98,36 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
   const swipedRef = useRef(false);
   const lastTapRef = useRef<number>(0);
   const singleTapTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (playingInline && activeFeedVideoId && activeFeedVideoId !== post.id) {
+      setPlayingInline(false);
+    }
+  }, [playingInline, activeFeedVideoId, post.id]);
+
+  useEffect(() => {
+    const vid = inlineVideoRef.current;
+    if (!vid || !playingInline) return;
+    vid.volume = Math.max(0, Math.min(1, sessionVolume));
+    vid.muted = sessionMuted;
+  }, [playingInline, sessionMuted, sessionVolume]);
+
+  useEffect(() => {
+    const vid = inlineVideoRef.current;
+    if (!playingInline || !vid || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      entries => {
+        const entry = entries[0];
+        if (entry && entry.intersectionRatio < 0.25) {
+          setPlayingInline(false);
+          releaseActiveFeedVideo(post.id);
+        }
+      },
+      { threshold: [0.1, 0.25, 0.5] }
+    );
+    obs.observe(vid);
+    return () => obs.disconnect();
+  }, [playingInline, post.id]);
 
   const primaryUrl = getPostDisplayUrl(post);
   const primaryRef = post.mediaRefs?.[0];
@@ -444,11 +488,34 @@ export const PostRow: React.FC<PostRowProps> = React.memo(({
       >
         {playingInline && playableVideoSrc ? (
           <video
+            ref={inlineVideoRef}
             key={playableVideoSrc}
             src={playableVideoSrc}
             controls
             autoPlay
+            muted={sessionMuted}
+            loop
             playsInline
+            onCanPlay={e => {
+              const v = e.currentTarget;
+              if (v.paused) {
+                void playVideoWithSessionAudio(v, {
+                  muted: sessionMuted,
+                  volume: sessionVolume,
+                }).then(res => {
+                  mutedFallbackRef.current = res.mutedFallback;
+                });
+              }
+            }}
+            onPlay={() => claimActiveFeedVideo(post.id)}
+            onVolumeChange={e => {
+              const v = e.currentTarget;
+              if (mutedFallbackRef.current && v.muted) return;
+              mutedFallbackRef.current = false;
+              if (v.muted !== sessionMuted) {
+                setSessionMuted(v.muted);
+              }
+            }}
             onClick={e => e.stopPropagation()}
             className="w-full h-auto max-h-[85vh] block object-contain bg-black"
           />
