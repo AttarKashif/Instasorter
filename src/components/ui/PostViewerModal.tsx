@@ -2427,14 +2427,14 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
 
             {(onPrevPost || onNextPost) && (
               <div
-                className="flex items-center justify-between px-4 py-4 border-t mt-2"
+                className="flex items-center justify-between gap-3 px-4 pt-4 pb-[calc(24px+env(safe-area-inset-bottom,0px))] border-t mt-2"
                 style={{ borderColor: 'var(--ios-separator)' }}
               >
                 <button
                   type="button"
                   disabled={!onPrevPost}
                   onClick={onPrevPost}
-                  className="ios-btn-secondary px-4 py-2 rounded-[10px] text-[13px] font-medium flex items-center gap-1 disabled:opacity-35"
+                  className="ios-btn-secondary px-5 min-h-[44px] rounded-[12px] text-[13.5px] font-medium flex items-center gap-1.5 disabled:opacity-35"
                 >
                   <ChevronLeft className="w-4 h-4" />
                   <span>Previous</span>
@@ -2443,7 +2443,7 @@ export const PostViewerModal: React.FC<PostViewerModalProps> = ({
                   type="button"
                   disabled={!onNextPost}
                   onClick={onNextPost}
-                  className="ios-btn-secondary px-4 py-2 rounded-[10px] text-[13px] font-medium flex items-center gap-1 disabled:opacity-35"
+                  className="ios-btn-secondary px-5 min-h-[44px] rounded-[12px] text-[13.5px] font-medium flex items-center gap-1.5 disabled:opacity-35"
                 >
                   <span>Next</span>
                   <ChevronRight className="w-4 h-4" />

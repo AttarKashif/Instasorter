@@ -364,7 +364,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                         `@${activeCreatorEntry.username} Reels`
                       )
                     }
-                    className="ios-btn-primary px-3.5 py-2 min-h-[36px] rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5"
+                    className="ios-btn-primary px-3.5 py-2 min-h-[42px] sm:min-h-[36px] rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>Play their Reels ({activeCreatorEntry.reelCount})</span>
@@ -387,7 +387,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                         : 'Favorite creator'
                     }
                     title="Favorite creator"
-                    className="w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] ios-btn-secondary flex items-center justify-center shrink-0"
+                    className="w-11 h-11 sm:w-9 sm:h-9 rounded-[10px] ios-btn-secondary flex items-center justify-center shrink-0"
                     style={{
                       color: creatorProfiles[activeCreatorEntry.username]?.isFavorite
                         ? '#f59e0b'
@@ -422,7 +422,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                 type="button"
                 onClick={() => setNoteExpanded(prev => !prev)}
                 aria-expanded={noteExpanded}
-                className="w-full px-3.5 min-h-[40px] flex items-center justify-between gap-2 text-left hover:bg-[var(--ios-fill-secondary)] transition-colors"
+                className="w-full px-3.5 min-h-[44px] flex items-center justify-between gap-2 text-left hover:bg-[var(--ios-fill-secondary)] transition-colors"
               >
                 <span className="text-xs truncate min-w-0" style={{ color: creatorNoteDraft.trim() ? 'var(--ios-label)' : 'var(--ios-tertiary-label)' }}>
                   <span className="font-semibold" style={{ color: 'var(--ios-secondary-label)' }}>Note</span>
@@ -461,7 +461,7 @@ export const CreatorsView: React.FC<CreatorsViewProps> = ({
                           });
                           setNoteExpanded(false);
                         }}
-                        className="text-xs font-semibold px-2 py-1"
+                        className="text-xs font-semibold px-3 min-h-[40px] rounded-[8px] hover:bg-[var(--ios-blue-tint)]"
                         style={{ color: 'var(--ios-blue)' }}
                       >
                         Save note

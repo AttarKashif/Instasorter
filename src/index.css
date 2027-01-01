@@ -215,6 +215,8 @@
     -webkit-tap-highlight-color: transparent;
     overflow-x: hidden;
     overflow-x: clip;
+    overscroll-behavior-x: none;
+    -webkit-text-size-adjust: 100%;
   }
 
   /* Pure flat Instagram canvas — no ambient fog */

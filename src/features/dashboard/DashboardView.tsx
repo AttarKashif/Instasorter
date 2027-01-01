@@ -600,7 +600,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   setFilterType(tab.id);
                   if (tab.id === 'video') setReelsOnly(false);
                 }}
-                className="relative flex items-center gap-1.5 pb-2 pt-1.5 -mb-px text-[13px] whitespace-nowrap transition-colors duration-200 active:scale-[0.96] min-h-[42px] sm:min-h-[38px] shrink-0"
+                className="relative flex items-center gap-1.5 pb-2 pt-1.5 -mb-px text-[13px] whitespace-nowrap transition-colors duration-200 active:scale-[0.96] min-h-[44px] sm:min-h-[38px] shrink-0"
                 style={{
                   color: active ? 'var(--ios-label)' : 'var(--ios-tertiary-label)',
                   fontWeight: active ? 600 : 500,

@@ -4,6 +4,7 @@ import { SPRING_SNAPPY } from '../../utils/motion';
 
 interface IosInsetGroupProps {
   title?: string;
+  description?: string;
   footer?: string;
   className?: string;
   children: React.ReactNode;
@@ -14,18 +15,28 @@ interface IosInsetGroupProps {
  */
 export const IosInsetGroup: React.FC<IosInsetGroupProps> = ({
   title,
+  description,
   footer,
   className = '',
   children,
 }) => {
   return (
-    <div className={`space-y-1.5 ${className}`}>
-      {title && (
-        <div
-          className="px-1.5 text-[12.5px] font-semibold tracking-[-0.01em]"
-          style={{ color: 'var(--ios-secondary-label)' }}
-        >
-          {title}
+    <section className={`space-y-2 ${className}`}>
+      {(title || description) && (
+        <div className="px-1 space-y-0.5">
+          {title && (
+            <h3
+              className="text-[13px] font-semibold tracking-[-0.01em]"
+              style={{ color: 'var(--ios-label)' }}
+            >
+              {title}
+            </h3>
+          )}
+          {description && (
+            <p className="text-[12px] leading-snug" style={{ color: 'var(--ios-tertiary-label)' }}>
+              {description}
+            </p>
+          )}
         </div>
       )}
       <div
@@ -35,14 +46,14 @@ export const IosInsetGroup: React.FC<IosInsetGroupProps> = ({
         {children}
       </div>
       {footer && (
-        <div
-          className="px-2 text-[11px] leading-snug"
+        <p
+          className="px-1.5 text-[11.5px] leading-snug"
           style={{ color: 'var(--ios-tertiary-label)' }}
         >
           {footer}
-        </div>
+        </p>
       )}
-    </div>
+    </section>
   );
 };
 
@@ -60,7 +71,7 @@ export const IosSwitch: React.FC<IosSwitchProps> = ({ checked, onChange, ariaLab
     aria-label={ariaLabel}
     whileTap="tap"
     onClick={() => onChange(!checked)}
-    className="ios-switch transition-colors duration-200"
+    className="ios-switch transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ios-blue)]"
     style={{
       backgroundColor: checked ? 'var(--ios-switch-green)' : 'var(--ios-fill)',
     }}
@@ -84,6 +95,7 @@ interface IosListRowProps {
   trailing?: React.ReactNode;
   onClick?: () => void;
   active?: boolean;
+  stackOnMobile?: boolean;
 }
 
 export const IosListRow: React.FC<IosListRowProps> = ({
@@ -93,33 +105,45 @@ export const IosListRow: React.FC<IosListRowProps> = ({
   trailing,
   onClick,
   active = false,
+  stackOnMobile = false,
 }) => {
+  const layoutClass = stackOnMobile
+    ? 'flex-col items-stretch sm:flex-row sm:items-center'
+    : 'flex-row items-center';
+
   const content = (
     <>
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-start sm:items-center gap-3 min-w-0">
         {icon && (
           <span
-            className="shrink-0"
+            className="shrink-0 mt-0.5 sm:mt-0"
             style={{ color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)' }}
           >
             {icon}
           </span>
         )}
-        <div className="min-w-0 text-left">
+        <div className="min-w-0 text-left space-y-0.5">
           <div
-            className="text-sm font-medium truncate"
+            className="text-[13.5px] font-medium leading-snug"
             style={{ color: active ? 'var(--ios-blue)' : 'var(--ios-label)' }}
           >
             {label}
           </div>
           {subtitle && (
-            <div className="text-[11px] truncate" style={{ color: 'var(--ios-tertiary-label)' }}>
+            <div
+              className="text-[12px] leading-snug"
+              style={{ color: 'var(--ios-tertiary-label)' }}
+            >
               {subtitle}
             </div>
           )}
         </div>
       </div>
-      {trailing && <div className="shrink-0">{trailing}</div>}
+      {trailing && (
+        <div className={stackOnMobile ? 'shrink-0 self-start sm:self-center' : 'shrink-0'}>
+          {trailing}
+        </div>
+      )}
     </>
   );
 
@@ -128,7 +152,7 @@ export const IosListRow: React.FC<IosListRowProps> = ({
       <button
         type="button"
         onClick={onClick}
-        className="w-full px-4 min-h-[48px] py-2.5 flex items-center justify-between gap-3 transition-colors hover:bg-[var(--ios-fill-secondary)]"
+        className={`w-full px-4 min-h-[52px] py-3 flex ${layoutClass} justify-between gap-3 transition-colors hover:bg-[var(--ios-fill-secondary)] focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[var(--ios-blue)]`}
         style={{ borderColor: 'var(--ios-separator)' }}
       >
         {content}
@@ -138,7 +162,7 @@ export const IosListRow: React.FC<IosListRowProps> = ({
 
   return (
     <div
-      className="px-4 min-h-[48px] py-2.5 flex items-center justify-between gap-3"
+      className={`px-4 min-h-[52px] py-3 flex ${layoutClass} justify-between gap-3`}
       style={{ borderColor: 'var(--ios-separator)' }}
     >
       {content}

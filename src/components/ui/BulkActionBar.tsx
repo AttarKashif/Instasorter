@@ -87,7 +87,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           initial="hidden"
           animate="visible"
           exit="exit"
-          className="fixed left-1/2 -translate-x-1/2 z-[55] w-[calc(100%-24px)] max-w-[700px] bottom-[calc(86px+env(safe-area-inset-bottom,0px))] lg:bottom-6"
+          className="fixed left-1/2 -translate-x-1/2 z-[55] w-[calc(100%-20px)] max-w-[700px] bottom-[calc(92px+env(safe-area-inset-bottom,0px))] lg:bottom-6"
           role="region"
           aria-label="Bulk actions"
         >
@@ -131,7 +131,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
                           onBulkAddToCollection(col.id);
                           setOpenMenu('none');
                         }}
-                        className="w-full px-3 py-2.5 min-h-[42px] text-left text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2 rounded-[10px] transition-colors"
+                        className="w-full px-3 py-2.5 min-h-[44px] text-left text-[13px] sm:text-xs font-medium hover:bg-[var(--ios-fill)] flex items-center justify-between gap-2 rounded-[10px] transition-colors"
                         style={{ color: 'var(--ios-label)' }}
                       >
                         <span className="truncate">{col.name}</span>
@@ -161,18 +161,18 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
                   value={tagInput}
                   onChange={e => setTagInput(e.target.value)}
                   placeholder="Add tags (e.g. minimal, inspo, ui)"
-                  className="ios-input flex-1 rounded-[12px] px-3 py-2 text-xs min-h-[40px]"
+                  className="ios-input flex-1 rounded-[12px] px-3 py-2 text-xs min-h-[44px]"
                 />
                 <button
                   type="submit"
-                  className="ios-btn-primary px-3.5 min-h-[40px] rounded-full text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="ios-btn-primary px-4 min-h-[44px] rounded-full text-xs font-semibold whitespace-nowrap shrink-0"
                 >
                   Apply
                 </button>
                 <button
                   type="button"
                   onClick={() => setOpenMenu('none')}
-                  className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-[var(--ios-fill)] shrink-0 transition-colors"
+                  className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-[var(--ios-fill)] shrink-0 transition-colors"
                   style={{ color: 'var(--ios-secondary-label)' }}
                   aria-label="Cancel tagging"
                 >
@@ -236,11 +236,11 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
                 <X className="w-4 h-4" />
               </button>
               <span
-                className="text-xs sm:text-[13px] font-semibold tabular-nums whitespace-nowrap truncate"
+                className="text-xs sm:text-[13px] font-semibold tabular-nums whitespace-nowrap shrink-0"
                 style={{ color: 'var(--ios-label)' }}
               >
                 <AnimatedNumber value={selectedIds.length} />
-                <span className="hidden xs:inline sm:inline"> selected</span>
+                <span className="hidden sm:inline"> selected</span>
               </span>
               <button
                 type="button"
@@ -266,7 +266,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full">
               <button
                 type="button"
                 onClick={() => setOpenMenu(prev => (prev === 'move' ? 'none' : 'move'))}

@@ -781,8 +781,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
               boxShadow: scrolled ? 'var(--ios-shadow-sm)' : 'none',
             }}
           >
-            <div className="h-[54px] lg:h-[56px] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-[54px] lg:h-[56px] px-3.5 sm:px-6 lg:px-8 flex items-center justify-between gap-2.5 sm:gap-3">
+              <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
                 {collapsed && (
                   <button
                     type="button"
@@ -808,24 +808,24 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
 
                 <h1
                   key={pageTitle}
-                  className="ios-display text-[18px] lg:text-[18.5px] font-semibold tracking-[-0.02em] truncate whitespace-nowrap animate-view-enter"
+                  className="ios-display text-[17.5px] sm:text-[18px] lg:text-[18.5px] font-semibold tracking-[-0.02em] truncate whitespace-nowrap animate-view-enter"
                   style={{ color: 'var(--ios-label)' }}
                 >
                   {pageTitle}
                 </h1>
               </div>
 
-              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
                 {showHeaderSearch && (
                   <button
                     type="button"
                     onClick={onOpenCommandPalette}
                     aria-label="Open quick jump search"
                     title="Quick jump (⌘K)"
-                    className="ios-pill-action w-10 h-10 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                    className="ios-pill-action w-11 h-11 sm:w-auto sm:h-9 sm:px-3 rounded-[10px] flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
                     style={{ color: 'var(--ios-label)' }}
                   >
-                    <Search className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
+                    <Search className="w-[19px] h-[19px] sm:w-[16px] sm:h-[16px]" />
                     <span className="hidden sm:inline text-xs font-medium">Search</span>
                   </button>
                 )}
@@ -853,14 +853,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                         ? 'Reconnect Instagram'
                         : 'Connect Instagram'
                     }
-                    className="ios-pill-action relative w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
+                    className="ios-pill-action relative w-11 h-11 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
                     style={{ color: 'var(--ios-label)' }}
                   >
-                    <Instagram className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
+                    <Instagram className="w-[19px] h-[19px] sm:w-[16px] sm:h-[16px]" />
                     {(helperConnected || igSession?.connected) && (
                       <span
                         aria-hidden="true"
-                        className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-2"
+                        className="absolute top-2 right-2 sm:top-1.5 sm:right-1.5 w-2 h-2 rounded-full ring-2"
                         style={{
                           backgroundColor:
                             !helperConnected && igSession?.needsReconnect ? 'var(--ios-orange)' : 'var(--ios-green)',
@@ -876,14 +876,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onClick={() => onChangeTheme(theme === 'light' ? 'dark' : 'light')}
                   aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
                   title={theme === 'light' ? 'Dark mode' : 'Light mode'}
-                  className="ios-pill-action w-10 h-10 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
+                  className="ios-pill-action w-11 h-11 sm:w-9 sm:h-9 rounded-[10px] flex items-center justify-center shrink-0"
                   style={{ color: 'var(--ios-label)' }}
                 >
                   <span key={theme} className="inline-flex animate-theme-swap">
                     {theme === 'light' ? (
-                      <Moon className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
+                      <Moon className="w-[19px] h-[19px] sm:w-[16px] sm:h-[16px]" />
                     ) : (
-                      <Sun className="w-[18px] h-[18px] sm:w-[16px] sm:h-[16px]" />
+                      <Sun className="w-[19px] h-[19px] sm:w-[16px] sm:h-[16px]" />
                     )}
                   </span>
                 </button>
@@ -893,7 +893,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   data-testid="header-save-btn"
                   onClick={onQuickAddUrl}
                   aria-label="Save new Instagram post"
-                  className="ios-pill-primary px-3.5 rounded-[11px] text-[13px] font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-[34px]"
+                  className="ios-pill-primary ml-0.5 px-3 sm:px-3.5 rounded-[11px] text-[13px] font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 min-h-[40px] sm:min-h-[34px]"
                 >
                   <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" strokeWidth={2.5} />
                   <span>Save</span>
@@ -908,10 +908,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           <main
             id="main-content"
             tabIndex={-1}
-            className={`flex-1 w-full pb-[calc(88px+env(safe-area-inset-bottom,0px))] lg:pb-10 focus:outline-none ${
+            className={`flex-1 w-full pb-[calc(98px+env(safe-area-inset-bottom,0px))] lg:pb-10 focus:outline-none ${
               isFullBleedView
-                ? 'max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-5'
-                : 'max-w-[1040px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-5'
+                ? 'max-w-[1440px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-3 sm:pt-5'
+                : 'max-w-[1040px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 sm:pt-5'
             }`}
           >
             {children}
@@ -925,10 +925,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       {/* Floating Pill-Shaped Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Primary mobile navigation"
-        className="lg:hidden fixed inset-x-0 bottom-3 z-40 px-3.5 pb-safe pointer-events-none"
+        className="lg:hidden fixed inset-x-0 bottom-2 z-40 px-2.5 sm:px-3.5 pb-safe pointer-events-none"
       >
         <div
-          className="max-w-[390px] mx-auto ios-glass rounded-full px-1.5 py-1.5 pointer-events-auto grid grid-cols-5 items-center"
+          className="max-w-[420px] mx-auto ios-glass rounded-full px-1 py-1 pointer-events-auto grid grid-cols-5 items-center"
           style={{
             boxShadow: 'var(--ios-shadow-bottom-nav)',
           }}
@@ -943,7 +943,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 aria-current={active ? 'page' : undefined}
                 aria-label={tab.label}
                 onClick={() => onSelectView(tab.targetView)}
-                className="relative h-11 min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full transition-colors duration-150 active:scale-95"
+                className="relative min-w-0 h-12 min-h-[48px] px-0.5 flex flex-col items-center justify-center gap-0.5 rounded-full transition-colors duration-150 active:scale-95"
                 style={{
                   color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)',
                 }}
@@ -973,7 +973,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                     />
                   )}
                 </span>
-                <span className={`text-[10px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+                <span className={`max-w-full truncate text-[10px] leading-none tracking-[-0.01em] ${active ? 'font-semibold' : 'font-medium'}`}>
                   {tab.label}
                 </span>
               </button>

@@ -59,9 +59,9 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
               color: 'var(--ios-label)',
             }}
           >
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               {icon}
-              <span className="font-medium leading-snug truncate">{t.message}</span>
+              <span className="font-medium leading-snug line-clamp-2">{t.message}</span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
               {t.onUndo && (
@@ -72,7 +72,7 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
                     sonnerToast.dismiss(t.id);
                     onDismiss(t.id);
                   }}
-                  className="ios-btn-tinted px-2.5 py-1 min-h-[28px] rounded-[8px] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                  className="ios-btn-tinted px-3 py-1.5 min-h-[34px] sm:min-h-[28px] rounded-[8px] text-[11.5px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                 >
                   <Undo2 className="w-3 h-3" />
                   <span>{t.undoLabel || 'Undo'}</span>
@@ -85,10 +85,10 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
                   onDismiss(t.id);
                 }}
                 aria-label="Dismiss notification"
-                className="w-7 h-7 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
+                className="w-9 h-9 sm:w-7 sm:h-7 rounded-[8px] flex items-center justify-center hover:bg-[var(--ios-fill)] transition-colors"
                 style={{ color: 'var(--ios-tertiary-label)' }}
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </button>
             </div>
           </div>
@@ -111,7 +111,7 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
       visibleToasts={4}
       gap={8}
       offset={88}
-      mobileOffset={{ bottom: 92, left: 12, right: 12 }}
+      mobileOffset={{ bottom: 98, left: 12, right: 12 }}
       swipeDirections={['left', 'right', 'bottom']}
       toastOptions={{
         unstyled: true,

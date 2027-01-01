@@ -244,8 +244,8 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
       )}
 
       {/* Calm Queue Summary & Grouped Actions */}
-      <section className="ios-grouped p-5 space-y-4">
-        <div className="flex items-start justify-between gap-3">
+      <section className="ios-grouped p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div className="space-y-0.5 min-w-0">
             <h3 className="ios-display text-sm font-bold" style={{ color: 'var(--ios-label)' }}>
               Downloads
@@ -276,12 +276,12 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
             {snapshot.isPaused ? (
               <button
                 type="button"
                 onClick={() => mediaPipeline.resume()}
-                className="ios-btn-primary px-3.5 min-h-[36px] rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="ios-btn-primary px-4 min-h-[42px] sm:min-h-[36px] rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Play className="w-3.5 h-3.5" />
                 <span>Resume</span>
@@ -290,7 +290,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
               <button
                 type="button"
                 onClick={() => mediaPipeline.pause()}
-                className="ios-btn-secondary px-3.5 min-h-[36px] rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="ios-btn-secondary px-4 min-h-[42px] sm:min-h-[36px] rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Pause className="w-3.5 h-3.5" />
                 <span>Pause</span>
@@ -301,7 +301,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowActionsMenu(prev => !prev)}
-                className="ios-btn-secondary w-9 h-9 rounded-full flex items-center justify-center shrink-0"
+                className="ios-btn-secondary w-11 h-11 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shrink-0"
                 aria-label="Queue retry and maintenance actions"
                 title="Queue actions"
               >
@@ -332,7 +332,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                         setShowActionsMenu(false);
                         void mediaPipeline.retryFailed(false);
                       }}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -341,7 +341,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void runSmartRetry('unavailable posts', () => mediaPipeline.retryUnavailable())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <span className="flex items-center gap-2">
@@ -355,7 +355,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void runSmartRetry('missing slides', () => mediaPipeline.retryFailedSlides())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center justify-between gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <span className="flex items-center gap-2">
@@ -369,7 +369,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void runSmartRetry('older links', () => mediaPipeline.refreshExpiredLinks())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -386,7 +386,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void runSmartRetry('all Reels cached', () => mediaPipeline.cacheAllReelVideos())}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <Film className="w-3.5 h-3.5" />
@@ -399,7 +399,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                           mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
                         )
                       }
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <Heart className="w-3.5 h-3.5" />
@@ -410,7 +410,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                       onClick={() =>
                         void runSmartRetry('expiring links', () => mediaPipeline.refreshExpiringLinks(4))
                       }
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <Clock className="w-3.5 h-3.5" />
@@ -419,7 +419,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void runHealthAudit()}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <Activity className="w-3.5 h-3.5" />
@@ -434,7 +434,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                         setShowActionsMenu(false);
                         void mediaPipeline.clearCompletedAndFailed();
                       }}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-label)' }}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -446,7 +446,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                         setShowActionsMenu(false);
                         void mediaPipeline.cancelPending();
                       }}
-                      className="w-full px-3 min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
+                      className="w-full px-3 min-h-[44px] sm:min-h-[36px] text-left text-xs font-medium flex items-center gap-2 hover:bg-[var(--ios-fill)]"
                       style={{ color: 'var(--ios-red)' }}
                     >
                       <XCircle className="w-3.5 h-3.5" />
@@ -462,7 +462,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
 
         {/* Single-Row Clean Numeric Readout (no nested card boxes) */}
         <div
-          className="grid grid-cols-4 gap-3 pt-4 border-t"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3 pt-4 border-t"
           style={{ borderColor: 'var(--ios-separator)' }}
         >
           <div className="animate-stagger-item" style={{ ['--stagger-i' as string]: 0 }}>
@@ -499,7 +499,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           <button
             type="button"
             onClick={() => void runSmartRetry('all Reels', () => mediaPipeline.cacheAllReelVideos())}
-            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+            className="ios-btn-secondary px-3.5 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
           >
             <Film className="w-3.5 h-3.5" />
             <span>Download all Reels</span>
@@ -511,7 +511,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
                 mediaPipeline.cacheAllReelVideos({ favoritesOnly: true })
               )
             }
-            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+            className="ios-btn-secondary px-3.5 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
           >
             <Heart className="w-3.5 h-3.5" />
             <span>Favorites only</span>
@@ -521,7 +521,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
             onClick={() =>
               void runSmartRetry('links refreshed', () => mediaPipeline.refreshExpiringLinks(4))
             }
-            className="ios-btn-secondary px-3 min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5"
+            className="ios-btn-secondary px-3.5 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
           >
             <Clock className="w-3.5 h-3.5" />
             <span>Refresh links</span>
@@ -529,7 +529,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
           <button
             type="button"
             onClick={() => void runHealthAudit()}
-            className="ios-btn-tinted px-3 min-h-[34px] rounded-[9px] text-xs font-semibold flex items-center gap-1.5 ml-auto"
+            className="ios-btn-tinted px-3.5 min-h-[40px] sm:min-h-[34px] rounded-[9px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap sm:ml-auto"
           >
             <Activity className="w-3.5 h-3.5" />
             <span>Check links</span>
@@ -542,6 +542,7 @@ export const MediaManagerView: React.FC<MediaManagerViewProps> = ({
         <IosListRow
           label="Download speed"
           subtitle="Slower speeds avoid getting paused by Instagram"
+          stackOnMobile
           trailing={
             <IosSegmentedControl<'gentle' | 'balanced' | 'fast'>
               value={speedPreset}

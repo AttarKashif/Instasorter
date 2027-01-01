@@ -417,7 +417,7 @@ export const VirtualizedBookmarkFeed: React.FC<VirtualizedBookmarkFeedProps> = (
         >
           {gridStyle !== 'masonry' && monthSections ? (
             monthSections.map(section => (
-              <section key={section.label} className="space-y-1.5">
+              <section key={`${section.label}-${section.startIndex}`} className="space-y-1.5">
                 <div
                   className="sticky top-[52px] lg:top-[54px] z-10 px-1 sm:px-0 py-1.5 flex items-baseline justify-between gap-2 border-b"
                   style={{

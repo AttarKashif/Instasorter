@@ -1247,7 +1247,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
 
               {/* Bottom Caption Overlay (tap caption to expand/collapse) */}
               <div
-                className={`absolute inset-x-0 bottom-0 pb-safe px-4 pb-8 pt-16 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none transition-[opacity,transform] duration-250 ${chromeOpacityClass}`}
+                className={`absolute inset-x-0 bottom-0 px-4 pb-[calc(32px+env(safe-area-inset-bottom,0px))] pt-16 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none transition-[opacity,transform] duration-250 ${chromeOpacityClass}`}
               >
                 <div className="max-w-lg pr-16 space-y-1.5 pointer-events-auto">
                   <div className="text-sm font-bold">
@@ -1273,7 +1273,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
 
               {/* Right Action Rail */}
               <div
-                className={`absolute right-3 bottom-24 z-10 flex flex-col items-center gap-3 ${chromeOpacityClass}`}
+                className={`absolute right-3 bottom-[calc(96px+env(safe-area-inset-bottom,0px))] z-10 flex flex-col items-center gap-3 ${chromeOpacityClass}`}
               >
                 <button
                   type="button"
