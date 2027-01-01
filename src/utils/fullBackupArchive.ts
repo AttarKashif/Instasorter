@@ -25,20 +25,41 @@ export type MediaArchiveFolder = 'posts' | 'reels' | 'thumbnails' | 'slides' | '
 
 const ALLOWED_MEDIA_FOLDERS = new Set<string>(['posts', 'reels', 'thumbnails', 'slides', 'avatars']);
 
+export type BackupPresetId = 'lite' | 'favorites' | 'incremental' | 'full';
+
+export const DEFAULT_SPLIT_VOLUME_BYTES = 300 * 1024 * 1024; // 300 MB per self-contained ZIP volume
+
 export interface FullBackupScopeOptions {
   includeVideos?: boolean;
   includeThumbs?: boolean;
   includeAvatars?: boolean;
   computeChecksums?: boolean;
   includeCsvCatalog?: boolean;
+  /** When true (and includeVideos is true), only include MP4 videos for favorited/pinned posts. */
+  favoritesOnlyVideos?: boolean;
+  /** When true, skip __thumb/__poster entries whose full primary image is also included in this backup. */
+  skipRedundantThumbs?: boolean;
+  /** When set (> 0), include only media items created after this epoch ms (full metadata.json is still written). */
+  sinceTimestamp?: number;
+  /** Deduplicate identical media blobs inside each archive volume using SHA-256 content hashing. */
+  dedupeByContent?: boolean;
+  /** Maximum media bytes per ZIP volume before auto-splitting into multiple restorable parts (0 = single ZIP). */
+  maxVolumeBytes?: number;
+  preset?: BackupPresetId;
 }
 
-export const DEFAULT_FULL_BACKUP_SCOPE: Required<FullBackupScopeOptions> = {
+export const DEFAULT_FULL_BACKUP_SCOPE: FullBackupScopeOptions = {
   includeVideos: true,
   includeThumbs: true,
   includeAvatars: true,
   computeChecksums: true,
   includeCsvCatalog: true,
+  favoritesOnlyVideos: false,
+  skipRedundantThumbs: false,
+  sinceTimestamp: 0,
+  dedupeByContent: true,
+  maxVolumeBytes: DEFAULT_SPLIT_VOLUME_BYTES,
+  preset: 'full',
 };
 
 export interface BackupSizeEstimate {
@@ -54,6 +75,7 @@ export interface BackupSizeEstimate {
   avatarBytes: number;
   totalCount: number;
   totalBytes: number;
+  estimatedVolumes: number;
 }
 
 export interface BackupManifestSummary extends BackupSizeEstimate {
@@ -67,6 +89,8 @@ export interface LastFullBackupMeta {
   mediaCount: number;
   archiveBytes: number;
   includedVideos: boolean;
+  preset?: BackupPresetId;
+  volumeCount?: number;
 }
 
 export interface FullBackupProgress {
@@ -74,6 +98,8 @@ export interface FullBackupProgress {
   current: number;
   total: number;
   bytesProcessed: number;
+  volumeIndex?: number;
+  volumeTotal?: number;
 }
 
 export interface FullBackupMediaMetaInput {
@@ -93,10 +119,21 @@ export interface CreateFullBackupOptions {
   creatorProfiles?: Record<string, CreatorMeta>;
   autoRules?: AutoTagRule[];
   mediaItems: FullBackupMediaMetaInput[];
+  favoritePostIds?: Set<string>;
   readMediaBlob: (key: string) => Promise<Blob | null>;
   scope?: FullBackupScopeOptions;
   onProgress?: (progress: FullBackupProgress) => void;
   signal?: AbortSignal;
+}
+
+export interface CreateSplitFullBackupOptions extends CreateFullBackupOptions {
+  baseFilename: string;
+  onVolumeReady: (
+    blob: Blob,
+    volumeIndex: number,
+    volumeTotal: number,
+    filename: string
+  ) => Promise<void> | void;
 }
 
 export interface CreateFullBackupResult {
@@ -104,10 +141,26 @@ export interface CreateFullBackupResult {
   postCount: number;
   mediaCount: number;
   skippedMediaCount: number;
+  dedupedCount: number;
+  dedupedBytesSaved: number;
   mediaBytes: number;
   archiveBytes: number;
   manifest: BackupMediaManifestItem[];
   checksumCount: number;
+  volumeCount: number;
+}
+
+export interface CreateSplitFullBackupResult {
+  postCount: number;
+  mediaCount: number;
+  skippedMediaCount: number;
+  dedupedCount: number;
+  dedupedBytesSaved: number;
+  mediaBytes: number;
+  archiveBytes: number;
+  checksumCount: number;
+  volumeCount: number;
+  filenames: string[];
 }
 
 export interface InspectFullBackupResult {
@@ -208,28 +261,140 @@ export function classifyMediaArchiveFolder(
   return 'posts';
 }
 
+export function getBasePostIdFromMediaKey(key: string): string {
+  if (key.startsWith('avatar__')) return key;
+  const slideIdx = key.indexOf('__slide_');
+  if (slideIdx >= 0) return key.slice(0, slideIdx);
+  if (key.endsWith('__thumb')) return key.slice(0, -'__thumb'.length);
+  if (key.endsWith('__poster')) return key.slice(0, -'__poster'.length);
+  return key;
+}
+
+export function buildPresetScope(
+  preset: BackupPresetId,
+  lastBackupAt?: number,
+  maxVolumeBytes: number = DEFAULT_SPLIT_VOLUME_BYTES
+): FullBackupScopeOptions {
+  switch (preset) {
+    case 'lite':
+      return {
+        preset: 'lite',
+        includeVideos: false,
+        includeThumbs: true,
+        includeAvatars: false,
+        favoritesOnlyVideos: false,
+        skipRedundantThumbs: true,
+        sinceTimestamp: 0,
+        dedupeByContent: true,
+        computeChecksums: true,
+        includeCsvCatalog: true,
+        maxVolumeBytes,
+      };
+    case 'favorites':
+      return {
+        preset: 'favorites',
+        includeVideos: true,
+        includeThumbs: true,
+        includeAvatars: false,
+        favoritesOnlyVideos: true,
+        skipRedundantThumbs: true,
+        sinceTimestamp: 0,
+        dedupeByContent: true,
+        computeChecksums: true,
+        includeCsvCatalog: true,
+        maxVolumeBytes,
+      };
+    case 'incremental':
+      return {
+        preset: 'incremental',
+        includeVideos: true,
+        includeThumbs: true,
+        includeAvatars: false,
+        favoritesOnlyVideos: false,
+        skipRedundantThumbs: true,
+        sinceTimestamp: lastBackupAt || 0,
+        dedupeByContent: true,
+        computeChecksums: true,
+        includeCsvCatalog: true,
+        maxVolumeBytes,
+      };
+    case 'full':
+    default:
+      return {
+        preset: 'full',
+        includeVideos: true,
+        includeThumbs: true,
+        includeAvatars: true,
+        favoritesOnlyVideos: false,
+        skipRedundantThumbs: false,
+        sinceTimestamp: 0,
+        dedupeByContent: true,
+        computeChecksums: true,
+        includeCsvCatalog: true,
+        maxVolumeBytes,
+      };
+  }
+}
+
 export function filterMediaItemsForBackup(
   mediaItems: FullBackupMediaMetaInput[],
-  scope: FullBackupScopeOptions = {}
+  scope: FullBackupScopeOptions = {},
+  favoritePostIds?: Set<string>
 ): FullBackupMediaMetaInput[] {
   const includeVideos = scope.includeVideos !== false;
   const includeThumbs = scope.includeThumbs !== false;
   const includeAvatars = scope.includeAvatars !== false;
+  const favoritesOnlyVideos = Boolean(scope.favoritesOnlyVideos);
+  const skipRedundantThumbs = Boolean(scope.skipRedundantThumbs);
+  const sinceTimestamp = scope.sinceTimestamp && scope.sinceTimestamp > 0 ? scope.sinceTimestamp : 0;
+
+  // Build set of base post IDs that will have their full primary media included
+  const includedFullImagePostIds = new Set<string>();
+  const includedVideoPostIds = new Set<string>();
+  if (skipRedundantThumbs) {
+    for (const item of mediaItems) {
+      if (sinceTimestamp && (item.createdAt || 0) <= sinceTimestamp) continue;
+      const folder = classifyMediaArchiveFolder(item.key, item.mediaKind);
+      if (folder === 'posts' && item.mediaKind === 'image' && item.byteSize > 0) {
+        includedFullImagePostIds.add(item.key);
+      } else if (folder === 'reels' && item.mediaKind === 'video' && includeVideos && item.byteSize > 0) {
+        if (!favoritesOnlyVideos || item.pinned || favoritePostIds?.has(item.key)) {
+          includedVideoPostIds.add(item.key);
+        }
+      }
+    }
+  }
 
   return mediaItems.filter(item => {
+    if (sinceTimestamp && (item.createdAt || 0) <= sinceTimestamp) return false;
     const folder = classifyMediaArchiveFolder(item.key, item.mediaKind);
     if (folder === 'avatars' && !includeAvatars) return false;
-    if (folder === 'thumbnails' && !includeThumbs) return false;
-    if (item.mediaKind === 'video' && !includeVideos) return false;
+    if (folder === 'thumbnails') {
+      if (!includeThumbs) return false;
+      if (skipRedundantThumbs) {
+        const baseId = getBasePostIdFromMediaKey(item.key);
+        if (includedFullImagePostIds.has(baseId) || includedVideoPostIds.has(baseId)) {
+          return false;
+        }
+      }
+    }
+    if (item.mediaKind === 'video') {
+      if (!includeVideos) return false;
+      if (favoritesOnlyVideos) {
+        const baseId = getBasePostIdFromMediaKey(item.key);
+        if (!item.pinned && !favoritePostIds?.has(baseId)) return false;
+      }
+    }
     return true;
   });
 }
 
 export function computeBackupSizeEstimate(
   mediaItems: FullBackupMediaMetaInput[],
-  scope: FullBackupScopeOptions = {}
+  scope: FullBackupScopeOptions = {},
+  favoritePostIds?: Set<string>
 ): BackupSizeEstimate {
-  const filtered = filterMediaItemsForBackup(mediaItems, scope);
+  const filtered = filterMediaItemsForBackup(mediaItems, scope, favoritePostIds);
   const est: BackupSizeEstimate = {
     photoCount: 0,
     photoBytes: 0,
@@ -243,6 +408,7 @@ export function computeBackupSizeEstimate(
     avatarBytes: 0,
     totalCount: 0,
     totalBytes: 0,
+    estimatedVolumes: 1,
   };
   for (const item of filtered) {
     const size = Math.max(0, item.byteSize || 0);
@@ -266,7 +432,36 @@ export function computeBackupSizeEstimate(
     est.totalCount += 1;
     est.totalBytes += size;
   }
+  const maxVol = scope.maxVolumeBytes;
+  if (maxVol && maxVol > 0 && est.totalBytes > maxVol) {
+    est.estimatedVolumes = partitionItemsIntoVolumes(filtered, maxVol).length;
+  }
   return est;
+}
+
+function partitionItemsIntoVolumes(
+  items: FullBackupMediaMetaInput[],
+  maxVolumeBytes: number
+): FullBackupMediaMetaInput[][] {
+  if (!maxVolumeBytes || maxVolumeBytes <= 0 || items.length === 0) {
+    return [items];
+  }
+  const volumes: FullBackupMediaMetaInput[][] = [];
+  let current: FullBackupMediaMetaInput[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const size = Math.max(0, item.byteSize || 0);
+    if (current.length > 0 && currentBytes + size > maxVolumeBytes) {
+      volumes.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += size;
+  }
+  if (current.length > 0) volumes.push(current);
+  return volumes;
 }
 
 export function summarizeBackupManifest(
@@ -398,16 +593,27 @@ function buildReadmeText(
   postCount: number,
   collectionCount: number,
   summary: BackupManifestSummary,
-  exportedAtIso: string
+  exportedAtIso: string,
+  volumeInfo?: { index: number; total: number; dedupedCount: number }
 ): string {
+  const volLine =
+    volumeInfo && volumeInfo.total > 1
+      ? [`Volume:      Part ${volumeInfo.index} of ${volumeInfo.total} (each part is independently restorable)`]
+      : [];
+  const dedupeLine =
+    volumeInfo && volumeInfo.dedupedCount > 0
+      ? [`Dedupe:      ${volumeInfo.dedupedCount} duplicate media references shared inside archive`]
+      : [];
   return [
     'InstaSorter Full Library Backup (Unencrypted)',
     '=============================================',
     '',
     `Exported:    ${exportedAtIso}`,
+    ...volLine,
     `Posts:       ${postCount}`,
     `Collections: ${collectionCount}`,
     `Media files: ${summary.totalCount} (${summary.photoCount} photos, ${summary.videoCount} videos, ${summary.thumbCount} thumbnails/posters, ${summary.slideCount} carousel slides, ${summary.avatarCount} avatars)`,
+    ...dedupeLine,
     `Checksums:   ${summary.hasChecksums ? `${summary.checksumCount} SHA-256 verified entries` : 'None'}`,
     'Encrypted:   No (standard unencrypted ZIP archive)',
     '',
@@ -425,6 +631,7 @@ function buildReadmeText(
     '1. Open InstaSorter -> Settings -> Storage -> Backup & Restore.',
     '2. Click "Restore Backup (.zip / .json)" or drag & drop this .zip file onto the card.',
     '3. Review differences and optionally verify SHA-256 checksums, then merge or replace.',
+    '4. For multi-volume backups, restore each part in any order using "Merge into library".',
     '',
     'Because this archive is not encrypted, you can also unzip it anytime to browse',
     'your saved photos, videos, catalog.csv, and metadata.json directly on any device.',
@@ -441,32 +648,40 @@ export function downloadBlobFile(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-/**
- * Packs posts, collections, rules, smart collections, creator notes, catalog.csv,
- * and all matching cached media blobs into a single unencrypted organized .zip archive.
- * Media files are stored without re-compression (STORE / level 0) for speed and low CPU usage;
- * metadata.json, catalog.csv, and README.txt are deflated for compact size.
- */
-export async function createFullBackupZip(
-  options: CreateFullBackupOptions
-): Promise<CreateFullBackupResult> {
+async function packSingleVolumeZip(params: {
+  posts: Post[];
+  collections: Collection[];
+  smartCollections?: SmartCollection[];
+  creatorProfiles?: Record<string, CreatorMeta>;
+  autoRules?: AutoTagRule[];
+  volumeItems: FullBackupMediaMetaInput[];
+  readMediaBlob: (key: string) => Promise<Blob | null>;
+  resolvedScope: FullBackupScopeOptions;
+  volumeIndex: number;
+  volumeTotal: number;
+  globalOffset: number;
+  globalTotal: number;
+  globalBytesStart: number;
+  onProgress?: (progress: FullBackupProgress) => void;
+  signal?: AbortSignal;
+}): Promise<Omit<CreateFullBackupResult, 'volumeCount'>> {
   const {
     posts,
     collections,
     smartCollections,
     creatorProfiles,
     autoRules,
-    mediaItems,
+    volumeItems,
     readMediaBlob,
-    scope,
+    resolvedScope,
+    volumeIndex,
+    volumeTotal,
+    globalOffset,
+    globalTotal,
+    globalBytesStart,
     onProgress,
     signal,
-  } = options;
-
-  throwIfAborted(signal);
-
-  const resolvedScope = { ...DEFAULT_FULL_BACKUP_SCOPE, ...(scope || {}) };
-  const selectedItems = filterMediaItemsForBackup(mediaItems, resolvedScope);
+  } = params;
 
   const chunks: Uint8Array[] = [];
   let zipError: unknown = null;
@@ -484,24 +699,22 @@ export async function createFullBackupZip(
   });
 
   const usedPaths = new Set<string>();
+  const shaToPath = new Map<string, string>();
   const manifest: BackupMediaManifestItem[] = [];
+  const shouldDedupe = resolvedScope.dedupeByContent !== false;
+  const shouldHash = Boolean(resolvedScope.computeChecksums || shouldDedupe);
+
   let mediaBytes = 0;
   let skippedMediaCount = 0;
+  let dedupedCount = 0;
+  let dedupedBytesSaved = 0;
   let checksumCount = 0;
-  const total = selectedItems.length;
 
-  onProgress?.({
-    phase: 'packing',
-    current: 0,
-    total,
-    bytesProcessed: 0,
-  });
-
-  for (let i = 0; i < selectedItems.length; i++) {
+  for (let i = 0; i < volumeItems.length; i++) {
     throwIfAborted(signal);
     if (zipError) throw zipError;
 
-    const item = selectedItems[i];
+    const item = volumeItems[i];
     try {
       const blob = await readMediaBlob(item.key);
       if (!blob || blob.size === 0) {
@@ -516,39 +729,63 @@ export async function createFullBackupZip(
             : item.mediaKind === 'video'
             ? 'video/mp4'
             : 'image/jpeg';
-        const archivePath = buildSafeMediaPath(item.key, mimeType, item.mediaKind, usedPaths);
-        const sha256 = resolvedScope.computeChecksums ? await computeSha256Hex(bytes) : undefined;
-        if (sha256) checksumCount += 1;
 
-        // STORE (uncompressed) for already-compressed images/videos: ~20x faster than DEFLATE
-        const entry = new ZipPassThrough(archivePath);
-        zip.add(entry);
-        entry.push(bytes, true);
+        const sha256 = shouldHash ? await computeSha256Hex(bytes) : undefined;
+        if (sha256 && resolvedScope.computeChecksums) checksumCount += 1;
 
-        manifest.push({
-          key: item.key,
-          path: archivePath,
-          mimeType,
-          mediaKind: item.mediaKind,
-          byteSize: bytes.byteLength,
-          pinned: item.pinned,
-          createdAt: item.createdAt,
-          lastAccessedAt: item.lastAccessedAt,
-          ...(sha256 ? { sha256 } : {}),
-        });
-        mediaBytes += bytes.byteLength;
+        const existingPath = shouldDedupe && sha256 ? shaToPath.get(sha256) : undefined;
+        if (existingPath) {
+          // Content-addressable deduplication: reuse existing archive entry without duplicating bytes
+          manifest.push({
+            key: item.key,
+            path: existingPath,
+            mimeType,
+            mediaKind: item.mediaKind,
+            byteSize: bytes.byteLength,
+            pinned: item.pinned,
+            createdAt: item.createdAt,
+            lastAccessedAt: item.lastAccessedAt,
+            ...(sha256 && resolvedScope.computeChecksums ? { sha256 } : {}),
+          });
+          dedupedCount += 1;
+          dedupedBytesSaved += bytes.byteLength;
+        } else {
+          const archivePath = buildSafeMediaPath(item.key, mimeType, item.mediaKind, usedPaths);
+          if (shouldDedupe && sha256) {
+            shaToPath.set(sha256, archivePath);
+          }
+          // STORE (uncompressed) for already-compressed images/videos: ~20x faster than DEFLATE
+          const entry = new ZipPassThrough(archivePath);
+          zip.add(entry);
+          entry.push(bytes, true);
+
+          manifest.push({
+            key: item.key,
+            path: archivePath,
+            mimeType,
+            mediaKind: item.mediaKind,
+            byteSize: bytes.byteLength,
+            pinned: item.pinned,
+            createdAt: item.createdAt,
+            lastAccessedAt: item.lastAccessedAt,
+            ...(sha256 && resolvedScope.computeChecksums ? { sha256 } : {}),
+          });
+          mediaBytes += bytes.byteLength;
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       skippedMediaCount += 1;
     }
 
-    if ((i + 1) % 4 === 0 || i === selectedItems.length - 1) {
+    if ((i + 1) % 4 === 0 || i === volumeItems.length - 1) {
       onProgress?.({
         phase: 'packing',
-        current: i + 1,
-        total,
-        bytesProcessed: mediaBytes,
+        current: globalOffset + i + 1,
+        total: globalTotal,
+        bytesProcessed: globalBytesStart + mediaBytes,
+        volumeIndex,
+        volumeTotal,
       });
       await yieldToEventLoop();
     }
@@ -629,7 +866,13 @@ export async function createFullBackupZip(
   const readmeEntry = new ZipDeflate('README.txt', { level: 6 });
   zip.add(readmeEntry);
   readmeEntry.push(
-    strToU8(buildReadmeText(posts.length, collections.length, summary, exportedAt)),
+    strToU8(
+      buildReadmeText(posts.length, collections.length, summary, exportedAt, {
+        index: volumeIndex,
+        total: volumeTotal,
+        dedupedCount,
+      })
+    ),
     true
   );
 
@@ -637,22 +880,212 @@ export async function createFullBackupZip(
   if (zipError) throw zipError;
 
   const blob = new Blob(chunks as BlobPart[], { type: 'application/zip' });
-  onProgress?.({
-    phase: 'done',
-    current: total,
-    total,
-    bytesProcessed: mediaBytes,
-  });
+  chunks.length = 0;
 
   return {
     blob,
     postCount: posts.length,
     mediaCount: manifest.length,
     skippedMediaCount,
+    dedupedCount,
+    dedupedBytesSaved,
     mediaBytes,
     archiveBytes: blob.size || archiveBytes,
     manifest,
     checksumCount,
+  };
+}
+
+/**
+ * Packs posts, collections, rules, smart collections, creator notes, catalog.csv,
+ * and all matching cached media blobs into a single unencrypted organized .zip archive.
+ * Media files are stored without re-compression (STORE / level 0) for speed and low CPU usage;
+ * identical blobs are deduplicated by SHA-256 hash when dedupeByContent is enabled.
+ */
+export async function createFullBackupZip(
+  options: CreateFullBackupOptions
+): Promise<CreateFullBackupResult> {
+  const {
+    posts,
+    collections,
+    smartCollections,
+    creatorProfiles,
+    autoRules,
+    mediaItems,
+    favoritePostIds,
+    readMediaBlob,
+    scope,
+    onProgress,
+    signal,
+  } = options;
+
+  throwIfAborted(signal);
+
+  const resolvedScope = { ...DEFAULT_FULL_BACKUP_SCOPE, ...(scope || {}) };
+  const selectedItems = filterMediaItemsForBackup(mediaItems, resolvedScope, favoritePostIds);
+
+  onProgress?.({
+    phase: 'packing',
+    current: 0,
+    total: selectedItems.length,
+    bytesProcessed: 0,
+    volumeIndex: 1,
+    volumeTotal: 1,
+  });
+
+  const result = await packSingleVolumeZip({
+    posts,
+    collections,
+    smartCollections,
+    creatorProfiles,
+    autoRules,
+    volumeItems: selectedItems,
+    readMediaBlob,
+    resolvedScope,
+    volumeIndex: 1,
+    volumeTotal: 1,
+    globalOffset: 0,
+    globalTotal: selectedItems.length,
+    globalBytesStart: 0,
+    onProgress,
+    signal,
+  });
+
+  onProgress?.({
+    phase: 'done',
+    current: selectedItems.length,
+    total: selectedItems.length,
+    bytesProcessed: result.mediaBytes,
+    volumeIndex: 1,
+    volumeTotal: 1,
+  });
+
+  return {
+    ...result,
+    volumeCount: 1,
+  };
+}
+
+/**
+ * Exports large libraries (10,000+ posts / multi-GB media) as bounded, self-contained
+ * ZIP volumes. Each volume is handed off to `onVolumeReady` and immediately freed from
+ * RAM before packing the next volume so the browser tab never runs out of memory.
+ */
+export async function createSplitFullBackupZips(
+  options: CreateSplitFullBackupOptions
+): Promise<CreateSplitFullBackupResult> {
+  const {
+    posts,
+    collections,
+    smartCollections,
+    creatorProfiles,
+    autoRules,
+    mediaItems,
+    favoritePostIds,
+    readMediaBlob,
+    scope,
+    onProgress,
+    signal,
+    baseFilename,
+    onVolumeReady,
+  } = options;
+
+  throwIfAborted(signal);
+
+  const resolvedScope = { ...DEFAULT_FULL_BACKUP_SCOPE, ...(scope || {}) };
+  const selectedItems = filterMediaItemsForBackup(mediaItems, resolvedScope, favoritePostIds);
+  const maxVolumeBytes =
+    resolvedScope.maxVolumeBytes !== undefined
+      ? resolvedScope.maxVolumeBytes
+      : DEFAULT_SPLIT_VOLUME_BYTES;
+
+  const volumes = partitionItemsIntoVolumes(selectedItems, maxVolumeBytes);
+  const volumeTotal = Math.max(1, volumes.length);
+  const filenames: string[] = [];
+
+  let globalOffset = 0;
+  let totalMediaCount = 0;
+  let totalSkipped = 0;
+  let totalDeduped = 0;
+  let totalDedupedSaved = 0;
+  let totalMediaBytes = 0;
+  let totalArchiveBytes = 0;
+  let totalChecksums = 0;
+
+  for (let v = 0; v < volumeTotal; v++) {
+    throwIfAborted(signal);
+    const volumeItems = volumes[v] || [];
+    const volumeIndex = v + 1;
+
+    onProgress?.({
+      phase: 'packing',
+      current: globalOffset,
+      total: selectedItems.length,
+      bytesProcessed: totalMediaBytes,
+      volumeIndex,
+      volumeTotal,
+    });
+
+    const volResult = await packSingleVolumeZip({
+      posts,
+      collections,
+      smartCollections,
+      creatorProfiles,
+      autoRules,
+      volumeItems,
+      readMediaBlob,
+      resolvedScope,
+      volumeIndex,
+      volumeTotal,
+      globalOffset,
+      globalTotal: selectedItems.length,
+      globalBytesStart: totalMediaBytes,
+      onProgress,
+      signal,
+    });
+
+    const filename =
+      volumeTotal > 1
+        ? `${baseFilename}_part${volumeIndex}of${volumeTotal}.zip`
+        : `${baseFilename}.zip`;
+    filenames.push(filename);
+
+    await onVolumeReady(volResult.blob, volumeIndex, volumeTotal, filename);
+
+    globalOffset += volumeItems.length;
+    totalMediaCount += volResult.mediaCount;
+    totalSkipped += volResult.skippedMediaCount;
+    totalDeduped += volResult.dedupedCount;
+    totalDedupedSaved += volResult.dedupedBytesSaved;
+    totalMediaBytes += volResult.mediaBytes;
+    totalArchiveBytes += volResult.archiveBytes;
+    totalChecksums += volResult.checksumCount;
+
+    if (v < volumeTotal - 1) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+
+  onProgress?.({
+    phase: 'done',
+    current: selectedItems.length,
+    total: selectedItems.length,
+    bytesProcessed: totalMediaBytes,
+    volumeIndex: volumeTotal,
+    volumeTotal,
+  });
+
+  return {
+    postCount: posts.length,
+    mediaCount: totalMediaCount,
+    skippedMediaCount: totalSkipped,
+    dedupedCount: totalDeduped,
+    dedupedBytesSaved: totalDedupedSaved,
+    mediaBytes: totalMediaBytes,
+    archiveBytes: totalArchiveBytes,
+    checksumCount: totalChecksums,
+    volumeCount: volumeTotal,
+    filenames,
   };
 }
 
@@ -769,12 +1202,14 @@ export async function restoreMediaFromFullBackupZip(
 ): Promise<RestoreFullBackupMediaResult> {
   const { manifest, writeMediaBlob, shouldRestoreKey, verifyIntegrity = true, onProgress, signal } = options;
 
-  const manifestByPath = new Map<string, BackupMediaManifestItem>();
+  const manifestByPath = new Map<string, BackupMediaManifestItem[]>();
   let totalToRestore = 0;
   for (const item of manifest) {
     if (!isSafeMediaArchivePath(item.path)) continue;
     if (shouldRestoreKey && !shouldRestoreKey(item)) continue;
-    manifestByPath.set(item.path, item);
+    const list = manifestByPath.get(item.path);
+    if (list) list.push(item);
+    else manifestByPath.set(item.path, [item]);
     totalToRestore += 1;
   }
 
@@ -811,8 +1246,8 @@ export async function restoreMediaFromFullBackupZip(
   let activeWriteError: unknown = null;
 
   const unzip = new Unzip(stream => {
-    const meta = manifestByPath.get(stream.name);
-    if (!meta) return;
+    const metas = manifestByPath.get(stream.name);
+    if (!metas || metas.length === 0) return;
 
     const chunks: Uint8Array[] = [];
     let collectedBytes = 0;
@@ -832,8 +1267,8 @@ export async function restoreMediaFromFullBackupZip(
         chunks.length = 0;
         pendingWrites.push(async () => {
           if (failed || collectedBytes === 0) {
-            failedCount += 1;
-            completed += 1;
+            failedCount += metas.length;
+            completed += metas.length;
             onProgress?.({
               phase: verifyIntegrity ? 'verifying' : 'restoring',
               current: completed,
@@ -843,51 +1278,71 @@ export async function restoreMediaFromFullBackupZip(
             return;
           }
           try {
-            if (verifyIntegrity && meta.sha256) {
+            const expectedSha = metas.find(m => m.sha256)?.sha256;
+            if (verifyIntegrity && expectedSha) {
               const mergedBytes = concatChunks(entryChunks);
               const actualHash = await computeSha256Hex(mergedBytes);
-              if (actualHash && actualHash.toLowerCase() !== meta.sha256.toLowerCase()) {
-                corruptedCount += 1;
-                corruptedKeys.push(meta.key);
+              if (actualHash && actualHash.toLowerCase() !== expectedSha.toLowerCase()) {
+                corruptedCount += metas.length;
+                for (const m of metas) corruptedKeys.push(m.key);
+                completed += metas.length;
+                onProgress?.({
+                  phase: 'verifying',
+                  current: completed,
+                  total: totalToRestore,
+                  bytesProcessed: restoredBytes,
+                });
                 return;
               }
               if (actualHash) {
-                verifiedCount += 1;
+                verifiedCount += metas.length;
               }
             }
-            const blob = new Blob(entryChunks as BlobPart[], { type: meta.mimeType });
-            const ok = await writeMediaBlob({
-              postId: meta.key,
-              blob,
-              mimeType: meta.mimeType,
-              mediaKind: meta.mediaKind,
-              byteSize: blob.size,
-              lastAccessedAt: meta.lastAccessedAt || Date.now(),
-              createdAt: meta.createdAt || Date.now(),
-              pinned: Boolean(meta.pinned),
-            });
-            if (ok) {
-              restoredCount += 1;
-              restoredBytes += blob.size;
-              restoredKeys.add(meta.key);
-            } else {
-              failedCount += 1;
+            // Restore one ZIP entry to every manifest key referencing it (supports SHA-256 deduplication)
+            for (const meta of metas) {
+              try {
+                const blob = new Blob(entryChunks as BlobPart[], { type: meta.mimeType });
+                const ok = await writeMediaBlob({
+                  postId: meta.key,
+                  blob,
+                  mimeType: meta.mimeType,
+                  mediaKind: meta.mediaKind,
+                  byteSize: blob.size,
+                  lastAccessedAt: meta.lastAccessedAt || Date.now(),
+                  createdAt: meta.createdAt || Date.now(),
+                  pinned: Boolean(meta.pinned),
+                });
+                if (ok) {
+                  restoredCount += 1;
+                  restoredBytes += blob.size;
+                  restoredKeys.add(meta.key);
+                } else {
+                  failedCount += 1;
+                }
+              } catch (innerErr) {
+                if (innerErr instanceof DOMException && innerErr.name === 'AbortError') {
+                  activeWriteError = innerErr;
+                  break;
+                }
+                failedCount += 1;
+              } finally {
+                completed += 1;
+                if (completed % 4 === 0 || completed === totalToRestore) {
+                  onProgress?.({
+                    phase: verifyIntegrity && expectedSha ? 'verifying' : 'restoring',
+                    current: completed,
+                    total: totalToRestore,
+                    bytesProcessed: restoredBytes,
+                  });
+                }
+              }
             }
           } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') {
               activeWriteError = err;
             } else {
-              failedCount += 1;
-            }
-          } finally {
-            completed += 1;
-            if (completed % 4 === 0 || completed === totalToRestore) {
-              onProgress?.({
-                phase: verifyIntegrity && meta.sha256 ? 'verifying' : 'restoring',
-                current: completed,
-                total: totalToRestore,
-                bytesProcessed: restoredBytes,
-              });
+              failedCount += metas.length;
+              completed += metas.length;
             }
           }
         });

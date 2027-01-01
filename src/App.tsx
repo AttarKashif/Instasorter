@@ -95,7 +95,7 @@ import {
   parseBackupJson,
 } from './utils/exportLibrary';
 import {
-  createFullBackupZip,
+  createSplitFullBackupZips,
   downloadBlobFile,
   FullBackupProgress,
   FullBackupScopeOptions,
@@ -907,6 +907,9 @@ export function App() {
       const updated = { ...snapshot, isFavorite: nextFav };
       setPosts(prev => prev.map(p => (p.id === id ? updated : p)));
       await localDb.putBookmark(updated);
+      if (nextFav && updated.creatorUsername) {
+        mediaPipeline.recordCreatorInteraction(updated.creatorUsername, 3);
+      }
       if (!nextFav) {
         pushToast({
           message: 'Removed from favorites',
@@ -2813,27 +2816,34 @@ export function App() {
     });
     try {
       const postIdFilter = includeExtras ? undefined : new Set(matchedPosts.map(p => p.id));
+      const favoritePostIds = new Set(matchedPosts.filter(p => p.isFavorite).map(p => p.id));
       const mediaItems = await localDb.listMediaBlobsMeta({
         postIds: postIdFilter,
         includeAvatars: includeExtras && scope?.includeAvatars !== false,
       });
-      const result = await createFullBackupZip({
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const presetTag = scope?.preset && scope.preset !== 'full' ? `_${scope.preset}` : '';
+      const baseFilename = `instasorter_${label}${presetTag}_${dateStr}`;
+      const result = await createSplitFullBackupZips({
         posts: matchedPosts,
         collections,
         smartCollections: includeExtras ? smartCollections : undefined,
         creatorProfiles: includeExtras ? creatorProfiles : undefined,
         autoRules: includeExtras ? autoRules : undefined,
         mediaItems,
+        favoritePostIds,
         scope,
+        baseFilename,
         readMediaBlob: async key => {
           const stored = await localDb.getMediaBlob(key);
           return stored?.blob || null;
         },
+        onVolumeReady: (blob, _idx, _total, filename) => {
+          downloadBlobFile(blob, filename);
+        },
         onProgress: progress => setFullBackupProgress(progress),
         signal: controller.signal,
       });
-      const dateStr = new Date().toISOString().slice(0, 10);
-      downloadBlobFile(result.blob, `instasorter_${label}_${dateStr}.zip`);
       if (includeExtras) {
         const now = Date.now();
         const meta: LastFullBackupMeta = {
@@ -2842,15 +2852,22 @@ export function App() {
           mediaCount: result.mediaCount,
           archiveBytes: result.archiveBytes,
           includedVideos: scope?.includeVideos !== false,
+          preset: scope?.preset,
+          volumeCount: result.volumeCount,
         };
         saveLastFullBackupMeta(meta);
         setLastFullBackupMeta(meta);
         void handleUpdateSettings({ lastBackupAt: now });
       }
+      const volNote = result.volumeCount > 1 ? ` in ${result.volumeCount} parts` : '';
+      const dedupeNote =
+        result.dedupedCount > 0
+          ? ` · saved ${formatBytes(result.dedupedBytesSaved)} via dedupe`
+          : '';
       const skipNote = result.skippedMediaCount > 0 ? ` (${result.skippedMediaCount} skipped)` : '';
       const sumNote = result.checksumCount > 0 ? ' · verified checksums' : '';
       pushToast({
-        message: `Saved ${result.postCount.toLocaleString()} posts & ${result.mediaCount.toLocaleString()} media files (${formatBytes(result.archiveBytes)})${skipNote}${sumNote}`,
+        message: `Saved ${result.postCount.toLocaleString()} posts & ${result.mediaCount.toLocaleString()} media files (${formatBytes(result.archiveBytes)}${volNote})${dedupeNote}${skipNote}${sumNote}`,
         tone: result.skippedMediaCount > 0 ? 'warning' : 'success',
       });
     } catch (err) {

@@ -8,6 +8,12 @@ import net from 'net';
 import sharp from 'sharp';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import os from 'node:os';
+import { StrategyBandit } from './shared/strategyBandit.ts';
+import {
+  getActiveExtractorConfig,
+  startRemoteExtractorConfigScheduler,
+} from './server/extractorConfig.ts';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -161,6 +167,75 @@ const docIdHealthStats = IG_GRAPHQL_QUERIES.map(q => ({
   lastFailAt: 0,
 }));
 
+const BANDIT_CACHE_PATH = path.join(os.tmpdir(), 'instasorter-strategy-bandit.json');
+const strategyBandit = new StrategyBandit(
+  EMBED_UA_LABELS.map(label => `embed:${label}`).concat([
+    'oembed:oembed',
+    'fb-oembed:graph',
+    'graphql:relay',
+    'media-info:api',
+    'html-og:googlebot',
+  ])
+);
+let banditLoaded = false;
+let banditSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function loadBanditOnce(): void {
+  if (banditLoaded) return;
+  banditLoaded = true;
+  try {
+    if (fs.existsSync(BANDIT_CACHE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(BANDIT_CACHE_PATH, 'utf8'));
+      strategyBandit.loadJSON(parsed);
+    }
+  } catch {
+    // Ignore corrupt or missing bandit cache
+  }
+}
+
+function scheduleBanditPersist(): void {
+  if (banditSaveTimer) return;
+  banditSaveTimer = setTimeout(() => {
+    banditSaveTimer = null;
+    try {
+      fs.writeFileSync(BANDIT_CACHE_PATH, JSON.stringify(strategyBandit.toJSON()), 'utf8');
+    } catch {
+      // Ignore write failures on ephemeral/read-only disks
+    }
+  }, 5000);
+  if (typeof (banditSaveTimer as any)?.unref === 'function') {
+    (banditSaveTimer as any).unref();
+  }
+}
+
+function recordBanditArm(
+  strategy: string,
+  uaLabel: string,
+  outcome: {
+    success: boolean;
+    completeness: number;
+    latencyMs: number;
+    rateLimited?: boolean;
+    shell?: boolean;
+  }
+): void {
+  loadBanditOnce();
+  strategyBandit.record(`${strategy}:${uaLabel}`, outcome);
+  scheduleBanditPersist();
+}
+
+function estimatePayloadCompleteness(payload: ParsedPostPayload | null): number {
+  if (!payload?.success) return 0;
+  let score = 0.35;
+  if (payload.thumbnailUrl) score += 0.2;
+  if (payload.caption && payload.caption.length > 5) score += 0.1;
+  if (payload.mediaType === 'carousel' && payload.slides && payload.slides.length > 1) score += 0.35;
+  else if (payload.mediaType === 'video' && isLikelyVideoUrl(payload.mediaUrl)) score += 0.35;
+  else if (payload.mediaUrl && !estimateInstagramUrlResolution(payload.mediaUrl).isCropped) score += 0.35;
+  if (payload.isPartialMetadata) score *= 0.6;
+  return Math.max(0, Math.min(1, score));
+}
+
 function recordStrategyOutcome(strategy: FetchStrategyId, outcome: 'ok' | 'fail' | 'shell'): void {
   const s = strategyHealthStats[strategy];
   if (!s) return;
@@ -298,6 +373,7 @@ function recordUaOutcome(uaIdx: number, outcome: 'ok' | 'shell' | 'fail'): void 
 }
 
 export function getPreferredUaOrder(): number[] {
+  loadBanditOnce();
   const now = Date.now();
   const indices = EMBED_USER_AGENTS.map((_, i) => i);
   indices.sort((a, b) => {
@@ -307,10 +383,10 @@ export function getPreferredUaOrder(): number[] {
     const aShellPenalty = sa.lastShellAt > sa.lastOkAt && now - sa.lastShellAt < 5 * 60 * 1000 ? 1 : 0;
     const bShellPenalty = sb.lastShellAt > sb.lastOkAt && now - sb.lastShellAt < 5 * 60 * 1000 ? 1 : 0;
     if (aShellPenalty !== bShellPenalty) return aShellPenalty - bShellPenalty;
-    const scoreA = sa.ok - sa.shell * 2;
-    const scoreB = sb.ok - sb.shell * 2;
-    if (scoreA !== scoreB && (sa.ok + sa.shell >= 2 || sb.ok + sb.shell >= 2)) {
-      return scoreB - scoreA;
+    const banditA = strategyBandit.computeScore(`embed:${EMBED_UA_LABELS[a]}`, now);
+    const banditB = strategyBandit.computeScore(`embed:${EMBED_UA_LABELS[b]}`, now);
+    if (Math.abs(banditB - banditA) > 0.05) {
+      return banditB - banditA;
     }
     return a - b;
   });
@@ -2597,12 +2673,15 @@ async function fetchPublicInstagramPost(
 
     // Helper: Live official public oEmbed endpoint (/api/v1/oembed/?url=...) — fast tiny JSON,
     // works even when /embed/captioned/ returns a shell or is restricted, and exposes geoblock_required / 404.
-    const runOEmbedApi = async (): Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> => {
+    const runOEmbedApi = async (
+      externalSignal?: AbortSignal
+    ): Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> => {
       if (oembedCachedOutcome !== null) return oembedCachedOutcome;
       if (oembedFlight) return oembedFlight;
       if (!shortcode || sawRateLimit || timeLeft() < 800) return 'miss';
       oembedAttempted = true;
       oembedFlight = (async () => {
+        const armStart = Date.now();
         const targetUrl = `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(canonicalUrl)}`;
         await acquireUpstreamSlot('oembed');
       try {
@@ -2614,12 +2693,21 @@ async function fetchPublicInstagramPost(
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
             Accept: 'application/json,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
+            'Sec-Fetch-Dest': 'empty',
+            'Sec-Fetch-Mode': 'cors',
           },
           'instagram',
-          timeoutMs
+          timeoutMs,
+          externalSignal
         );
         lastHttpStatus = res.status;
         if (res.status === 429) {
+          recordBanditArm('oembed', 'oembed', {
+            success: false,
+            completeness: 0,
+            latencyMs: Date.now() - armStart,
+            rateLimited: true,
+          });
           const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
           recordServerSignal('rate_limit', retryAfterMs);
           recordStrategyOutcome('oembed', 'fail');
@@ -2698,6 +2786,11 @@ async function fetchPublicInstagramPost(
         if (parsed?.success) {
           recordStrategyOutcome('oembed', 'ok');
           recordServerSignal('ok');
+          recordBanditArm('oembed', 'oembed', {
+            success: true,
+            completeness: estimatePayloadCompleteness(parsed),
+            latencyMs: Date.now() - armStart,
+          });
           recordResult(parsed, 'oembed', targetUrl);
           return 'ok';
         }
@@ -2716,11 +2809,82 @@ async function fetchPublicInstagramPost(
       return outcome;
     };
 
+    // Meta tokenless graph.facebook.com/v25.0/instagram_oembed existence & caption verifier fallback
+    const runFacebookOEmbedFallback = async (): Promise<boolean> => {
+      if (!shortcode || sawRateLimit || timeLeft() < 900) return false;
+      const armStart = Date.now();
+      const endpoint = `https://graph.facebook.com/v25.0/instagram_oembed?url=${encodeURIComponent(canonicalUrl)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(2500, Math.max(700, timeLeft() - 200)));
+      try {
+        const res = await fetch(endpoint, {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+          },
+        });
+        if (!res.ok) {
+          recordBanditArm('fb-oembed', 'graph', {
+            success: false,
+            completeness: 0,
+            latencyMs: Date.now() - armStart,
+            rateLimited: res.status === 429,
+          });
+          return false;
+        }
+        const text = await readTextWithCap(res, 128_000);
+        const json = JSON.parse(stripJsonSecurityPrefix(text)) as {
+          title?: string;
+          html?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (!json || (!json.html && !json.title && !json.thumbnail_url)) {
+          return false;
+        }
+        const captionFromTitle = typeof json.title === 'string' ? decodeHtmlEntities(json.title).trim() : '';
+        const safeThumb =
+          typeof json.thumbnail_url === 'string' && validateAllowedUrl(json.thumbnail_url, 'proxy')
+            ? decodeHtmlEntities(json.thumbnail_url)
+            : undefined;
+        const payload: ParsedPostPayload = {
+          success: Boolean(safeThumb || captionFromTitle),
+          statusType: safeThumb || captionFromTitle ? 'ok' : undefined,
+          shortcode,
+          canonicalUrl,
+          caption: captionFromTitle || undefined,
+          authorName: typeof json.author_name === 'string' ? json.author_name.replace(/^@/, '') : undefined,
+          thumbnailUrl: safeThumb,
+          mediaUrl: safeThumb,
+          mediaType: isReel ? 'video' : 'image',
+          isPartialMetadata: !safeThumb,
+          sourceStrategy: 'oembed',
+        };
+        recordBanditArm('fb-oembed', 'graph', {
+          success: payload.success,
+          completeness: estimatePayloadCompleteness(payload),
+          latencyMs: Date.now() - armStart,
+        });
+        if (payload.success) {
+          recordResult(payload, 'fb-oembed', endpoint);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     // Helper: Persisted GraphQL query strategy (uses authenticated session tokens & claim when logged in)
     const runPersistedGraphQl = async (maxQueries = 2): Promise<boolean> => {
       if (!shortcode || sawRateLimit || sawAuthError === 'session_expired' || sawAuthError === 'checkpoint_required' || timeLeft() < 800) {
         return false;
       }
+      const activeGqlQueries = getActiveExtractorConfig().graphqlQueries;
       const queryOrder = getPreferredGraphQlOrder().slice(0, maxQueries);
       const tokens = getActiveAnonTokens();
       const authUserId =
@@ -2730,7 +2894,7 @@ async function fetchPublicInstagramPost(
 
       for (const qIdx of queryOrder) {
         if (timeLeft() < 700 || sawRateLimit || sawAuthError === 'session_expired' || sawAuthError === 'checkpoint_required') break;
-        const spec = IG_GRAPHQL_QUERIES[qIdx];
+        const spec = activeGqlQueries[qIdx] || IG_GRAPHQL_QUERIES[qIdx];
         if (!spec) continue;
 
         const form = new URLSearchParams({
@@ -3621,22 +3785,33 @@ async function fetchPublicInstagramPost(
       const firstUaIdx = uaOrder[0];
       const shellUasThisFetch = new Set<number>();
 
-      // Hedged request racing: start /embed/captioned/ immediately; if it hasn't settled within
-      // OEMBED_HEDGE_DELAY_MS (850ms), start /api/v1/oembed/ in parallel on its own semaphore!
+      // Hedged speculative racing: start primary /embed/captioned/ immediately; if it hasn't
+      // settled within hedgeDelayMs (default 650ms), race /api/v1/oembed/ in parallel on its
+      // own semaphore and cancel the loser the millisecond a complete HD winner arrives!
+      const hedgeAbort = new AbortController();
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
       let hedgePromise: Promise<'ok' | 'not_found' | 'rate_limited' | 'age_restricted' | 'miss'> | null = null;
+      const primaryStart = Date.now();
+      const hedgeDelayMs = getActiveExtractorConfig().hedgeDelayMs || FETCH_CONFIG.OEMBED_HEDGE_DELAY_MS;
       try {
         const firstTimeout = Math.min(FETCH_CONFIG.EMBED_FIRST_TIMEOUT_MS, Math.max(900, timeLeft() - 600));
         hedgeTimer = setTimeout(() => {
           if (!sawRateLimit && timeLeft() > 1000) {
-            hedgePromise = runOEmbedApi();
+            hedgePromise = runOEmbedApi(hedgeAbort.signal);
           }
-        }, FETCH_CONFIG.OEMBED_HEDGE_DELAY_MS);
+        }, hedgeDelayMs);
         const first = await fetchEmbedCandidate(primaryCandidate, firstUaIdx, firstTimeout);
         if (hedgeTimer) {
           clearTimeout(hedgeTimer);
           hedgeTimer = null;
         }
+        recordBanditArm('embed', EMBED_UA_LABELS[firstUaIdx], {
+          success: Boolean(first.payload?.success),
+          completeness: estimatePayloadCompleteness(first.payload),
+          latencyMs: Date.now() - primaryStart,
+          rateLimited: first.rateLimited,
+          shell: first.shell,
+        });
         if (first.rateLimited) sawRateLimit = true;
         if (first.shell) {
           sawPolarisShell = true;
@@ -3654,6 +3829,7 @@ async function fetchPublicInstagramPost(
       }
 
       if (isPayloadComplete(bestPayload)) {
+        hedgeAbort.abort();
         return cacheAndReturn(bestPayload!);
       }
 
@@ -3796,6 +3972,14 @@ async function fetchPublicInstagramPost(
         });
         if (!hasAuth) setCachedPost(canonicalUrl, notFound);
         return notFound;
+      }
+    }
+
+    // Strategy 3: Tokenless Meta graph.facebook.com/v25.0/instagram_oembed existence/caption fallback
+    if (!bestPayload?.success && !sawRateLimit && !sawAgeRestricted && !sawConfirmedNotFound && timeLeft() > 900) {
+      const fbOk = await runFacebookOEmbedFallback();
+      if (fbOk && bestPayload?.success) {
+        return cacheAndReturn(bestPayload);
       }
     }
 
@@ -4793,9 +4977,55 @@ async function startServer() {
     }
   });
 
+  // Lightweight parallel HEAD race to verify availability & exact byte size of progressive MP4 candidates
+  app.post('/api/probe-video-candidates', async (req, res) => {
+    const rawCandidates = Array.isArray(req.body?.candidates) ? req.body.candidates : [];
+    const candidates = rawCandidates
+      .slice(0, 6)
+      .filter((c: unknown): c is string => typeof c === 'string' && Boolean(validateAllowedUrl(c, 'proxy')));
+    if (candidates.length === 0) {
+      return res.json({ bestUrl: null, probes: [] });
+    }
+    const probes = await Promise.all(
+      candidates.map(async (url: string) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1600);
+        try {
+          const head = await fetch(url, {
+            method: 'HEAD',
+            signal: controller.signal,
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+            },
+          });
+          const lenRaw = head.headers.get('content-length');
+          const bytes = lenRaw ? parseInt(lenRaw, 10) : 0;
+          const contentType = head.headers.get('content-type') || '';
+          const ok = head.ok && (!contentType || /video|octet-stream/i.test(contentType));
+          return { url, ok, status: head.status, bytes: Number.isFinite(bytes) ? bytes : 0, contentType };
+        } catch {
+          return { url, ok: false, status: 0, bytes: 0, contentType: '' };
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+    const valid = probes
+      .filter(p => p.ok)
+      .sort((a, b) => {
+        const qDiff = getVideoQualityHintScore(b.url) - getVideoQualityHintScore(a.url);
+        if (qDiff !== 0) return qDiff;
+        return b.bytes - a.bytes;
+      });
+    return res.json({ bestUrl: valid[0]?.url || candidates[0], probes });
+  });
+
   // Lightweight health endpoint for server fetch engine status (no tokens or secrets exposed)
   app.get('/api/fetch-health', (_req, res) => {
+    loadBanditOnce();
     const activeTokens = getActiveAnonTokens();
+    const extractorCfg = getActiveExtractorConfig();
     const strategySummary = Object.fromEntries(
       (Object.keys(strategyHealthStats) as FetchStrategyId[]).map(k => {
         const s = strategyHealthStats[k];
@@ -4815,7 +5045,16 @@ async function startServer() {
       cacheEntries: postMetadataCache.size,
       uaStats: uaHealthStats,
       preferredUaOrder: getPreferredUaOrder().map(i => EMBED_UA_LABELS[i]),
+      banditArms: strategyBandit.getSummary(),
       strategyStats: strategySummary,
+      extractorConfig: {
+        source: extractorCfg.source,
+        version: extractorCfg.version,
+        hedgeDelayMs: extractorCfg.hedgeDelayMs,
+        queryCount: extractorCfg.graphqlQueries.length,
+        lastRefreshedAt: extractorCfg.lastRefreshedAt,
+        lastError: extractorCfg.lastError,
+      },
       endpointQueues: {
         embed: endpointSemaphores.embed.active,
         oembed: endpointSemaphores.oembed.active,
@@ -4859,6 +5098,7 @@ async function startServer() {
 
   app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    startRemoteExtractorConfigScheduler();
   });
 }
 

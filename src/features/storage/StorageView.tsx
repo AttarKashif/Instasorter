@@ -11,8 +11,10 @@ import { IosInsetGroup, IosListRow, IosSwitch } from '../../components/ios/IosIn
 import { MediaManagerView } from '../media/MediaManagerView';
 import { BackupRestorePreview } from '../../utils/exportLibrary';
 import {
+  BackupPresetId,
+  buildPresetScope,
   computeBackupSizeEstimate,
-  DEFAULT_FULL_BACKUP_SCOPE,
+  DEFAULT_SPLIT_VOLUME_BYTES,
   FullBackupMediaMetaInput,
   FullBackupProgress,
   FullBackupScopeOptions,
@@ -360,9 +362,10 @@ export const StorageView: React.FC<StorageViewProps> = ({
   const [restorePreview, setRestorePreview] = useState<BackupRestorePreview | null>(null);
   const [mediaMetaList, setMediaMetaList] = useState<FullBackupMediaMetaInput[]>([]);
   const [showBackupOptions, setShowBackupOptions] = useState(false);
-  const [backupScope, setBackupScope] = useState<Required<FullBackupScopeOptions>>({
-    ...DEFAULT_FULL_BACKUP_SCOPE,
-  });
+  const [backupPreset, setBackupPreset] = useState<BackupPresetId>('lite');
+  const [backupScope, setBackupScope] = useState<FullBackupScopeOptions>(() =>
+    buildPresetScope('lite', lastFullBackupMeta?.exportedAt || settings.lastBackupAt, DEFAULT_SPLIT_VOLUME_BYTES)
+  );
   const [isDraggingBackup, setIsDraggingBackup] = useState(false);
   const [folderSyncProgress, setFolderSyncProgress] = useState<FolderSyncProgress | null>(null);
   const folderSyncAbortRef = React.useRef<AbortController | null>(null);
@@ -391,10 +394,47 @@ export const StorageView: React.FC<StorageViewProps> = ({
     void refreshStats();
   }, []);
 
+  const favoritePostIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of posts || []) {
+      if (p.isFavorite) ids.add(p.id);
+    }
+    return ids;
+  }, [posts]);
+
+  const lastBackupEpoch = lastFullBackupMeta?.exportedAt || settings.lastBackupAt || 0;
+
   const backupEstimate = useMemo(
-    () => computeBackupSizeEstimate(mediaMetaList, backupScope),
-    [mediaMetaList, backupScope]
+    () => computeBackupSizeEstimate(mediaMetaList, backupScope, favoritePostIds),
+    [mediaMetaList, backupScope, favoritePostIds]
   );
+
+  const fullLibraryEstimate = useMemo(
+    () => computeBackupSizeEstimate(mediaMetaList, buildPresetScope('full', 0, 0), favoritePostIds),
+    [mediaMetaList, favoritePostIds]
+  );
+
+  const presetEstimates = useMemo(() => {
+    return {
+      lite: computeBackupSizeEstimate(mediaMetaList, buildPresetScope('lite', lastBackupEpoch, backupScope.maxVolumeBytes), favoritePostIds),
+      favorites: computeBackupSizeEstimate(mediaMetaList, buildPresetScope('favorites', lastBackupEpoch, backupScope.maxVolumeBytes), favoritePostIds),
+      incremental: computeBackupSizeEstimate(mediaMetaList, buildPresetScope('incremental', lastBackupEpoch, backupScope.maxVolumeBytes), favoritePostIds),
+      full: fullLibraryEstimate,
+    };
+  }, [mediaMetaList, lastBackupEpoch, backupScope.maxVolumeBytes, favoritePostIds, fullLibraryEstimate]);
+
+  const selectBackupPreset = (preset: BackupPresetId) => {
+    setBackupPreset(preset);
+    setBackupScope(
+      buildPresetScope(
+        preset,
+        lastBackupEpoch,
+        backupScope.maxVolumeBytes ?? DEFAULT_SPLIT_VOLUME_BYTES
+      )
+    );
+  };
+
+  const savedVsFullBytes = Math.max(0, fullLibraryEstimate.totalBytes - backupEstimate.totalBytes);
 
   const backupReadiness = useMemo(() => {
     const list = posts || [];
@@ -1556,6 +1596,108 @@ export const StorageView: React.FC<StorageViewProps> = ({
                           )}
                         </div>
 
+                        {/* Scalable Backup Mode Presets */}
+                        {onExportFullBackupZip && (
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              {([
+                                {
+                                  id: 'lite' as BackupPresetId,
+                                  label: 'Lite',
+                                  desc: 'Photos only',
+                                  bytes: presetEstimates.lite.totalBytes,
+                                  disabled: false,
+                                },
+                                {
+                                  id: 'favorites' as BackupPresetId,
+                                  label: 'Favorites',
+                                  desc: 'Fav/pinned MP4',
+                                  bytes: presetEstimates.favorites.totalBytes,
+                                  disabled: false,
+                                },
+                                {
+                                  id: 'incremental' as BackupPresetId,
+                                  label: 'Incremental',
+                                  desc: lastBackupEpoch > 0 ? 'Since last backup' : 'No prior backup',
+                                  bytes: presetEstimates.incremental.totalBytes,
+                                  disabled: lastBackupEpoch <= 0,
+                                },
+                                {
+                                  id: 'full' as BackupPresetId,
+                                  label: 'Full',
+                                  desc: 'Auto-split parts',
+                                  bytes: presetEstimates.full.totalBytes,
+                                  disabled: false,
+                                },
+                              ]).map(opt => {
+                                const active = backupPreset === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    disabled={opt.disabled}
+                                    onClick={() => selectBackupPreset(opt.id)}
+                                    className="text-left px-3 py-2.5 min-h-[54px] rounded-[10px] border transition-colors disabled:opacity-45"
+                                    style={{
+                                      borderColor: active ? 'var(--ios-blue)' : 'var(--ios-separator)',
+                                      backgroundColor: active ? 'var(--ios-blue-tint)' : 'var(--ios-fill-secondary)',
+                                    }}
+                                  >
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span
+                                        className="text-[12.5px] font-semibold"
+                                        style={{ color: active ? 'var(--ios-blue)' : 'var(--ios-label)' }}
+                                      >
+                                        {opt.label}
+                                      </span>
+                                      <span
+                                        className="text-[11px] font-mono tabular-nums"
+                                        style={{ color: active ? 'var(--ios-blue)' : 'var(--ios-secondary-label)' }}
+                                      >
+                                        {formatBytes(opt.bytes)}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--ios-tertiary-label)' }}>
+                                      {opt.desc}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11.5px] tabular-nums" style={{ color: 'var(--ios-secondary-label)' }}>
+                              <span>
+                                Est. <strong style={{ color: 'var(--ios-label)' }}>{formatBytes(backupEstimate.totalBytes)}</strong> ·{' '}
+                                {backupEstimate.totalCount.toLocaleString()} files
+                                {backupEstimate.estimatedVolumes > 1
+                                  ? ` · ${backupEstimate.estimatedVolumes} parts`
+                                  : ''}
+                                {backupScope.dedupeByContent !== false ? ' · deduplicated' : ''}
+                              </span>
+                              {savedVsFullBytes > 1024 * 1024 && (
+                                <span style={{ color: 'var(--ios-green)' }}>
+                                  Saves ~{formatBytes(savedVsFullBytes)} vs full
+                                </span>
+                              )}
+                            </div>
+
+                            {backupEstimate.totalBytes > 300 * 1024 * 1024 && (
+                              <div
+                                className="px-3 py-2 rounded-[10px] border text-[11.5px] leading-snug"
+                                style={{
+                                  borderColor: 'var(--ios-separator)',
+                                  backgroundColor: 'var(--ios-fill-secondary)',
+                                  color: 'var(--ios-secondary-label)',
+                                }}
+                              >
+                                {backupEstimate.estimatedVolumes > 1
+                                  ? `Large archive detected — it will automatically split into ${backupEstimate.estimatedVolumes} self-contained ZIP parts so your browser tab never crashes. For 10,000+ posts, Direct Folder Sync below writes straight to disk with zero RAM overhead.`
+                                  : 'Large archive detected. Consider Lite, Favorites, or Direct Folder Sync below for faster backups with lower disk usage.'}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         <div className="flex flex-wrap items-center gap-2.5">
                           {onExportFullBackupZip && (
                             <button
@@ -1565,7 +1707,19 @@ export const StorageView: React.FC<StorageViewProps> = ({
                               className="ios-btn-primary px-4 py-2.5 min-h-[42px] rounded-[10px] text-[13px] font-semibold flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-55"
                             >
                               <FolderArchive className="w-4 h-4" />
-                              <span>Full Backup (.zip)</span>
+                              <span>
+                                {backupEstimate.estimatedVolumes > 1
+                                  ? `Export ${backupEstimate.estimatedVolumes} Parts (.zip)`
+                                  : backupPreset === 'lite'
+                                  ? 'Export Lite (.zip)'
+                                  : backupPreset === 'favorites'
+                                  ? 'Export Favorites (.zip)'
+                                  : backupPreset === 'incremental'
+                                  ? backupEstimate.totalCount === 0
+                                    ? 'Export Metadata (.zip)'
+                                    : 'Export Incremental (.zip)'
+                                  : 'Full Backup (.zip)'}
+                              </span>
                             </button>
                           )}
                           {(onPreviewBackupRestore || onPreviewFullBackupZip) && onRestoreBackup && (
@@ -1601,6 +1755,9 @@ export const StorageView: React.FC<StorageViewProps> = ({
                           >
                             <div className="flex items-center justify-between gap-2 text-xs">
                               <span className="font-semibold" style={{ color: 'var(--ios-label)' }}>
+                                {fullBackupProgress.volumeTotal && fullBackupProgress.volumeTotal > 1
+                                  ? `Part ${fullBackupProgress.volumeIndex || 1}/${fullBackupProgress.volumeTotal} · `
+                                  : ''}
                                 {fullBackupProgress.phase === 'packing'
                                   ? 'Packing unencrypted backup…'
                                   : fullBackupProgress.phase === 'verifying'
@@ -1843,8 +2000,38 @@ export const StorageView: React.FC<StorageViewProps> = ({
                                 <span style={{ color: 'var(--ios-label)' }}>Include videos (MP4)</span>
                                 <input
                                   type="checkbox"
-                                  checked={backupScope.includeVideos}
-                                  onChange={e => setBackupScope(prev => ({ ...prev, includeVideos: e.target.checked }))}
+                                  checked={backupScope.includeVideos !== false}
+                                  onChange={e =>
+                                    setBackupScope(prev => ({
+                                      ...prev,
+                                      includeVideos: e.target.checked,
+                                      favoritesOnlyVideos: e.target.checked ? prev.favoritesOnlyVideos : false,
+                                    }))
+                                  }
+                                  className="accent-[var(--ios-blue)] w-4 h-4"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between gap-2 cursor-pointer py-1">
+                                <span
+                                  style={{
+                                    color:
+                                      backupScope.includeVideos !== false
+                                        ? 'var(--ios-label)'
+                                        : 'var(--ios-tertiary-label)',
+                                  }}
+                                >
+                                  Favorites &amp; pinned videos only
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  disabled={backupScope.includeVideos === false}
+                                  checked={Boolean(backupScope.favoritesOnlyVideos)}
+                                  onChange={e =>
+                                    setBackupScope(prev => ({
+                                      ...prev,
+                                      favoritesOnlyVideos: e.target.checked,
+                                    }))
+                                  }
                                   className="accent-[var(--ios-blue)] w-4 h-4"
                                 />
                               </label>
@@ -1852,8 +2039,18 @@ export const StorageView: React.FC<StorageViewProps> = ({
                                 <span style={{ color: 'var(--ios-label)' }}>Include thumbnails &amp; posters</span>
                                 <input
                                   type="checkbox"
-                                  checked={backupScope.includeThumbs}
+                                  checked={backupScope.includeThumbs !== false}
                                   onChange={e => setBackupScope(prev => ({ ...prev, includeThumbs: e.target.checked }))}
+                                  className="accent-[var(--ios-blue)] w-4 h-4"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between gap-2 cursor-pointer py-1">
+                                <span style={{ color: 'var(--ios-label)' }}>Skip redundant thumbnails</span>
+                                <input
+                                  type="checkbox"
+                                  disabled={backupScope.includeThumbs === false}
+                                  checked={Boolean(backupScope.skipRedundantThumbs)}
+                                  onChange={e => setBackupScope(prev => ({ ...prev, skipRedundantThumbs: e.target.checked }))}
                                   className="accent-[var(--ios-blue)] w-4 h-4"
                                 />
                               </label>
@@ -1861,8 +2058,17 @@ export const StorageView: React.FC<StorageViewProps> = ({
                                 <span style={{ color: 'var(--ios-label)' }}>Include creator avatars</span>
                                 <input
                                   type="checkbox"
-                                  checked={backupScope.includeAvatars}
+                                  checked={backupScope.includeAvatars !== false}
                                   onChange={e => setBackupScope(prev => ({ ...prev, includeAvatars: e.target.checked }))}
+                                  className="accent-[var(--ios-blue)] w-4 h-4"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between gap-2 cursor-pointer py-1">
+                                <span style={{ color: 'var(--ios-label)' }}>Deduplicate identical media</span>
+                                <input
+                                  type="checkbox"
+                                  checked={backupScope.dedupeByContent !== false}
+                                  onChange={e => setBackupScope(prev => ({ ...prev, dedupeByContent: e.target.checked }))}
                                   className="accent-[var(--ios-blue)] w-4 h-4"
                                 />
                               </label>
@@ -1870,10 +2076,42 @@ export const StorageView: React.FC<StorageViewProps> = ({
                                 <span style={{ color: 'var(--ios-label)' }}>Include SHA-256 checksums</span>
                                 <input
                                   type="checkbox"
-                                  checked={backupScope.computeChecksums}
+                                  checked={backupScope.computeChecksums !== false}
                                   onChange={e => setBackupScope(prev => ({ ...prev, computeChecksums: e.target.checked }))}
                                   className="accent-[var(--ios-blue)] w-4 h-4"
                                 />
+                              </label>
+                              <label className="flex items-center justify-between gap-2 cursor-pointer py-1">
+                                <span style={{ color: 'var(--ios-label)' }}>Include CSV catalog</span>
+                                <input
+                                  type="checkbox"
+                                  checked={backupScope.includeCsvCatalog !== false}
+                                  onChange={e => setBackupScope(prev => ({ ...prev, includeCsvCatalog: e.target.checked }))}
+                                  className="accent-[var(--ios-blue)] w-4 h-4"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between gap-2 py-1 sm:col-span-2">
+                                <span style={{ color: 'var(--ios-label)' }}>Auto-split large backup</span>
+                                <select
+                                  value={String(backupScope.maxVolumeBytes ?? DEFAULT_SPLIT_VOLUME_BYTES)}
+                                  onChange={e =>
+                                    setBackupScope(prev => ({
+                                      ...prev,
+                                      maxVolumeBytes: Number(e.target.value),
+                                    }))
+                                  }
+                                  className="text-xs font-medium px-2.5 py-1.5 rounded-[8px] border"
+                                  style={{
+                                    borderColor: 'var(--ios-separator)',
+                                    backgroundColor: 'var(--ios-fill-secondary)',
+                                    color: 'var(--ios-label)',
+                                  }}
+                                >
+                                  <option value={String(200 * 1024 * 1024)}>200 MB per part</option>
+                                  <option value={String(300 * 1024 * 1024)}>300 MB per part</option>
+                                  <option value={String(500 * 1024 * 1024)}>500 MB per part</option>
+                                  <option value="0">Single ZIP (small libraries)</option>
+                                </select>
                               </label>
                               <div className="sm:col-span-2 text-[11.5px] tabular-nums pt-2 border-t" style={{ borderColor: 'var(--ios-separator)', color: 'var(--ios-tertiary-label)' }}>
                                 {backupEstimate.photoCount.toLocaleString()} photos ({formatBytes(backupEstimate.photoBytes)}) ·{' '}

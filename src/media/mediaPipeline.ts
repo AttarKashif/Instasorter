@@ -23,6 +23,7 @@ import {
 import { fetchWithTimeout } from '../utils/mediaStatus';
 import {
   FETCH_CONFIG,
+  getMediaDedupeKey,
   isLikelyAvatarOrMicroThumb,
   scoreInstagramImageCandidate,
 } from '../../shared/instagramConfig';
@@ -282,6 +283,8 @@ export class MediaRetrievalPipeline {
   private jobControllers = new Map<string, AbortController>();
   private forceRefreshSet = new Set<string>();
   private forceVideoDownloadSet = new Set<string>();
+  private creatorAffinityMap = new Map<string, number>();
+  private postAuthorMap = new Map<string, string>();
   private isPaused = false;
   private isDispatching = false;
   private cooldownUntil = 0;
@@ -1613,7 +1616,72 @@ export class MediaRetrievalPipeline {
   }
 
   /**
-   * Queues full MP4 video caching for Reels (all or favorites-only).
+   * Records a user interaction (open/favorite/pin) to boost predictive pre-fetching for that creator.
+   */
+  public recordCreatorInteraction(username?: string | null, weight = 1): void {
+    const clean = (username || '').trim().replace(/^@/, '').toLowerCase();
+    if (!clean) return;
+    const prev = this.creatorAffinityMap.get(clean) || 0;
+    this.creatorAffinityMap.set(clean, prev + Math.max(0.5, weight));
+    this.persistCreatorAffinity();
+  }
+
+  public getCreatorAffinity(postIdOrUsername: string): number {
+    const mapped = this.postAuthorMap.get(postIdOrUsername) || postIdOrUsername;
+    const clean = (mapped || '').trim().replace(/^@/, '').toLowerCase();
+    return clean ? this.creatorAffinityMap.get(clean) || 0 : 0;
+  }
+
+  private persistCreatorAffinity(): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const top = Array.from(this.creatorAffinityMap.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 200);
+      localStorage.setItem('instasorter_creator_affinity', JSON.stringify(top));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private recomputeCreatorAffinity(bookmarks: Post[]): void {
+    const now = Date.now();
+    const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+    const scores = new Map<string, number>();
+    for (let i = 0; i < bookmarks.length; i++) {
+      const p = bookmarks[i];
+      const handle = (p.creatorUsername || '').trim().replace(/^@/, '').toLowerCase();
+      if (!handle) continue;
+      this.postAuthorMap.set(p.id, handle);
+      let s = scores.get(handle) || 0;
+      s += 0.25;
+      if (p.isFavorite) s += 3;
+      if (p.pinnedMedia) s += 2;
+      const lastTouch = p.lastOpenedAt || p.lastAccessedAt || 0;
+      if (lastTouch >= thirtyDaysAgo) s += 2.5;
+      else if (lastTouch > 0) s += 1;
+      scores.set(handle, s);
+    }
+    this.creatorAffinityMap = scores;
+    this.persistCreatorAffinity();
+  }
+
+  private dedupeCandidateUrls(urls: string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const u of urls) {
+      if (!u) continue;
+      const key = getMediaDedupeKey(u);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(u);
+    }
+    return out;
+  }
+
+  /**
+   * Queues full MP4 video caching for Reels (all, favorites-only, or favorites+pinned),
+   * prioritized by creator affinity so your most-opened/favorited creators load first.
    */
   public async cacheAllReelVideos(options?: {
     favoritesOnly?: boolean;
@@ -1621,6 +1689,7 @@ export class MediaRetrievalPipeline {
   }): Promise<number> {
     const db = await localDb.getDb();
     const bookmarks = await db.getAll('bookmarks');
+    this.recomputeCreatorAffinity(bookmarks);
     const now = Date.now();
     const batch: MediaJob[] = [];
     for (let i = 0; i < bookmarks.length; i++) {
@@ -1632,23 +1701,24 @@ export class MediaRetrievalPipeline {
       if (!isSafeHttpUrl(post.postUrl)) continue;
       this.forceVideoDownloadSet.add(post.id);
       this.forceRefreshSet.add(post.id);
-      const candidateUrls = (post.mediaRefs || [])
+      const rawCandidates = (post.mediaRefs || [])
         .map(r => r.url)
         .filter((u): u is string => Boolean(u) && !isCdnUrlExpired(u));
       if (
         post.thumbnailUrl &&
         !isCdnUrlExpired(post.thumbnailUrl) &&
-        !candidateUrls.includes(post.thumbnailUrl)
+        !rawCandidates.includes(post.thumbnailUrl)
       ) {
-        candidateUrls.unshift(post.thumbnailUrl);
+        rawCandidates.unshift(post.thumbnailUrl);
       }
+      const candidateUrls = this.dedupeCandidateUrls(rawCandidates);
       batch.push({
         postId: post.id,
         shortcode: post.shortcode,
         postUrl: post.postUrl,
         candidateUrls,
         mediaType: post.mediaType,
-        priority: 1,
+        priority: post.isFavorite || post.pinnedMedia ? 1 : 2,
         status: 'pending',
         retryCount: 0,
         nextRetryAt: 0,
@@ -1656,6 +1726,11 @@ export class MediaRetrievalPipeline {
         updatedAt: now,
       });
     }
+    // Order by creator affinity descending so favorite/most-opened creators cache first
+    batch.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return this.getCreatorAffinity(b.postId) - this.getCreatorAffinity(a.postId);
+    });
     if (batch.length > 0) {
       await this.enqueueJobs(batch, true);
     }
@@ -2029,6 +2104,9 @@ export class MediaRetrievalPipeline {
       const bHeavy = this.isHeavyJob(b) ? 1 : 0;
       if (aHeavy !== bHeavy) return aHeavy - bHeavy;
       if (a.priority !== b.priority) return a.priority - b.priority;
+      // Predictive pre-fetch boost: prioritize high-affinity creators within the same tier
+      const affDiff = this.getCreatorAffinity(b.postId) - this.getCreatorAffinity(a.postId);
+      if (Math.abs(affDiff) >= 1) return affDiff;
       return a.createdAt - b.createdAt;
     };
 
@@ -3338,6 +3416,11 @@ export class MediaRetrievalPipeline {
     let cursor = 0;
     const cachedSet = new Set<number>([0]);
     const failedSet = new Set<number>();
+    // Pre-download ig_cache_key deduplication: skip identical edge CDN URLs before opening any stream
+    const seenSlideKeys = new Set<string>();
+    if (clonedSlides[0]?.url) {
+      seenSlideKeys.add(getMediaDedupeKey(clonedSlides[0].url));
+    }
 
     const worker = async () => {
       while (cursor < candidateIndices.length) {
@@ -3352,6 +3435,12 @@ export class MediaRetrievalPipeline {
           failedSet.add(slideIdx);
           continue;
         }
+        const dedupeKey = getMediaDedupeKey(slide.url);
+        if (seenSlideKeys.has(dedupeKey)) {
+          cachedSet.add(slideIdx);
+          continue;
+        }
+        seenSlideKeys.add(dedupeKey);
 
         const cacheKey = `${postId}__slide_${slideIdx}`;
         try {
